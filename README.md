@@ -1,8 +1,40 @@
 # Blacksmith V1 wallet
 
-Kernel 0.2.4 wallet on Ethereum and Base. The page is stored in a contract. Connect the owner wallet, create the Kernel once per chain or reconnect it, and send with `EntryPoint.handleOps` from that wallet. No bundler, no project ID, no hosted backend.
+Open-source Kernel smart-account wallet (Kernel 0.2.4, EntryPoint v0.6). The wallet UI is one contract on Ethereum and on Base: the same CREATE2 address, no bundler, no paymaster, and no backend. There is no server to go down. The page stays up as long as Ethereum is.
 
-[MIT](LICENSE). Agent notes: [AGENTS.md](AGENTS.md). Operator manual: [SKILL.md](SKILL.md) (in-page tab; inlined into the freeze).
+A stdio MCP (11 tools, zero npm deps) lets an agent read the account, draft UserOps, and sign with a local key. The owner file is a Web3 Secret Storage V3 keystore (geth-standard scrypt). Foundry `cast` signs; this process never decrypts that private key. Session keys are local, optional expiry (default effectively never), and revocable. `policy.json` sets spend caps and an allowlist. `submit_userop` is a dry run unless you pass `live: true`.
+
+[MIT](LICENSE). Agent notes: [AGENTS.md](AGENTS.md). Operator manual: [SKILL.md](SKILL.md) (in-page tab; inlined into the freeze). Deeper MCP setup: [mcp/README.md](mcp/README.md).
+
+## Open the UI
+
+The canonical URL is `web3://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c` (Base chain id `:8453`).
+
+In a normal browser:
+
+- Ethereum: <https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.w3eth.io/> (the [web3://](https://github.com/ethereum/EIPs/issues/4804) Ethereum gateway)
+- Base: <https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.8453.w3link.io/>
+
+A gateway is a convenience. It calls `request()` and may wrap the HTML. To verify the page, read `html()` on that contract and compare the keccak below. Checked 2026-11-28: the Ethereum w3link hostnames (`*.1.w3link.io`, `*.eth.w3link.io`, and `w3link.io/<address>:1/`) return HTTP 400 `execution reverted`. `*.w3eth.io` and `*.1.web3gateway.dev` serve the Ethereum page. Base `*.8453.w3link.io` serves it.
+
+Local playground (Anvil): `http://127.0.0.1:8765/` after the Run commands below. `onchain-ui/dist/index.html` is the same freeze and opens from disk.
+
+## Point an agent at the MCP
+
+Node 20+. No install step beyond the clone. Foundry `cast` is required only when signing.
+
+```json
+{
+  "mcpServers": {
+    "blacksmith-v1-wallet": {
+      "command": "node",
+      "args": ["/absolute/path/blacksmith-wallet/mcp/server.mjs"]
+    }
+  }
+}
+```
+
+Passphrases stay in `BLACKSMITH_KEYSTORE_PASS_FILE` (mode 0600) or the macOS keychain item `blacksmith-v1-keystore` / `owner`. Do not put them in `mcp.json` or in tool arguments. Copy `mcp/policy.example.json` to `~/.blacksmith/policy.json` before a sign or a live submit. Tool list, keystore import, and policy fields are in [mcp/README.md](mcp/README.md).
 
 Needs **Node 20+**. Freeze rebuild needs **bun 1.4.4** (`.bun-version`; other bun versions change dist bytes). Fork playground and Foundry tests also need **Foundry** (`anvil`, `forge`, `cast`): https://book.getfoundry.sh/getting-started/installation
 
@@ -50,7 +82,7 @@ Connect an injected wallet (EIP-6963, else `window.ethereum`). After Connect, ER
 - `onchain-ui/dist/index.html` — freeze (`SKILL.md` inlined; **6** EIP-170 chunks / **147062** B)
 - `onchain-ui/contracts/` — `AccountFactory` (permissionless Kernel 0.2.4 CREATE2) + `VersionHost` (`html()` / `request()`)
 - `onchain-ui/dev/` — local fork playground (not in the freeze; serves repo-root `SKILL.md` at `/SKILL.md`)
-- `mcp/` — stdio MCP for agents (resolve / balances / tokens / activity / UserOp drafts — sends or arbitrary calls / UserOp decode / keystore + session keys / sign + policy-gated handleOps; not in the freeze)
+- `mcp/` — stdio MCP for agents (11 tools: resolve / balances / tokens / activity / UserOp drafts — sends or arbitrary calls / UserOp decode / keystore + session keys / sign + policy-gated handleOps; zero npm deps; not in the freeze)
 - `SKILL.md` — operator manual (in-page tab; inlined into the freeze)
 
 Unbundled `index.html` + `app.mjs` needs a static server (`file://` blocks ES modules). Open `dist/index.html` from disk if you want a single file.
@@ -89,7 +121,7 @@ Base      0x9e33629a688a90e82524e8a4e219f6696f902eed621cb5f1b764c4b7a14b8f85
 
 `node onchain-ui/dev/pin-check.mjs --live` reads `html()` on both chains, checks that keccak against this freeze, and exits 0 only when it prints `factory live host live` for chain 1 and 8453. Forge `broadcast/` JSON is a local operator log and is not in git.
 
-The pin is `html()` keccak at that host, not a gateway. Open it as `web3://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c` (Base `:8453`) or via a 5219 HTTPS gateway (`https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.1.w3link.io/` / `.8453.w3link.io/`). Gateways call `request()` and may wrap the HTML. VersionHost capacity is 1–16 chunks. `dist/index.html` is the page those commands deploy. Changing it changes the keccak and the host address.
+The pin is `html()` keccak at that host, not a gateway. Open it as `web3://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c` (Base `:8453`), or in a browser at `https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.w3eth.io/` (Ethereum) and `https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.8453.w3link.io/` (Base). Gateways call `request()` and may wrap the HTML. VersionHost capacity is 1–16 chunks. `dist/index.html` is the page those commands deploy. Changing it changes the keccak and the host address.
 
 ### Publishing a new freeze
 
