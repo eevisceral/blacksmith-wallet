@@ -254,6 +254,7 @@ async function simulateOp(op, from) {
 async function sendOp(op, ctx) {
   await assertWallet(ctx);
   const data = encodeHandleOps(op, ctx.eoa);
+  if (moved(ctx)) throw new Error(MOVED);
   const txHash = await S.wallet('eth_sendTransaction', [
     { from: ctx.eoa, to: ENTRY_POINT, data, value: '0x0' },
   ]);
@@ -611,6 +612,7 @@ export async function createKernel() {
     }
     await assertWallet(ctx);
     S.setStatus('Approve in the connected wallet…');
+    if (moved(ctx)) throw new Error(MOVED);
     const txHash = await S.wallet('eth_sendTransaction', [{ from: eoa, to, data, value: '0x0' }]);
     setPendingTx(txHash);
     S.setStatus('Deploying the Kernel…');
