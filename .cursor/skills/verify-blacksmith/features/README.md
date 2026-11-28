@@ -5,7 +5,7 @@ Read this index, then the feature file. A passing connect run does not verify se
 ## Baseline preconditions
 
 - Fork features use `http://127.0.0.1:8765/` from `node onchain-ui/dev/run.mjs`. Anvil on `http://127.0.0.1:8545` answers chain id `0x1`. The Base fork is `node onchain-ui/dev/run.mjs base` and answers `0x2105`. Run one at a time.
-- Production pin checks `html()` on chain, then the landing at `https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.w3eth.io/`. No Anvil. `host empty` from `pin-check --live` means this freeze is not deployed, and the command exits 1. `*.1.w3link.io` returns HTTP 400 for this host.
+- Production pin checks `html()` on chain, then the landing at `https://0x02C7180FeD5d7977B8286dA00f9Ec0a6e874d978.w3eth.io/`. No Anvil. `host empty` from `pin-check --live` means this freeze is not deployed, and the command exits 1. `*.1.w3link.io` returns HTTP 400 for this host.
 - Doctor in `../SKILL.md` passed for the path you are driving.
 - Do not drive an Anvil or page this run did not start, unless Doctor shows the reused Anvil is chain id `0x1` and the page is this repo's UI.
 

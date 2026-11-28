@@ -188,7 +188,7 @@ async function main() {
       })`);
       if (snap.addr !== FAKE_HOST) fail('w3link hostAddr ' + snap.addr);
       if (snap.web3 !== `web3://${FAKE_HOST}`) fail('w3link web3 ' + snap.web3);
-      if (!snap.gw.includes(`${FAKE_HOST}.1.w3link.io`)) fail('w3link gateway link ' + snap.gw);
+      if (!snap.gw.includes(`${FAKE_HOST}.w3eth.io`)) fail('ethereum gateway link ' + snap.gw);
       if (!snap.gwBase.includes(`${FAKE_HOST}.8453.w3link.io`)) fail('w3link Base link ' + snap.gwBase);
       if (!snap.castShown || !snap.cast.includes(FAKE_HOST) || snap.cast.includes('HOST')) {
         fail('w3link fetch command ' + snap.cast);

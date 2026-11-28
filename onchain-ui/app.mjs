@@ -762,7 +762,7 @@ function paintPageHost() {
   const addr = found.addr;
   $('hostAddr').textContent = addr;
   paintLink($('hostWeb3'), chain === 8453 ? `web3://${addr}:8453` : `web3://${addr}`);
-  paintLink($('hostGw'), `https://${addr}.1.w3link.io/`);
+  paintLink($('hostGw'), `https://${addr}.w3eth.io/`);
   paintLink($('hostGwBase'), `https://${addr}.8453.w3link.io/`);
   const s = $('hostScan');
   s.href = explorerAddress(chain, addr);

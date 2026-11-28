@@ -33,7 +33,7 @@ import {
   PLACEHOLDER_ECDSA,
 } from './kernel.mjs';
 import { newAccountsWait } from './account.mjs';
-import { $, eq, hex, word, fmtAmt, short, EMPTY_WALLET } from './util.mjs';
+import { $, eq, word, fmtAmt, short, EMPTY_WALLET } from './util.mjs';
 import { jrpc, getRpcUrl, call, kernelImpl, executionRevert } from './rpc.mjs';
 import { destError } from './dest.mjs';
 import { feesFromBlock, opGas } from './gas.mjs';
@@ -120,8 +120,6 @@ export function loadPendingTx() {
   }
 }
 
-const WALLET_NET = 'The connected wallet is on another network. Switch it to this chain and try again.';
-const WALLET_ACC = 'The connected wallet changed accounts. Try again.';
 const LEAVE_ETH = 'That amount leaves nothing for the UserOp prefund. Try Max.';
 const LEAVE_EP = 'That amount leaves no Deposit for the prefund. Try Max.';
 const RESERVE_ETH = 'All of the Kernel’s ETH is reserved for the UserOp prefund.';
@@ -138,19 +136,10 @@ const moved = (ctx) => S.chainId() !== ctx.chainId || !eq(S.aa(), ctx.aa) || !eq
 
 async function assertWallet(ctx) {
   if (moved(ctx)) throw new Error(MOVED);
-  const want = ctx.chainId;
-  let wcid = Number(await S.wallet('eth_chainId', []));
-  if (wcid !== want) {
-    try {
-      await S.wallet('wallet_switchEthereumChain', [{ chainId: hex(want) }]);
-    } catch {
-      throw new Error(WALLET_NET);
-    }
-    wcid = Number(await S.wallet('eth_chainId', []));
-    if (wcid !== want) throw new Error(WALLET_NET);
-  }
+  const wcid = Number(await S.wallet('eth_chainId', []));
+  if (moved(ctx) || wcid !== ctx.chainId) throw new Error(MOVED);
   const acc = await S.wallet('eth_accounts', []);
-  if (!eq(acc && acc[0], ctx.eoa)) throw new Error(WALLET_ACC);
+  if (moved(ctx) || !eq(acc && acc[0], ctx.eoa)) throw new Error(MOVED);
 }
 
 function pickAmt(input, bal, decimals, label, extra) {
@@ -310,6 +299,7 @@ async function onePhase(ctx, callData, nCalls, fees) {
   S.setStatus('Approve in the connected wallet…');
   await assertWallet(ctx);
   await sign('personal_sign', [hash, eoa]);
+  if (moved(ctx)) throw new Error(MOVED);
   let sim = await simulateOp(op, eoa);
   if (!sim.ok && sim.kind === 'sig') {
     try {

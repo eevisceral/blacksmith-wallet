@@ -5,7 +5,7 @@ description: Drive the Blacksmith V1 wallet page in Chrome against a local Anvil
 
 # Verify Blacksmith
 
-The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.w3eth.io/`. `*.1.w3link.io` returns HTTP 400 for this host. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
+The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0x02C7180FeD5d7977B8286dA00f9Ec0a6e874d978`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0x02C7180FeD5d7977B8286dA00f9Ec0a6e874d978.w3eth.io/`. `*.1.w3link.io` returns HTTP 400 for this host. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
 
 Evidence directory for a run: `/tmp/blacksmith-verify-evidence/<run-id>/`. Cleanup does not delete that directory.
 
