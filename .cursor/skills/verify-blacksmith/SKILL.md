@@ -5,7 +5,7 @@ description: Drive the Blacksmith V1 wallet page in Chrome against a local Anvil
 
 # Verify Blacksmith
 
-The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is a 5219 gateway (`https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.1.w3link.io/`). A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
+The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.w3eth.io/`. `*.1.w3link.io` returns HTTP 400 for this host. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
 
 Evidence directory for a run: `/tmp/blacksmith-verify-evidence/<run-id>/`. Cleanup does not delete that directory.
 
@@ -127,4 +127,4 @@ if [ -f /tmp/blacksmith-verify-evidence/<run-id>/server.pid ]; then kill "$(cat 
 
 ## Helpers
 
-`drive-connect.mjs` is the connect drive. `drive-rest.mjs` is the manual, Max, and Activity drive. `drive-send.mjs` is the fork send. `drive-pin.mjs` is the live pin and w3link landing. Invocation is in Drive.
+`drive-connect.mjs` is the connect drive. `drive-rest.mjs` is the manual, Max, and Activity drive. `drive-send.mjs` is the fork send. `drive-pin.mjs` is the live pin and w3eth.io landing. Invocation is in Drive.
