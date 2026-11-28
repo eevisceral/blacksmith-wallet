@@ -3,11 +3,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchChrome } from '../../../onchain-ui/dev/chrome.mjs';
 import { loadRepoEnv } from '../../../onchain-ui/dev/env.mjs';
-import { VERSION_HOST, gatewayUrl } from '../../../onchain-ui/host-pin.mjs';
+import { VERSION_HOST } from '../../../onchain-ui/host-pin.mjs';
 import { checkLive, checkRecords } from '../../../onchain-ui/dev/pin-check.mjs';
 
 const HOST = VERSION_HOST.toLowerCase();
-const origin = gatewayUrl(1).replace(/\/$/, '');
+const origin = `https://${VERSION_HOST}.w3eth.io`;
 const outDir = process.argv[2];
 if (!outDir) {
   console.error('usage: node drive-pin.mjs <evidence-dir>');
@@ -38,7 +38,7 @@ while (Date.now() - t0 < 25000) {
   try {
     const list = await fetch(`http://127.0.0.1:${dbg}/json/list`, { signal: AbortSignal.timeout(500) }).then((r) => r.json());
     const page = (list || []).find(
-      (p) => p.type === 'page' && p.webSocketDebuggerUrl && String(p.url || '').toLowerCase().includes('w3link.io'),
+      (p) => p.type === 'page' && p.webSocketDebuggerUrl && String(p.url || '').toLowerCase().includes('w3eth.io'),
     );
     if (page) {
       wsUrl = page.webSocketDebuggerUrl;

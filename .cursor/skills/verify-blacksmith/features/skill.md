@@ -24,4 +24,4 @@ Preconditions:
 
 ## Gotchas
 
-- `dist/index.html` inlines `SKILL.md`. The playground at `:8765` fetches repo-root `/SKILL.md`. Drive the w3link host via `drive-pin.mjs` for the freeze proof.
+- `dist/index.html` inlines `SKILL.md`. The playground at `:8765` fetches repo-root `/SKILL.md`. Drive the w3eth.io host via `drive-pin.mjs` for the freeze proof.

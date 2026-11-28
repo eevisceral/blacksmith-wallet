@@ -6,7 +6,7 @@ The Activity tab lists sends and transfers for the connected owner's Kernel (not
 
 - `activity-open` shows the activity panel.
 - `activity-rows` shows list rows for the seeded fork account.
-- `activity-empty` shows `Reading this Kernel’s history…` until the first read of this Kernel on this chain finishes, then the empty line only when the list has no rows. If every read of this Kernel failed, it reads `This Kernel’s history could not be read from this RPC. Try again, or paste another RPC in the header.` instead of the empty line.
+- `activity-empty` shows `Reading this Kernel’s history…` until the first read of this Kernel on this chain finishes, then the empty line only when the list has no rows. If the log scan throws, it reads `This Kernel’s history could not be read from this RPC. Try again, or paste another RPC in the header.` instead of the empty line. A merge error is toasted and does not throw, so an empty list can still show the empty line.
 
 ## How to get to it (user POV)
 
