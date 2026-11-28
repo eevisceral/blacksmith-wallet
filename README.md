@@ -115,8 +115,8 @@ Base      0xe8407df5815934db315d75e1e70aadac1a0d6316e99f67c79c75b9659fde879b
 VersionHost creation txs (Nick factory). The last transaction deploys the host; the earlier ones are its code chunks.
 
 ```
-Ethereum  0x96f22796b8f6ea9b467746d18695c7881bf2c6ce818e83a981f525f69586bf6c
-Base      0x9e33629a688a90e82524e8a4e219f6696f902eed621cb5f1b764c4b7a14b8f85
+Ethereum  0x6823cb557d30ed1f14f8e818e8820655c69219688201f95c8e9b77ef9694e8a4
+Base      0x4a8dc2c53d4b1c02913c54403c211a929f04a9c75df28f08587064722541db34
 ```
 
 `node onchain-ui/dev/pin-check.mjs --live` reads `html()` on both chains, checks that keccak against this freeze, and exits 0 only when it prints `factory live host live` for chain 1 and 8453. Forge `broadcast/` JSON is a local operator log and is not in git.
