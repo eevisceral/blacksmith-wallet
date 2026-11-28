@@ -214,7 +214,7 @@ if (isMain) {
     }
     const missing = liveGap(rows);
     if (missing.length) {
-      console.error('not live: host or factory has no code on chain ' + missing.join(',') + '. Before broadcast, an empty host is expected.');
+      console.error('not live: host or factory has no code on chain ' + missing.join(',') + '. Broadcast this freeze on that chain, then run this check again.');
       process.exitCode = 1;
     }
   }

@@ -80,7 +80,14 @@ Ethereum  0xee74493a0e9e83ad497f21e1498c4f1f8c0e87ad54a8bfd4a30f39bbe2491b36
 Base      0xe8407df5815934db315d75e1e70aadac1a0d6316e99f67c79c75b9659fde879b
 ```
 
-The check that both contracts serve this freeze is `node onchain-ui/dev/pin-check.mjs --live`: it prints `factory live host live` for chain 1 and 8453 and exits 0. Forge `broadcast/` JSON is a local operator log and is not in git.
+VersionHost creation txs (Nick factory). The last transaction deploys the host; the earlier ones are its code chunks.
+
+```
+Ethereum  0x96f22796b8f6ea9b467746d18695c7881bf2c6ce818e83a981f525f69586bf6c
+Base      0x9e33629a688a90e82524e8a4e219f6696f902eed621cb5f1b764c4b7a14b8f85
+```
+
+`node onchain-ui/dev/pin-check.mjs --live` reads `html()` on both chains, checks that keccak against this freeze, and exits 0 only when it prints `factory live host live` for chain 1 and 8453. Forge `broadcast/` JSON is a local operator log and is not in git.
 
 The pin is `html()` keccak at that host, not a gateway. Open it as `web3://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c` (Base `:8453`) or via a 5219 HTTPS gateway (`https://0x49B11598f0b745AcC009c3a70F3fF42e1DCF973c.1.w3link.io/` / `.8453.w3link.io/`). Gateways call `request()` and may wrap the HTML. VersionHost capacity is 1–16 chunks. `dist/index.html` is the page those commands deploy. Changing it changes the keccak and the host address.
 
