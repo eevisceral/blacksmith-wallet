@@ -5,11 +5,11 @@ The freeze's VersionHost address is checked with `html()` on Ethereum and Base. 
 ## Sub-features
 
 - `pin-live` is `html()` keccak on Ethereum and Base matching the committed freeze.
-- `pin-gateway` is the Ethereum `w3eth.io` landing with `#hostAddr` filled from the URL. No wallet. `*.1.w3link.io` returns HTTP 400 for this host.
+- `pin-gateway` is the Ethereum `w3eth.io` landing with `#hostAddr` filled from the URL. No wallet. `*.1.w3link.io` serves the same host.
 
 ## How to get to it (user POV)
 
-- Open `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.w3eth.io/`. Heading is Your smart account. `#hostAddr` is the page contract, filled from that URL. Connect wallet is there. SKILL.md opens the manual inlined in `dist/index.html`. Do not use `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.1.w3link.io/`; that gateway returns HTTP 400. The page links `w3eth.io` instead.
+- Open `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.w3eth.io/` or `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.1.w3link.io/`. Heading is Your smart account. `#hostAddr` is the page contract, filled from that URL. Connect wallet is there. SKILL.md opens the manual inlined in `dist/index.html`. The page links `w3eth.io`.
 - The same host is `web3://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC` and Base `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.8453.w3link.io/`.
 
 ## Driving it with Chrome DevTools
