@@ -55,7 +55,7 @@ function allowOwnerSession() {
   );
 }
 
-test('tool list is the original seven plus keystore session sign_userop submit_userop (11)', () => {
+test('tool list is the original 11 V1 tools plus 5 non-custodial PQ tools (16)', () => {
   assert.deepEqual(TOOLS.map((t) => t.name), [
     'resolve_account',
     'get_balances',
@@ -68,6 +68,11 @@ test('tool list is the original seven plus keystore session sign_userop submit_u
     'session',
     'sign_userop',
     'submit_userop',
+    'pq_inspect_vault',
+    'pq_draft_intent',
+    'pq_explain_envelope',
+    'pq_simulate_envelope',
+    'pq_deliver_envelope',
   ]);
 });
 

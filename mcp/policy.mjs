@@ -16,6 +16,14 @@ export function policyPath() {
 
 export function loadPolicy() {
   const p = policyPath();
+  const defaultPq = {
+    enabled: false,
+    allow_vaults: [],
+    allow_recipients: [],
+    allow_ops: [],
+    max_outer_gas_wei: null,
+    require_dry_run_first: true,
+  };
   if (!existsSync(p)) {
     return {
       max_native_wei: null,
@@ -24,6 +32,7 @@ export function loadPolicy() {
       require_dry_run_first: true,
       allow_arbitrary_calls: false,
       allow_unrestricted_session: false,
+      pq_delivery: defaultPq,
       path: p,
       missing: true,
     };
@@ -41,6 +50,26 @@ export function loadPolicy() {
       if (isAddress(k)) maxErc[k.toLowerCase()] = BigInt(v);
     }
   }
+  const pqRaw = j.pq_delivery && typeof j.pq_delivery === 'object' ? j.pq_delivery : null;
+  const pq_delivery = pqRaw
+    ? {
+        enabled: pqRaw.enabled === true,
+        allow_vaults: Array.isArray(pqRaw.allow_vaults)
+          ? pqRaw.allow_vaults.map((a) => String(a).toLowerCase()).filter(isAddress)
+          : [],
+        allow_recipients: Array.isArray(pqRaw.allow_recipients)
+          ? pqRaw.allow_recipients.map((a) => String(a).toLowerCase()).filter(isAddress)
+          : [],
+        allow_ops: Array.isArray(pqRaw.allow_ops)
+          ? pqRaw.allow_ops.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+          : ['PAY', 'VOID'],
+        max_outer_gas_wei:
+          pqRaw.max_outer_gas_wei == null || pqRaw.max_outer_gas_wei === ''
+            ? null
+            : BigInt(pqRaw.max_outer_gas_wei),
+        require_dry_run_first: pqRaw.require_dry_run_first !== false,
+      }
+    : defaultPq;
   return {
     max_native_wei: j.max_native_wei == null || j.max_native_wei === '' ? null : BigInt(j.max_native_wei),
     max_erc20: maxErc,
@@ -48,6 +77,7 @@ export function loadPolicy() {
     require_dry_run_first: j.require_dry_run_first !== false,
     allow_arbitrary_calls: j.allow_arbitrary_calls === true,
     allow_unrestricted_session: j.allow_unrestricted_session === true,
+    pq_delivery,
     path: p,
     missing: false,
   };
@@ -353,5 +383,56 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
   }
   applyMove(row.base, h, move);
   saveSpend(row.base);
+  return '';
+}
+
+const PQ_OP_NAMES = {
+  1: 'PAY',
+  2: 'VOID',
+  3: 'ROTATE',
+  4: 'START_RECOVERY',
+  5: 'CANCEL_RECOVERY',
+};
+
+/**
+ * Opt-in policy check for delivering an already user-signed PQ vault envelope.
+ * Never authorizes PQ signing (MCP is strictly non-custodial for PQ keys).
+ */
+export function pqDeliveryPolicyCheck(envelope, outerGasCostWei, policy = loadPolicy()) {
+  if (!policy || policy.missing) {
+    return 'policy: no policy.json. Add an opt-in pq_delivery block before live PQ envelope delivery.';
+  }
+  const pq = policy.pq_delivery;
+  if (!pq || !pq.enabled) {
+    return 'policy: pq_delivery is disabled. Set pq_delivery.enabled = true in policy.json to opt in to live delivery.';
+  }
+  const decoded = envelope && envelope.decoded;
+  if (!decoded) return 'policy: signed envelope is missing decoded operation.';
+  const vault = String(decoded.vault || '').toLowerCase();
+  if (!pq.allow_vaults.length || !pq.allow_vaults.includes(vault)) {
+    return `policy: PQ vault ${vault} is not in pq_delivery.allow_vaults.`;
+  }
+  const opName = PQ_OP_NAMES[decoded.opKind] || String(decoded.opKind);
+  if (!pq.allow_ops.includes(opName)) {
+    return `policy: PQ operation ${opName} is not permitted by pq_delivery.allow_ops.`;
+  }
+  if (decoded.opKind === 1) {
+    if (!pq.allow_recipients.length) {
+      return 'policy: pq_delivery.allow_recipients is empty. Name every recipient this agent may deliver PAY envelopes to.';
+    }
+    for (const leg of decoded.legs || []) {
+      const r = String(leg.recipient || '').toLowerCase();
+      if (!pq.allow_recipients.includes(r)) {
+        return `policy: PAY recipient ${r} is not in pq_delivery.allow_recipients.`;
+      }
+    }
+  }
+  if (pq.max_outer_gas_wei == null) {
+    return 'policy: set pq_delivery.max_outer_gas_wei to cap outer transaction gas cost.';
+  }
+  const gasWei = BigInt(outerGasCostWei);
+  if (gasWei > pq.max_outer_gas_wei) {
+    return `policy: outer tx max gas cost ${gasWei} wei exceeds pq_delivery.max_outer_gas_wei ${pq.max_outer_gas_wei}.`;
+  }
   return '';
 }

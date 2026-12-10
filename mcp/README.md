@@ -34,7 +34,7 @@ Do not put the passphrase in a chat or in this JSON file. `chmod 600` the passph
 
 5. Restart the MCP server. Ask: "resolve the Kernel account for EOA 0x… on Base".
 
-## Tools (11)
+## Tools (16: 11 V1 Kernel + 5 non-custodial PQ Vault)
 
 | Tool | What it does |
 | --- | --- |
@@ -49,6 +49,11 @@ Do not put the passphrase in a chat or in this JSON file. `chmod 600` the passph
 | `session` | `status` / `create` / `unlock` / `enable` (execute, then executeBatch) / `revoke`. |
 | `sign_userop` | Session if it covers the call, else owner sudo. |
 | `submit_userop` | `eth_call` handleOps; broadcast only with `live: true` and exclusive RPC. Aborts if nonce changed. |
+| `pq_inspect_vault` | Block-pinned Ethereum L1 PQVault inspection: code hash, verifier, profileId, balance, PQ key fingerprints, epoch/sequences, active recovery timers, and `Verified`/`Degraded`/`Disputed`/`Reconciling` chain evidence. |
+| `pq_draft_intent` | Draft canonical `BKVLT001` `UnsignedIntent` (`PAY`/`VOID`/`ROTATE`/`START_RECOVERY`/`CANCEL_RECOVERY`) + `BKVPK001` possession messages for handoff to the user's independent local signer or `pq-cli`. Never holds or uses PQ keys. |
+| `pq_explain_envelope` | Independently decode raw `BKVLT001` hex, `UnsignedIntent`, or `SignedEnvelope` into exact legs, epoch/sequence, validity window, required authority, and EIP-7623 floor. |
+| `pq_simulate_envelope` | Simulate an already user-signed `SignedEnvelope` via `eth_call` + `eth_estimateGas` against Verified block-pinned L1 state and enforce gas ceilings. |
+| `pq_deliver_envelope` | Dry-run by default; with `live: true`, exclusive RPC, Verified chain evidence, prior dry-run, and opt-in `pq_delivery` policy, broadcasts an already user-signed envelope using the outer-payer EOA keystore (gas only; zero PQ custody). |
 
 Path: `prepare_userop` → `sign_userop` → `submit_userop` → `submit_userop` with `live: true`. One prepare path: `assets` for sends, `calls` for arbitrary `to`/`value`/`data` (multi-call becomes Kernel `executeBatch`), or both in one UserOp.
 
