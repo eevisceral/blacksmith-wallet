@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pq-core",
+    "crates/pq-keystore",
+    "crates/pq-evidence",
+    "crates/pq-daemon",
+    "crates/pq-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+argon2 = "0.5.3"
+base64ct = "=1.6.0"
+chacha20poly1305 = "0.10.1"
+getrandom = "0.2.15"
+hex = "0.4.3"
+hmac = "0.12.1"
+serde = { version = "1.0.215", features = ["derive"] }
+serde_json = "1.0.133"
+sha2 = "0.10.8"
+subtle = "2.6.1"
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }
+zeroize = { version = "=1.8.1", features = ["derive"] }
+zeroize_derive = "=1.4.2"
+
+pq-core = { path = "crates/pq-core" }
+pq-keystore = { path = "crates/pq-keystore" }
+pq-evidence = { path = "crates/pq-evidence" }
+pq-daemon = { path = "crates/pq-daemon" }
+
+[profile.test]
+opt-level = 2

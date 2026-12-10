@@ -1,0 +1,305 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pq_core::codec::{
+    bytes_to_hex, compute_pending_id, derive_first_release_profile_id, encode_operation,
+    hex_to_fixed, parse_u256_be, ChangeMask, Operation, OperationBody, PayLeg,
+};
+use pq_core::constants::PROTOCOL_VERSION;
+use pq_core::envelope::UnsignedIntent;
+use serde_json::Value;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_blacksmith-signer")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let d = std::env::temp_dir().join(format!("blacksmith-signer-cli-{tag}-{nanos}"));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn write_pass_file(path: &PathBuf, pass: &str) {
+    fs::write(path, format!("{pass}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn run_cli(args: &[&str]) -> Value {
+    let out = Command::new(bin()).args(args).output().unwrap();
+    if !out.status.success() {
+        panic!(
+            "CLI failed {:?}\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    serde_json::from_slice(&out.stdout).expect("CLI stdout is valid JSON")
+}
+
+#[test]
+fn cli_full_offline_lifecycle_all_five_operations() {
+    let dir = temp_dir("lifecycle");
+    let pass = dir.join("pass.txt");
+    write_pass_file(&pass, "offline-test-passphrase-2026");
+
+    let daily1 = dir.join("daily1.json");
+    let rec1 = dir.join("recovery1.json");
+    let daily2 = dir.join("daily2.json");
+    let rec2 = dir.join("recovery2.json");
+
+    // 1. Keygen two independent vault keypairs (old + new for rotate/recovery)
+    let kg1 = run_cli(&[
+        "keygen",
+        "--daily-out",
+        daily1.to_str().unwrap(),
+        "--recovery-out",
+        rec1.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+    let kg2 = run_cli(&[
+        "keygen",
+        "--daily-out",
+        daily2.to_str().unwrap(),
+        "--recovery-out",
+        rec2.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+
+    let new_daily_pk = hex_to_fixed::<32>(kg2["daily"]["publicKey"].as_str().unwrap()).unwrap();
+    let new_rec_pk = hex_to_fixed::<32>(kg2["recovery"]["publicKey"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        kg1["daily"]["publicKey"].as_str().unwrap(),
+        kg1["recovery"]["publicKey"].as_str().unwrap()
+    );
+
+    let profile_id = derive_first_release_profile_id();
+    let vault = [0x11u8; 20];
+
+    // Helper to write UnsignedIntent file
+    let write_intent = |name: &str, op: &Operation| -> PathBuf {
+        let raw = encode_operation(op).unwrap();
+        let intent = UnsignedIntent {
+            version: PROTOCOL_VERSION.to_string(),
+            operation_id: None,
+            op_hex: bytes_to_hex(&raw),
+            created_at: 1_800_000_000,
+        };
+        let p = dir.join(format!("{name}.intent.json"));
+        fs::write(&p, serde_json::to_vec_pretty(&intent).unwrap()).unwrap();
+        p
+    };
+
+    // 2. PAY: inspect -> sign -> verify
+    let pay_op = Operation {
+        chain_id: 1,
+        vault,
+        profile_id,
+        key_epoch: 0,
+        sequence: 0,
+        valid_from: 1_800_000_000,
+        valid_until: 1_800_000_900,
+        body: OperationBody::Pay {
+            legs: vec![PayLeg {
+                recipient: [0x33u8; 20],
+                amount: parse_u256_be("250000000000000000").unwrap(),
+            }],
+        },
+    };
+    let pay_intent = write_intent("pay", &pay_op);
+    let pay_summary = run_cli(&["inspect", "--file", pay_intent.to_str().unwrap()]);
+    assert_eq!(pay_summary["opKind"], "PAY");
+    assert_eq!(pay_summary["totalEth"], "0.25");
+
+    let pay_signed = dir.join("pay.signed.json");
+    run_cli(&[
+        "sign",
+        "--intent-file",
+        pay_intent.to_str().unwrap(),
+        "--out-file",
+        pay_signed.to_str().unwrap(),
+        "--daily-keystore",
+        daily1.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    let pay_ver = run_cli(&[
+        "verify",
+        "--envelope-file",
+        pay_signed.to_str().unwrap(),
+        "--daily-keystore",
+        daily1.to_str().unwrap(),
+    ]);
+    assert_eq!(pay_ver["valid"], true);
+
+    // 3. VOID: sign -> verify
+    let void_op = Operation {
+        chain_id: 1,
+        vault,
+        profile_id,
+        key_epoch: 0,
+        sequence: 0,
+        valid_from: 1_800_000_000,
+        valid_until: 1_800_000_900,
+        body: OperationBody::Void,
+    };
+    let void_intent = write_intent("void", &void_op);
+    let void_signed = dir.join("void.signed.json");
+    run_cli(&[
+        "sign",
+        "--intent-file",
+        void_intent.to_str().unwrap(),
+        "--out-file",
+        void_signed.to_str().unwrap(),
+        "--daily-keystore",
+        daily1.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    let void_ver = run_cli(&[
+        "verify",
+        "--envelope-file",
+        void_signed.to_str().unwrap(),
+        "--daily-keystore",
+        daily1.to_str().unwrap(),
+    ]);
+    assert_eq!(void_ver["valid"], true);
+
+    // 4. START_RECOVERY (3 signatures): sign -> verify
+    let start_op = Operation {
+        chain_id: 1,
+        vault,
+        profile_id,
+        key_epoch: 0,
+        sequence: 0,
+        valid_from: 1_800_000_000,
+        valid_until: 1_800_086_400,
+        body: OperationBody::StartRecovery {
+            new_daily_pk,
+            new_recovery_pk: new_rec_pk,
+        },
+    };
+    let start_raw = encode_operation(&start_op).unwrap();
+    let pending_id = compute_pending_id(&vault, 1, 0, &start_raw).unwrap();
+    let start_intent = write_intent("start_rec", &start_op);
+    let start_signed = dir.join("start_rec.signed.json");
+    let start_sign_out = run_cli(&[
+        "sign",
+        "--intent-file",
+        start_intent.to_str().unwrap(),
+        "--out-file",
+        start_signed.to_str().unwrap(),
+        "--recovery-keystore",
+        rec1.to_str().unwrap(),
+        "--new-daily-keystore",
+        daily2.to_str().unwrap(),
+        "--new-recovery-keystore",
+        rec2.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    assert_eq!(start_sign_out["signatureCount"], 3);
+    let start_ver = run_cli(&[
+        "verify",
+        "--envelope-file",
+        start_signed.to_str().unwrap(),
+        "--recovery-keystore",
+        rec1.to_str().unwrap(),
+    ]);
+    assert_eq!(start_ver["valid"], true);
+
+    // 5. CANCEL_RECOVERY (1 signature): sign -> verify
+    let cancel_op = Operation {
+        chain_id: 1,
+        vault,
+        profile_id,
+        key_epoch: 1,
+        sequence: 0,
+        valid_from: 1_800_000_000,
+        valid_until: 1_800_086_400,
+        body: OperationBody::CancelRecovery { pending_id },
+    };
+    let cancel_intent = write_intent("cancel_rec", &cancel_op);
+    let cancel_signed = dir.join("cancel_rec.signed.json");
+    run_cli(&[
+        "sign",
+        "--intent-file",
+        cancel_intent.to_str().unwrap(),
+        "--out-file",
+        cancel_signed.to_str().unwrap(),
+        "--recovery-keystore",
+        rec1.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    let cancel_ver = run_cli(&[
+        "verify",
+        "--envelope-file",
+        cancel_signed.to_str().unwrap(),
+        "--recovery-keystore",
+        rec1.to_str().unwrap(),
+    ]);
+    assert_eq!(cancel_ver["valid"], true);
+
+    // 6. ROTATE both keys (4 signatures): sign -> verify
+    let rotate_op = Operation {
+        chain_id: 1,
+        vault,
+        profile_id,
+        key_epoch: 0,
+        sequence: 0,
+        valid_from: 1_800_000_000,
+        valid_until: 1_800_086_400,
+        body: OperationBody::Rotate {
+            change_mask: ChangeMask::Both,
+            new_daily_pk,
+            new_recovery_pk: new_rec_pk,
+        },
+    };
+    let rotate_intent = write_intent("rotate", &rotate_op);
+    let rotate_signed = dir.join("rotate.signed.json");
+    let rotate_sign_out = run_cli(&[
+        "sign",
+        "--intent-file",
+        rotate_intent.to_str().unwrap(),
+        "--out-file",
+        rotate_signed.to_str().unwrap(),
+        "--daily-keystore",
+        daily1.to_str().unwrap(),
+        "--recovery-keystore",
+        rec1.to_str().unwrap(),
+        "--new-daily-keystore",
+        daily2.to_str().unwrap(),
+        "--new-recovery-keystore",
+        rec2.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    assert_eq!(rotate_sign_out["signatureCount"], 4);
+    let rotate_ver = run_cli(&[
+        "verify",
+        "--envelope-file",
+        rotate_signed.to_str().unwrap(),
+        "--daily-keystore",
+        daily1.to_str().unwrap(),
+        "--recovery-keystore",
+        rec1.to_str().unwrap(),
+    ]);
+    assert_eq!(rotate_ver["valid"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,17 @@
+[package]
+name = "pq-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blacksmith-signer"
+path = "src/main.rs"
+
+[dependencies]
+pq-core.workspace = true
+pq-daemon.workspace = true
+pq-evidence.workspace = true
+pq-keystore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
