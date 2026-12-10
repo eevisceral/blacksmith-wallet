@@ -185,6 +185,84 @@ export function encodeExpireRecoveryCall(pendingId) {
   return bytesToHex(calldata);
 }
 
+export function encodeCreateVaultCall(initialDailyPk, initialRecoveryPk, salt) {
+  const d = hexToBytes(normalizeBytes32(initialDailyPk), 32);
+  const r = hexToBytes(normalizeBytes32(initialRecoveryPk), 32);
+  const s = hexToBytes(normalizeBytes32(salt), 32);
+  return bytesToHex(concat(hexToBytes(FACTORY_SELECTORS.createVault, 4), d, r, s));
+}
+
+export function encodePredictVaultCall(initialDailyPk, initialRecoveryPk, salt) {
+  const d = hexToBytes(normalizeBytes32(initialDailyPk), 32);
+  const r = hexToBytes(normalizeBytes32(initialRecoveryPk), 32);
+  const s = hexToBytes(normalizeBytes32(salt), 32);
+  return bytesToHex(concat(hexToBytes(FACTORY_SELECTORS.predictVault, 4), d, r, s));
+}
+
+/**
+ * Encode a validated SignedEnvelope into exact PQVault calldata.
+ */
+export function encodeEnvelopeCall(envelope) {
+  const { decoded, opHex, signatures } = envelope;
+  switch (decoded.opKind) {
+    case 1:
+      return { method: 'pay', calldata: encodePayCall(opHex, signatures[0]) };
+    case 2:
+      return { method: 'voidOp', calldata: encodeVoidCall(opHex, signatures[0]) };
+    case 3:
+      return { method: 'rotate', calldata: encodeRotateCall(opHex, signatures[0], signatures[1], signatures.slice(2)) };
+    case 4:
+      return {
+        method: 'startRecovery',
+        calldata: encodeStartRecoveryCall(opHex, signatures[0], signatures[1], signatures[2]),
+      };
+    case 5:
+      return { method: 'cancelRecovery', calldata: encodeCancelRecoveryCall(opHex, signatures[0]) };
+    default:
+      throw new ProtocolError('INVALID_OP_KIND', `Unsupported opKind: ${decoded.opKind}`);
+  }
+}
+
+function readWordHex(hex, index) {
+  const body = String(hex || '').replace(/^0x/i, '');
+  const start = index * 64;
+  if (body.length < start + 64) {
+    throw new ProtocolError('INVALID_ABI_RETURN', `ABI return too short for word ${index}`);
+  }
+  return body.slice(start, start + 64).toLowerCase();
+}
+
+export function decodeVaultState(retHex) {
+  const dailyPk = '0x' + readWordHex(retHex, 0);
+  const recoveryPk = '0x' + readWordHex(retHex, 1);
+  const epoch = BigInt('0x' + readWordHex(retHex, 2));
+  const ordinarySeq = BigInt('0x' + readWordHex(retHex, 3));
+  const controlSeq = BigInt('0x' + readWordHex(retHex, 4));
+  const recoverySeq = BigInt('0x' + readWordHex(retHex, 5));
+  const recoveryActive = BigInt('0x' + readWordHex(retHex, 6)) !== 0n;
+  return { dailyPk, recoveryPk, epoch, ordinarySeq, controlSeq, recoverySeq, recoveryActive };
+}
+
+export function decodePendingRecovery(retHex) {
+  const pendingId = '0x' + readWordHex(retHex, 0);
+  const pendingDailyPk = '0x' + readWordHex(retHex, 1);
+  const pendingRecoveryPk = '0x' + readWordHex(retHex, 2);
+  const startSeq = BigInt('0x' + readWordHex(retHex, 3));
+  const startTime = BigInt('0x' + readWordHex(retHex, 4));
+  const eligibleAt = BigInt('0x' + readWordHex(retHex, 5));
+  const expiresAt = BigInt('0x' + readWordHex(retHex, 6));
+  const active = BigInt('0x' + readWordHex(retHex, 7)) !== 0n;
+  return { pendingId, pendingDailyPk, pendingRecoveryPk, startSeq, startTime, eligibleAt, expiresAt, active };
+}
+
+export function decodeAddressReturn(retHex) {
+  return '0x' + readWordHex(retHex, 0).slice(24);
+}
+
+export function decodeBytes32Return(retHex) {
+  return '0x' + readWordHex(retHex, 0);
+}
+
 /**
  * Compute EIP-7623 calldata floor gas (21,000 + 10 * zeroBytes + 40 * nonZeroBytes).
  */
