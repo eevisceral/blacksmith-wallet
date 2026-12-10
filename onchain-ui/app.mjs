@@ -70,6 +70,7 @@ import {
   createKernel,
   FACTORY_NOT_DEPLOYED,
 } from './send.mjs';
+import { initPqUi, onPqTabOpen } from './pq-ui.mjs';
 
 const CREATE_NOTE =
   'No Kernel on this chain yet. Create Kernel deploys it. The owner wallet pays that gas. The address is already fixed, so funds sent here are already in it.';
@@ -887,22 +888,24 @@ function paintConnect() {
 }
 
 function paintTab(name) {
-  let tab = name === 'activity' || name === 'skill' ? name : 'wallet';
-  if (!eoa && tab === 'activity') tab = 'wallet';
+  let tab = name === 'activity' || name === 'skill' || name === 'pq' ? name : 'wallet';
+  if (!eoa && (tab === 'activity' || tab === 'pq')) tab = 'wallet';
   document.body.dataset.tab = tab;
-  for (const id of ['wallet', 'activity', 'skill']) {
+  for (const id of ['wallet', 'pq', 'activity', 'skill']) {
     const b = $('tab-' + id);
     const on = id === tab;
     b.setAttribute('aria-selected', String(on));
     b.tabIndex = on ? 0 : -1;
   }
   $('panel-wallet').hidden = tab !== 'wallet';
+  $('panel-pq').hidden = tab !== 'pq';
   $('panel-activity').hidden = tab !== 'activity';
   $('panel-skill').hidden = tab !== 'skill';
   syncDock();
   $('skillOpen').setAttribute('aria-expanded', String(tab === 'skill'));
   placeConnect();
   if (tab === 'skill') showSkill();
+  if (tab === 'pq' && eoa) onPqTabOpen();
   if (tab === 'wallet' && eoa) setGo();
 }
 
@@ -1908,11 +1911,11 @@ $('askList').onclick = (e) => {
   btn.closest('.ask')?.toggleAttribute('data-open', !open);
 };
 $('tabs').onkeydown = (e) => {
-  const order = ['wallet', 'activity', 'skill'];
+  const order = ['wallet', 'pq', 'activity', 'skill'];
   const i = order.indexOf(document.body.dataset.tab);
   if (i < 0 || (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft')) return;
   e.preventDefault();
-  const n = order[(i + (e.key === 'ArrowRight' ? 1 : 2)) % 3];
+  const n = order[(i + (e.key === 'ArrowRight' ? 1 : order.length - 1)) % order.length];
   paintTab(n);
   $('tab-' + n).focus();
 };
@@ -2068,3 +2071,11 @@ loadSkill();
 paintSelectAll();
 placeConnect();
 setGo();
+initPqUi({
+  getEoa: () => eoa,
+  getChainId: () => chainId,
+  getProvider: () => provider,
+  getRpcUrl: () => getRpcUrl(),
+  isExclusiveRpc: () => Boolean(customRpc() || alchOn()),
+  setStatus,
+});
