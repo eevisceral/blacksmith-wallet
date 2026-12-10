@@ -1,0 +1,285 @@
+/**
+ * Ethereum L1 Chain Evidence & Block-Pinned Vault Reader (W05).
+ * Deterministic Verified / Degraded / Disputed / Reconciling state machine.
+ * Shared by onchain-ui/ and mcp/ with zero external dependencies.
+ */
+
+import { keccak256 } from '../onchain-ui/keccak.mjs';
+import { ETHEREUM_L1_CHAIN_ID, GAS_BOUNDS, OP_KIND, TIMING, ZERO_BYTES32 } from './constants.mjs';
+import {
+  VAULT_SELECTORS,
+  computeEip7623Floor,
+  decodeAddressReturn,
+  decodeBytes32Return,
+  decodePendingRecovery,
+  decodeVaultState,
+} from './abi.mjs';
+import { computeKeyFingerprint, hexToBytes, normalizeAddress, normalizeBytes32 } from './codec.mjs';
+import { FIRST_RELEASE_PROFILE_ID } from './manifest.mjs';
+
+export const ETHEREUM_L1_GENESIS_HASH =
+  '0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3';
+
+export const EVIDENCE_STATE = Object.freeze({
+  VERIFIED: 'Verified',
+  DEGRADED: 'Degraded',
+  DISPUTED: 'Disputed',
+  RECONCILING: 'Reconciling',
+});
+
+function parseHexNum(v) {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return BigInt(Math.floor(v));
+  if (typeof v === 'string' && /^0x[0-9a-fA-F]+$/.test(v)) return BigInt(v);
+  return null;
+}
+
+function normHash(h) {
+  return typeof h === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h) ? h.toLowerCase() : null;
+}
+
+export function gasCeilingForOp(opKind) {
+  if (opKind === OP_KIND.PAY || opKind === OP_KIND.VOID || opKind === OP_KIND.CANCEL_RECOVERY) {
+    return GAS_BOUNDS.BUDGET_ORDINARY_GAS;
+  }
+  return GAS_BOUNDS.BUDGET_HEAVY_GAS;
+}
+
+/**
+ * Evaluate chain evidence into Verified / Degraded / Disputed / Reconciling.
+ */
+export function evaluateChainEvidence({
+  chainId,
+  latestBlock = null,
+  finalizedBlock = null,
+  genesisHash = null,
+  codeHash = null,
+  expectedCodeHash = null,
+  corroborationFinalized = [],
+  priorFinalized = null,
+  reconciling = false,
+  exclusiveRpc = false,
+  nowSec = Math.floor(Date.now() / 1000),
+  maxAgeSec = TIMING.SIGNING_FRESHNESS_MAX_SEC,
+}) {
+  const reasons = [];
+  const cid = parseHexNum(chainId);
+  const latestNum = latestBlock ? parseHexNum(latestBlock.number) : null;
+  const latestHash = latestBlock ? normHash(latestBlock.hash) : null;
+  const latestTs = latestBlock ? parseHexNum(latestBlock.timestamp) : null;
+  const finNum = finalizedBlock ? parseHexNum(finalizedBlock.number) : null;
+  const finHash = finalizedBlock ? normHash(finalizedBlock.hash) : null;
+  const ageSec = latestTs !== null ? Number(BigInt(Math.floor(nowSec)) - latestTs) : null;
+
+  let disputed = false;
+  let degraded = false;
+
+  if (cid !== ETHEREUM_L1_CHAIN_ID) {
+    disputed = true;
+    reasons.push(`Chain ID ${cid ?? 'unknown'} is not Ethereum L1 (1).`);
+  }
+
+  if (genesisHash) {
+    const g = normHash(genesisHash);
+    if (!g || g !== ETHEREUM_L1_GENESIS_HASH) {
+      disputed = true;
+      reasons.push('Genesis block hash does not match Ethereum L1.');
+    }
+  }
+
+  let codeVerified = null;
+  if (expectedCodeHash && codeHash) {
+    const exp = normalizeBytes32(expectedCodeHash);
+    const got = normalizeBytes32(codeHash);
+    if (got !== exp) {
+      disputed = true;
+      codeVerified = false;
+      reasons.push(`Vault runtime code hash mismatch (got ${got.slice(0, 14)}…, expected ${exp.slice(0, 14)}…).`);
+    } else {
+      codeVerified = true;
+    }
+  }
+
+  // Detect finalized-head contradiction against prior observed finalized checkpoint
+  if (priorFinalized && finNum !== null && finHash) {
+    const pNum = parseHexNum(priorFinalized.number);
+    const pHash = normHash(priorFinalized.hash);
+    if (pNum !== null && pHash) {
+      if (finNum === pNum && finHash !== pHash) {
+        disputed = true;
+        reasons.push(`Conflicting finalized block hash at height ${finNum}.`);
+      } else if (finNum < pNum) {
+        disputed = true;
+        reasons.push(`Finalized block rolled back from ${pNum} to ${finNum}.`);
+      }
+    }
+  }
+
+  // Corroborate finalized head across independent RPC sources when supplied
+  let corroborated = false;
+  if (Array.isArray(corroborationFinalized) && corroborationFinalized.length > 0) {
+    let agreed = 0;
+    for (const alt of corroborationFinalized) {
+      if (!alt || alt.error) {
+        degraded = true;
+        reasons.push('Corroboration RPC unavailable.');
+        continue;
+      }
+      const aNum = parseHexNum(alt.number);
+      const aHash = normHash(alt.hash);
+      if (finNum !== null && finHash && aNum !== null && aHash) {
+        if (aNum === finNum && aHash !== finHash) {
+          disputed = true;
+          reasons.push(`Independent RPC disagrees on finalized hash at height ${finNum}.`);
+        } else {
+          agreed++;
+        }
+      }
+    }
+    corroborated = agreed > 0;
+  }
+
+  if (!latestBlock || latestNum === null || !latestHash || latestTs === null) {
+    degraded = true;
+    reasons.push('Latest block header unavailable.');
+  } else if (ageSec !== null && ageSec > maxAgeSec) {
+    degraded = true;
+    reasons.push(`Latest block is stale (${ageSec}s old; max ${maxAgeSec}s for signing).`);
+  }
+
+  if (!finalizedBlock || finNum === null || !finHash) {
+    degraded = true;
+    reasons.push('Finalized checkpoint unavailable.');
+  }
+
+  let state = EVIDENCE_STATE.VERIFIED;
+  if (disputed) state = EVIDENCE_STATE.DISPUTED;
+  else if (reconciling) state = EVIDENCE_STATE.RECONCILING;
+  else if (degraded) state = EVIDENCE_STATE.DEGRADED;
+
+  return {
+    state,
+    reasons,
+    chainId: cid !== null ? Number(cid) : null,
+    blockNumber: latestNum !== null ? Number(latestNum) : null,
+    blockHash: latestHash,
+    blockTimestamp: latestTs !== null ? Number(latestTs) : null,
+    finalizedNumber: finNum !== null ? Number(finNum) : null,
+    finalizedHash: finHash,
+    ageSec,
+    codeHash: codeHash || null,
+    codeVerified,
+    corroborated,
+    exclusiveRpc: Boolean(exclusiveRpc),
+  };
+}
+
+/**
+ * Read PQVault state pinned to a single block hash/number via any JSON-RPC caller(method, params).
+ */
+export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}) {
+  const vault = normalizeAddress(vaultAddress);
+  const [chainHex, latestBlock, finalizedBlock] = await Promise.all([
+    rpcCall('eth_chainId', []),
+    rpcCall('eth_getBlockByNumber', ['latest', false]).catch(() => null),
+    rpcCall('eth_getBlockByNumber', ['finalized', false]).catch(() => null),
+  ]);
+
+  const pinTag =
+    (latestBlock && normHash(latestBlock.hash)) ||
+    (latestBlock && latestBlock.number) ||
+    'latest';
+
+  const [codeHex, balHex] = await Promise.all([
+    rpcCall('eth_getCode', [vault, pinTag]),
+    rpcCall('eth_getBalance', [vault, pinTag]),
+  ]);
+
+  const deployed = typeof codeHex === 'string' && codeHex !== '0x' && codeHex !== '0x0';
+  const codeHash = deployed ? keccak256(hexToBytes(codeHex)) : ZERO_BYTES32;
+  const balanceWei = parseHexNum(balHex) ?? 0n;
+
+  let state = null;
+  let pending = null;
+  let verifier = null;
+  let profileId = null;
+
+  if (deployed) {
+    const [vsHex, prHex, verHex, pidHex] = await Promise.all([
+      rpcCall('eth_call', [{ to: vault, data: VAULT_SELECTORS.vaultState }, pinTag]),
+      rpcCall('eth_call', [{ to: vault, data: VAULT_SELECTORS.pendingRecovery }, pinTag]),
+      rpcCall('eth_call', [{ to: vault, data: VAULT_SELECTORS.verifier }, pinTag]),
+      rpcCall('eth_call', [{ to: vault, data: VAULT_SELECTORS.profileId }, pinTag]),
+    ]);
+    state = decodeVaultState(vsHex);
+    pending = decodePendingRecovery(prHex);
+    verifier = decodeAddressReturn(verHex);
+    profileId = decodeBytes32Return(pidHex);
+  }
+
+  let corroborationFinalized = [];
+  if (Array.isArray(opts.corroborationRpcCalls) && opts.corroborationRpcCalls.length > 0) {
+    corroborationFinalized = await Promise.all(
+      opts.corroborationRpcCalls.map((fn) =>
+        fn('eth_getBlockByNumber', ['finalized', false]).catch((e) => ({ error: e?.message || 'rpc failed' }))
+      )
+    );
+  }
+
+  const evidence = evaluateChainEvidence({
+    chainId: chainHex,
+    latestBlock,
+    finalizedBlock,
+    codeHash: deployed ? codeHash : null,
+    expectedCodeHash: opts.expectedCodeHash || null,
+    corroborationFinalized,
+    priorFinalized: opts.priorFinalized || null,
+    reconciling: Boolean(opts.reconciling),
+    exclusiveRpc: Boolean(opts.exclusiveRpc),
+    nowSec: opts.nowSec ?? Math.floor(Date.now() / 1000),
+    maxAgeSec: opts.maxAgeSec ?? TIMING.SIGNING_FRESHNESS_MAX_SEC,
+  });
+
+  if (deployed && profileId && profileId !== FIRST_RELEASE_PROFILE_ID && !opts.allowCustomProfile) {
+    evidence.reasons.push(`Vault profileId ${profileId.slice(0, 14)}… does not match First-Release L1 ETH profile.`);
+    if (evidence.state === EVIDENCE_STATE.VERIFIED) {
+      evidence.state = EVIDENCE_STATE.DISPUTED;
+    }
+  }
+
+  return {
+    vault,
+    deployed,
+    codeHash,
+    balanceWei,
+    verifier,
+    profileId,
+    state: state
+      ? {
+          ...state,
+          dailyPkFingerprint: computeKeyFingerprint(state.dailyPk),
+          recoveryPkFingerprint: computeKeyFingerprint(state.recoveryPk),
+        }
+      : null,
+    pending,
+    evidence,
+  };
+}
+
+/**
+ * Compute calldata floor and check gas estimate against engineering + EIP-7825 ceilings.
+ */
+export function checkGasBounds(opKind, calldataHex, estimatedGas) {
+  const floorGas = computeEip7623Floor(calldataHex);
+  const est = BigInt(estimatedGas);
+  const ceiling = gasCeilingForOp(opKind);
+  const hardCap = GAS_BOUNDS.EIP7825_70PCT_CEILING;
+  const effectiveCeiling = ceiling < hardCap ? ceiling : hardCap;
+  const required = est > floorGas ? est : floorGas;
+  return {
+    floorGas,
+    estimatedGas: est,
+    effectiveCeiling,
+    withinBounds: required <= effectiveCeiling,
+  };
+}

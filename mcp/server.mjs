@@ -4,9 +4,11 @@ import { TOOLS, callTool } from './tools.mjs';
 
 const SERVER_INFO = { name: 'blacksmith-v1-wallet', version: '0.2.0' };
 const INSTRUCTIONS = [
-  'Blacksmith wallet (Kernel 0.2.1 through 0.2.4, new accounts 0.2.4, EntryPoint v0.6 on Ethereum and Base).',
-  'Reads and drafts over JSON-RPC. Signing uses a local encrypted keystore and Kernel v2 session keys; private keys never appear in tool results.',
-  'submit_userop is dry-run unless live:true and policy.json allows it. Direct EntryPoint.handleOps — no bundler. Prefer session keys for agent sends. The human page is the local freeze. A hosted copy can lag it.',
+  'Blacksmith wallet (Kernel 0.2.1 through 0.2.4, new accounts 0.2.4, EntryPoint v0.6 on Ethereum and Base; plus non-custodial Ethereum L1 Post-Quantum Protected Account tools).',
+  'Reads and drafts over JSON-RPC. V1 signing uses a local encrypted keystore and Kernel v2 session keys; private keys never appear in tool results.',
+  'submit_userop is dry-run unless live:true and policy.json allows it. Direct EntryPoint.handleOps — no bundler. Prefer session keys for agent sends.',
+  'PQ tools (pq_inspect_vault, pq_draft_intent, pq_explain_envelope, pq_simulate_envelope, pq_deliver_envelope) are strictly non-custodial: MCP never holds, unlocks, or signs with PQ keys.',
+  'The human page is the local freeze. A hosted copy can lag it.',
 ].join(' ');
 
 function send(msg) {

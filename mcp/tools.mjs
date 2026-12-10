@@ -71,6 +71,7 @@ import { loadPolicy } from './policy.mjs';
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
 import { VERSION_HOST, gatewayUrl } from '../onchain-ui/host-pin.mjs';
+import { PQ_TOOLS, createPqHandlers } from './pq-tools.mjs';
 
 export { gatewayUrl, VERSION_HOST };
 export const WALLET_URL = gatewayUrl(1);
@@ -1389,7 +1390,10 @@ export const TOOLS = [
       },
     },
   },
+  ...PQ_TOOLS,
 ];
+
+const PQ_HANDLERS = createPqHandlers(withChain);
 
 const HANDLERS = {
   resolve_account: resolveAccount,
@@ -1403,6 +1407,7 @@ const HANDLERS = {
   session: sessionTool,
   sign_userop: signUserOpTool,
   submit_userop: submitUserOpTool,
+  ...PQ_HANDLERS,
 };
 
 export async function callTool(name, args) {

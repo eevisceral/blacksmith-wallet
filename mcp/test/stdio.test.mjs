@@ -71,6 +71,11 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
         'session',
         'sign_userop',
         'submit_userop',
+        'pq_inspect_vault',
+        'pq_draft_intent',
+        'pq_explain_envelope',
+        'pq_simulate_envelope',
+        'pq_deliver_envelope',
       ],
     );
 
