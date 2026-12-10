@@ -57,6 +57,8 @@ export function evaluateChainEvidence({
   expectedCodeHash = null,
   corroborationFinalized = [],
   priorFinalized = null,
+  consensusCheckpoint = null,
+  checkpointBlock = null,
   reconciling = false,
   exclusiveRpc = false,
   nowSec = Math.floor(Date.now() / 1000),
@@ -139,6 +141,61 @@ export function evaluateChainEvidence({
     corroborated = agreed > 0;
   }
 
+  // Optional trusted consensus / light-client checkpoint verification (e.g. Helios)
+  let checkpointVerified = false;
+  if (consensusCheckpoint) {
+    const cpNum = parseHexNum(consensusCheckpoint.blockNumber);
+    const cpHash = consensusCheckpoint.blockHash ? normHash(consensusCheckpoint.blockHash) : null;
+    const cpRoot = consensusCheckpoint.stateRoot ? normHash(consensusCheckpoint.stateRoot) : null;
+    if (cpNum === null || (!cpHash && !cpRoot)) {
+      disputed = true;
+      reasons.push('Consensus checkpoint must provide blockNumber and blockHash and/or stateRoot.');
+    } else {
+      const matched = [];
+      if (finalizedBlock && finNum === cpNum) matched.push(finalizedBlock);
+      if (latestBlock && latestNum === cpNum) matched.push(latestBlock);
+      if (checkpointBlock) {
+        const cbNum = parseHexNum(checkpointBlock.number);
+        if (cbNum !== cpNum) {
+          disputed = true;
+          reasons.push(`Checkpoint block height ${cbNum ?? 'unknown'} does not match expected ${cpNum}.`);
+        } else {
+          matched.push(checkpointBlock);
+        }
+      }
+
+      if (matched.length === 0) {
+        degraded = true;
+        reasons.push(`No observed block header at consensus checkpoint height ${cpNum}.`);
+      } else {
+        let allOk = true;
+        for (const blk of matched) {
+          if (cpHash) {
+            const gotHash = normHash(blk.hash);
+            if (!gotHash || gotHash !== cpHash) {
+              disputed = true;
+              allOk = false;
+              reasons.push(`Consensus checkpoint blockHash mismatch at block ${cpNum}.`);
+            }
+          }
+          if (cpRoot) {
+            const gotRoot = normHash(blk.stateRoot);
+            if (!gotRoot) {
+              degraded = true;
+              allOk = false;
+              reasons.push(`Block header at consensus checkpoint ${cpNum} is missing stateRoot.`);
+            } else if (gotRoot !== cpRoot) {
+              disputed = true;
+              allOk = false;
+              reasons.push(`Consensus checkpoint stateRoot mismatch at block ${cpNum}.`);
+            }
+          }
+        }
+        checkpointVerified = allOk;
+      }
+    }
+  }
+
   if (!latestBlock || latestNum === null || !latestHash || latestTs === null) {
     degraded = true;
     reasons.push('Latest block header unavailable.');
@@ -170,6 +227,7 @@ export function evaluateChainEvidence({
     codeHash: codeHash || null,
     codeVerified,
     corroborated,
+    checkpointVerified,
     exclusiveRpc: Boolean(exclusiveRpc),
   };
 }
@@ -226,6 +284,16 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
     );
   }
 
+  let checkpointBlock = opts.checkpointBlock || null;
+  if (opts.consensusCheckpoint && !checkpointBlock) {
+    const cpNum = parseHexNum(opts.consensusCheckpoint.blockNumber);
+    const latNum = latestBlock ? parseHexNum(latestBlock.number) : null;
+    const finNum = finalizedBlock ? parseHexNum(finalizedBlock.number) : null;
+    if (cpNum !== null && cpNum !== latNum && cpNum !== finNum) {
+      checkpointBlock = await rpcCall('eth_getBlockByNumber', ['0x' + cpNum.toString(16), false]).catch(() => null);
+    }
+  }
+
   const evidence = evaluateChainEvidence({
     chainId: chainHex,
     latestBlock,
@@ -234,6 +302,8 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
     expectedCodeHash: opts.expectedCodeHash || null,
     corroborationFinalized,
     priorFinalized: opts.priorFinalized || null,
+    consensusCheckpoint: opts.consensusCheckpoint || null,
+    checkpointBlock,
     reconciling: Boolean(opts.reconciling),
     exclusiveRpc: Boolean(opts.exclusiveRpc),
     nowSec: opts.nowSec ?? Math.floor(Date.now() / 1000),

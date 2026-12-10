@@ -59,6 +59,15 @@ async function rpc(url, method, params = []) {
   return json.result;
 }
 
+async function waitReceipt(url, txHash) {
+  for (let i = 0; i < 40; i++) {
+    const rec = await rpc(url, 'eth_getTransactionReceipt', [txHash]);
+    if (rec) return rec;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`receipt timeout for ${txHash}`);
+}
+
 async function waitForAnvil(url) {
   for (let i = 0; i < 40; i++) {
     try {
@@ -155,7 +164,7 @@ test('Cross-component E2E: Rust blacksmith-signer -> pq-protocol + MCP pq-tools 
     const verifierTx = await rpc(rpcUrl, 'eth_sendTransaction', [
       { from: deployer, data: verifierBytecode, gas: '0x500000' },
     ]);
-    const verifierReceipt = await rpc(rpcUrl, 'eth_getTransactionReceipt', [verifierTx]);
+    const verifierReceipt = await waitReceipt(rpcUrl, verifierTx);
     assert.equal(verifierReceipt.status, '0x1', 'verifier deploy failed');
     const verifierAddr = verifierReceipt.contractAddress;
 
@@ -173,7 +182,7 @@ test('Cross-component E2E: Rust blacksmith-signer -> pq-protocol + MCP pq-tools 
     const factoryTx = await rpc(rpcUrl, 'eth_sendTransaction', [
       { from: deployer, data: factoryBytecode + factoryArgs, gas: '0x500000' },
     ]);
-    const factoryReceipt = await rpc(rpcUrl, 'eth_getTransactionReceipt', [factoryTx]);
+    const factoryReceipt = await waitReceipt(rpcUrl, factoryTx);
     assert.equal(factoryReceipt.status, '0x1', 'factory deploy failed');
     const factoryAddr = factoryReceipt.contractAddress;
 
@@ -208,7 +217,7 @@ test('Cross-component E2E: Rust blacksmith-signer -> pq-protocol + MCP pq-tools 
     const createTx = await rpc(rpcUrl, 'eth_sendTransaction', [
       { from: deployer, to: factoryAddr, data: createData, gas: '0x500000' },
     ]);
-    const createReceipt = await rpc(rpcUrl, 'eth_getTransactionReceipt', [createTx]);
+    const createReceipt = await waitReceipt(rpcUrl, createTx);
     assert.equal(createReceipt.status, '0x1', 'createVault failed');
 
     // Fund the deployed PQVault with 2 ETH
@@ -220,7 +229,7 @@ test('Cross-component E2E: Rust blacksmith-signer -> pq-protocol + MCP pq-tools 
         gas: '0x10000',
       },
     ]);
-    const fundReceipt = await rpc(rpcUrl, 'eth_getTransactionReceipt', [fundTx]);
+    const fundReceipt = await waitReceipt(rpcUrl, fundTx);
     assert.equal(fundReceipt.status, '0x1', 'vault funding failed');
 
     // 3. Draft PAY UnsignedIntent via MCP `pq_draft_intent`
@@ -321,7 +330,7 @@ test('Cross-component E2E: Rust blacksmith-signer -> pq-protocol + MCP pq-tools 
     const payTx = await rpc(rpcUrl, 'eth_sendTransaction', [
       { from: deployer, to: predictedVault, data: calldata, gas: '0x4c4b40' }, // 5,000,000 gas ceiling
     ]);
-    const payReceipt = await rpc(rpcUrl, 'eth_getTransactionReceipt', [payTx]);
+    const payReceipt = await waitReceipt(rpcUrl, payTx);
     assert.equal(payReceipt.status, '0x1', 'onchain PQVault.pay must succeed');
 
     const gasUsed = Number.parseInt(payReceipt.gasUsed, 16);

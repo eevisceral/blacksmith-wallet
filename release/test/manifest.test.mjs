@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import { slhKeygen } from '../../pq-protocol/test/slh-dsa-ref.mjs';
 import {
   MAX_FREEZE_CHUNKS,
@@ -11,9 +16,12 @@ import {
   buildReleaseManifest,
   canonicalJson,
   computeManifestDigest,
+  fetchAndVerifyDualMirrors,
+  generateReleaseRootKey,
   inspectFreezeDist,
   rootKeyId,
   signReleaseManifest,
+  verifyDualMirrorQuorum,
   verifyReleaseManifest,
 } from '../manifest.mjs';
 
@@ -190,4 +198,196 @@ test('W15-W17: computeManifestDigest changes when any payload field mutates', ()
   const mutatedPayload = structuredClone(m.payload);
   mutatedPayload.tuf.version = 2;
   assert.notEqual(computeManifestDigest(mutatedPayload), m.manifestDigest);
+});
+
+test('W15-W17: offline root ceremony CLI + dual-mirror quorum verification (success and divergence/tamper)', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'blacksmith-ceremony-'));
+  let srv1 = null;
+  let srv2 = null;
+
+  try {
+    const cliPath = join(repoRoot, 'release/cli.mjs');
+    const sk1 = join(tmp, 'root1.secret.json');
+    const pk1 = join(tmp, 'root1.public.json');
+    const sk2 = join(tmp, 'root2.secret.json');
+    const pk2 = join(tmp, 'root2.public.json');
+    const unsignedPath = join(tmp, 'unsigned.json');
+    const signedPath = join(tmp, 'signed.json');
+
+    // 1. Offline ceremony keygen for 2 independent root signers
+    const pub1 = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'keygen', '--out', sk1, '--pub-out', pk1], {
+        encoding: 'utf8',
+      })
+    );
+    const pub2 = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'keygen', '--out', sk2, '--pub-out', pk2], {
+        encoding: 'utf8',
+      })
+    );
+    assert.notEqual(pub1.keyId, pub2.keyId);
+    assert.equal(pub1.algorithm, 'SLH-DSA-SHA2-128s');
+
+    // 2. Generate threshold=2 manifest and sign with both offline root keys
+    execFileSync(
+      process.execPath,
+      [
+        cliPath,
+        'generate',
+        '--out',
+        unsignedPath,
+        '--version',
+        '4',
+        '--threshold',
+        '2',
+        '--expires',
+        '2027-06-01T00:00:00Z',
+        '--root-key',
+        pk1,
+        '--root-key',
+        pk2,
+      ],
+      { encoding: 'utf8' }
+    );
+
+    const signOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliPath, 'sign', '--manifest', unsignedPath, '--key', sk1, '--key', sk2, '--out', signedPath],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(signOut.status, 'signed');
+    assert.equal(signOut.signatureCount, 2);
+
+    // 3. CLI verify with both public root keys + hash anchor
+    const verifyOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliPath,
+          'verify',
+          '--manifest',
+          signedPath,
+          '--anchor',
+          signOut.manifestDigest,
+          '--min-version',
+          '4',
+          '--root-key',
+          pk1,
+          '--root-key',
+          pk2,
+          '--require-signatures',
+        ],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(verifyOut.ok, true);
+    assert.equal(verifyOut.verifiedSignatures, 2);
+
+    // 4. Dual-mirror HTTP quorum verification
+    const signedRaw = readFileSync(signedPath, 'utf8');
+    const signedObj = JSON.parse(signedRaw);
+
+    srv1 = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(signedRaw);
+    });
+    srv2 = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(signedRaw);
+    });
+    await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+    await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+
+    const url1 = `http://127.0.0.1:${srv1.address().port}/manifest.json`;
+    const url2 = `http://127.0.0.1:${srv2.address().port}/manifest.json`;
+
+    const { stdout: cliMirrorStdout } = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        'verify-mirrors',
+        '--mirror',
+        url1,
+        '--mirror',
+        url2,
+        '--anchor',
+        signOut.manifestDigest,
+        '--min-version',
+        '4',
+        '--root-key',
+        pk1,
+        '--root-key',
+        pk2,
+        '--require-signatures',
+      ],
+      { encoding: 'utf8' }
+    );
+    const cliMirrorOut = JSON.parse(cliMirrorStdout);
+    assert.equal(cliMirrorOut.ok, true);
+    assert.equal(cliMirrorOut.mirrorCount, 2);
+    assert.equal(cliMirrorOut.agreedDigest, signOut.manifestDigest);
+    assert.equal(cliMirrorOut.verifiedSignatures, 2);
+
+    // 5. Rejects single mirror (< 2) and duplicate mirror URL
+    const single = verifyDualMirrorQuorum(
+      [{ mirrorId: 'm1', url: url1, manifest: signedObj }],
+      repoRoot,
+      { trustedRootKeys: [pub1, pub2], now: '2026-12-10T12:00:00Z' }
+    );
+    assert.equal(single.ok, false);
+
+    const dupUrl = await fetchAndVerifyDualMirrors([url1, url1], repoRoot, {
+      trustedRootKeys: [pub1, pub2],
+      now: '2026-12-10T12:00:00Z',
+    });
+    assert.equal(dupUrl.ok, false);
+    assert.ok(dupUrl.errors.some((e) => e.includes('duplicate mirror url')));
+
+    // 6. Rejects divergent mirror payload / digest
+    const altKey1 = generateReleaseRootKey({ seed: new Uint8Array(48).fill(0x5a) });
+    const altManifest = signReleaseManifest(
+      buildReleaseManifest(repoRoot, {
+        version: 5,
+        expires: '2027-06-01T00:00:00Z',
+        threshold: 2,
+        rootKeyIds: [pub1.keyId, pub2.keyId],
+      }),
+      [
+        JSON.parse(readFileSync(sk1, 'utf8')),
+        JSON.parse(readFileSync(sk2, 'utf8')),
+      ]
+    );
+    assert.ok(altKey1.publicBundle.keyId);
+    const divergent = verifyDualMirrorQuorum(
+      [
+        { mirrorId: 'mirror-a', url: url1, manifest: signedObj },
+        { mirrorId: 'mirror-b', url: url2, manifest: altManifest },
+      ],
+      repoRoot,
+      { trustedRootKeys: [pub1, pub2], now: '2026-12-10T12:00:00Z' }
+    );
+    assert.equal(divergent.ok, false);
+    assert.ok(divergent.errors.some((e) => e.includes('mirror divergence')));
+
+    // 7. Rejects tampered signature on second mirror
+    const badMirror = structuredClone(signedObj);
+    const s0 = badMirror.signatures[0].signature;
+    badMirror.signatures[0].signature = s0.slice(0, -1) + (s0.endsWith('0') ? '1' : '0');
+    const tampered = verifyDualMirrorQuorum(
+      [
+        { mirrorId: 'mirror-a', url: url1, manifest: signedObj },
+        { mirrorId: 'mirror-b', url: url2, manifest: badMirror },
+      ],
+      repoRoot,
+      { trustedRootKeys: [pub1, pub2], now: '2026-12-10T12:00:00Z' }
+    );
+    assert.equal(tampered.ok, false);
+    assert.ok(tampered.errors.some((e) => e.includes('invalid SLH-DSA-SHA2-128s signature')));
+  } finally {
+    if (srv1) srv1.close();
+    if (srv2) srv2.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

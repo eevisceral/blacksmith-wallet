@@ -338,11 +338,18 @@ pub fn decrypt_keystore(
 }
 
 /// Enforce Unix `0600` permissions on a secret file before reading it.
+/// On non-Unix platforms (e.g. Windows), verifies the path exists and is a regular file.
 pub fn assert_strict_permissions(path: &Path) -> Result<(), KeystoreError> {
+    let meta = fs::metadata(path).map_err(|e| KeystoreError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(KeystoreError::InsecurePermissions(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path).map_err(|e| KeystoreError::Io(e.to_string()))?;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(KeystoreError::InsecurePermissions(format!(
@@ -387,6 +394,13 @@ pub fn write_keystore_file(path: &Path, ks: &EncryptedKeystore) -> Result<(), Ke
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
             .map_err(|e| KeystoreError::Io(e.to_string()))?;
+    }
+
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            fs::remove_file(path).map_err(|e| KeystoreError::Io(e.to_string()))?;
+        }
     }
 
     fs::rename(&tmp_path, path).map_err(|e| KeystoreError::Io(e.to_string()))?;

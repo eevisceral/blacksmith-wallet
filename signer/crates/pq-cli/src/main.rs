@@ -310,6 +310,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
         "bearerToken": token.expose_for_session_setup(),
     });
     println!("{}", serde_json::to_string_pretty(&banner).unwrap());
+    let _ = io::stdout().flush();
     daemon.serve_forever()
 }
 

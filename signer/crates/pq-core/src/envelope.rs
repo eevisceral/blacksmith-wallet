@@ -141,8 +141,10 @@ impl UnsignedIntent {
     }
 }
 
+pub type ValidatedEnvelope = (Vec<u8>, Operation, [u8; 32], Vec<Vec<u8>>);
+
 impl SignedEnvelope {
-    pub fn validate(&self) -> Result<(Vec<u8>, Operation, [u8; 32], Vec<Vec<u8>>), ProtocolError> {
+    pub fn validate(&self) -> Result<ValidatedEnvelope, ProtocolError> {
         let serialized = serde_json::to_vec(self)
             .map_err(|e| ProtocolError::new("INVALID_SCHEMA", e.to_string()))?;
         if serialized.len() > SIGNED_ENVELOPE_MAX_BYTES {

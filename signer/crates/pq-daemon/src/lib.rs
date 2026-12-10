@@ -823,7 +823,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     if n == 0 || request_line.len() > MAX_HEADER_BYTES {
         return Err((400, "BAD_REQUEST".into(), "Empty or oversized request line".into()));
     }
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() != 3 {
         return Err((400, "BAD_REQUEST".into(), "Malformed HTTP request line".into()));
     }

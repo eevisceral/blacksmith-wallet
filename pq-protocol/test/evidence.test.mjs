@@ -177,3 +177,83 @@ test('checkGasBounds enforces ordinary and heavy ceilings', () => {
   const rotOk = checkGasBounds(OP_KIND.ROTATE, '0x' + 'ab'.repeat(200), 6_000_000n);
   assert.equal(rotOk.withinBounds, true);
 });
+
+test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalates mismatches to Disputed', async () => {
+  const now = 1_800_000_000;
+  const SR1 = '0x' + '44'.repeat(32);
+  const SR2 = '0x' + '55'.repeat(32);
+  const latest = { number: '0x100', hash: H1, stateRoot: SR1, timestamp: '0x' + (now - 10).toString(16) };
+  const finalized = { number: '0xe0', hash: H2, stateRoot: SR2 };
+
+  // Matching finalized blockHash + stateRoot -> Verified + checkpointVerified
+  const ok = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    consensusCheckpoint: { blockNumber: '0xe0', blockHash: H2, stateRoot: SR2 },
+    nowSec: now,
+  });
+  assert.equal(ok.state, EVIDENCE_STATE.VERIFIED);
+  assert.equal(ok.checkpointVerified, true);
+
+  // Mismatched blockHash -> Disputed
+  const badHash = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    consensusCheckpoint: { blockNumber: 0xe0, blockHash: H3 },
+    nowSec: now,
+  });
+  assert.equal(badHash.state, EVIDENCE_STATE.DISPUTED);
+  assert.equal(badHash.checkpointVerified, false);
+  assert.match(badHash.reasons.join(' '), /blockHash mismatch/i);
+
+  // Mismatched stateRoot -> Disputed
+  const badRoot = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    consensusCheckpoint: { blockNumber: 0xe0, blockHash: H2, stateRoot: H3 },
+    nowSec: now,
+  });
+  assert.equal(badRoot.state, EVIDENCE_STATE.DISPUTED);
+  assert.equal(badRoot.checkpointVerified, false);
+  assert.match(badRoot.reasons.join(' '), /stateRoot mismatch/i);
+
+  // Missing header at checkpoint height -> Degraded
+  const missing = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    consensusCheckpoint: { blockNumber: 0xd0, blockHash: H3 },
+    nowSec: now,
+  });
+  assert.equal(missing.state, EVIDENCE_STATE.DEGRADED);
+  assert.equal(missing.checkpointVerified, false);
+
+  // inspectVaultAtPinnedBlock auto-fetches historical checkpoint block when height differs from latest/finalized
+  const rpcCall = async (method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber' && params[0] === 'latest') return latest;
+    if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') return finalized;
+    if (method === 'eth_getBlockByNumber' && params[0] === '0xd0') {
+      return { number: '0xd0', hash: H3, stateRoot: SR2 };
+    }
+    if (method === 'eth_getCode') return '0x';
+    if (method === 'eth_getBalance') return '0x0';
+    throw new Error('unexpected ' + method);
+  };
+  const fetchedOk = await inspectVaultAtPinnedBlock(rpcCall, VAULT, {
+    nowSec: now,
+    consensusCheckpoint: { blockNumber: 0xd0, blockHash: H3, stateRoot: SR2 },
+  });
+  assert.equal(fetchedOk.evidence.state, EVIDENCE_STATE.VERIFIED);
+  assert.equal(fetchedOk.evidence.checkpointVerified, true);
+
+  const fetchedDisputed = await inspectVaultAtPinnedBlock(rpcCall, VAULT, {
+    nowSec: now,
+    consensusCheckpoint: { blockNumber: 0xd0, blockHash: H1 },
+  });
+  assert.equal(fetchedDisputed.evidence.state, EVIDENCE_STATE.DISPUTED);
+  assert.equal(fetchedDisputed.evidence.checkpointVerified, false);
+});

@@ -13,7 +13,7 @@
  * 3. TUF-style monotonic version (anti-rollback) and UTC expiration (anti-freeze) checks
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { keccak256 } from '../mcp/eth-crypto.mjs';
@@ -25,6 +25,7 @@ import {
 } from '../onchain-ui/host-pin.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../pq-protocol/manifest.mjs';
 import {
+  slhKeygen,
   slhSignExternal,
   slhVerifyExternal,
 } from '../pq-protocol/test/slh-dsa-ref.mjs';
@@ -276,6 +277,35 @@ export function rootKeyId(publicKeyBytes) {
 }
 
 /**
+ * Offline SLH-DSA-SHA2-128s release root ceremony key generation.
+ * Uses OS CSPRNG (`randomBytes(48)`) unless an explicit 48-byte `seed` is passed for deterministic tests.
+ */
+export function generateReleaseRootKey(opts = {}) {
+  const seed =
+    opts.seed instanceof Uint8Array
+      ? opts.seed
+      : typeof opts.seed === 'string'
+        ? hexToBytes(opts.seed, 48)
+        : new Uint8Array(randomBytes(48));
+  if (seed.length !== 48) {
+    throw new Error(`SLH-DSA-SHA2-128s root seed must be 48 bytes, got ${seed.length}`);
+  }
+  const { pk, sk } = slhKeygen(seed);
+  const keyId = rootKeyId(pk);
+  return {
+    keyId,
+    algorithm: 'SLH-DSA-SHA2-128s',
+    publicKey: bytesToHex(pk),
+    secretKey: bytesToHex(sk),
+    publicBundle: {
+      keyId,
+      algorithm: 'SLH-DSA-SHA2-128s',
+      publicKey: bytesToHex(pk),
+    },
+  };
+}
+
+/**
  * Sign a release manifest with one or more SLH-DSA-SHA2-128s root keys.
  * Enforces verify-before-export on every signature before returning.
  *
@@ -502,4 +532,121 @@ export function verifyReleaseManifest(manifest, repoRoot, opts = {}) {
     verifiedSignatures,
     errors,
   };
+}
+
+/**
+ * Verify identical release manifest digest, canonical payload, and signatures across
+ * at least 2 independent distribution mirrors (W15–W17 dual-mirror quorum).
+ *
+ * @param {Array<{ mirrorId: string, url?: string, manifest: object }>} mirrors
+ * @param {string} repoRoot
+ * @param {object} opts - passed through to verifyReleaseManifest
+ */
+export function verifyDualMirrorQuorum(mirrors, repoRoot, opts = {}) {
+  const errors = [];
+  if (!Array.isArray(mirrors) || mirrors.length < 2) {
+    return {
+      ok: false,
+      mirrorCount: Array.isArray(mirrors) ? mirrors.length : 0,
+      agreedDigest: null,
+      verifiedSignatures: 0,
+      errors: ['dual-mirror quorum requires at least 2 independent mirror sources'],
+    };
+  }
+
+  const seenIds = new Set();
+  const seenUrls = new Set();
+  let referenceDigest = null;
+  let referencePayloadCanon = null;
+  let referenceSigFingerprint = null;
+  let verifiedSignatures = 0;
+
+  for (const entry of mirrors) {
+    const id = String(entry?.mirrorId || '').trim();
+    if (!id) {
+      errors.push('mirror entry missing mirrorId');
+      continue;
+    }
+    if (seenIds.has(id)) {
+      errors.push(`duplicate mirrorId: ${id}`);
+      continue;
+    }
+    seenIds.add(id);
+
+    if (entry.url) {
+      const normUrl = String(entry.url).trim();
+      if (seenUrls.has(normUrl)) {
+        errors.push(`duplicate mirror url: ${normUrl}`);
+        continue;
+      }
+      seenUrls.add(normUrl);
+    }
+
+    const res = verifyReleaseManifest(entry.manifest, repoRoot, opts);
+    if (!res.ok) {
+      for (const err of res.errors) {
+        errors.push(`[${id}] ${err}`);
+      }
+      continue;
+    }
+
+    const canonPayload = canonicalJson(entry.manifest.payload);
+    const sigList = Array.isArray(entry.manifest.signatures)
+      ? [...entry.manifest.signatures]
+          .map((s) => `${s.keyId}:${s.algorithm}:${String(s.signature || '').toLowerCase()}`)
+          .sort()
+          .join('|')
+      : '';
+
+    if (referenceDigest === null) {
+      referenceDigest = res.manifestDigest;
+      referencePayloadCanon = canonPayload;
+      referenceSigFingerprint = sigList;
+      verifiedSignatures = res.verifiedSignatures;
+    } else {
+      if (res.manifestDigest !== referenceDigest) {
+        errors.push(
+          `mirror divergence on ${id}: manifestDigest ${res.manifestDigest} != ${referenceDigest}`
+        );
+      }
+      if (canonPayload !== referencePayloadCanon) {
+        errors.push(`mirror divergence on ${id}: canonical payload mismatch`);
+      }
+      if (sigList !== referenceSigFingerprint) {
+        errors.push(`mirror divergence on ${id}: signature set mismatch`);
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0 && referenceDigest !== null && seenIds.size >= 2,
+    mirrorCount: seenIds.size,
+    agreedDigest: errors.length === 0 ? referenceDigest : null,
+    verifiedSignatures: errors.length === 0 ? verifiedSignatures : 0,
+    errors,
+  };
+}
+
+/**
+ * Load manifests from local paths or HTTP(S) URLs and verify dual-mirror quorum.
+ */
+export async function fetchAndVerifyDualMirrors(sources, repoRoot, opts = {}) {
+  const mirrors = [];
+  for (let i = 0; i < sources.length; i++) {
+    const src = sources[i];
+    const url = typeof src === 'string' ? src : src.url;
+    const mirrorId = (typeof src === 'object' && src.mirrorId) || `mirror-${i + 1}`;
+    let text;
+    if (/^https?:\/\//i.test(url)) {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`failed to fetch mirror ${mirrorId} (${url}): HTTP ${resp.status}`);
+      }
+      text = await resp.text();
+    } else {
+      text = readFileSync(url.replace(/^file:\/\//i, ''), 'utf8');
+    }
+    mirrors.push({ mirrorId, url, manifest: JSON.parse(text) });
+  }
+  return verifyDualMirrorQuorum(mirrors, repoRoot, opts);
 }

@@ -34,6 +34,17 @@ impl NetworkState {
     }
 }
 
+/// Optional trusted consensus / light-client checkpoint (e.g. Helios) for blockHash/stateRoot pinning.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsensusCheckpoint {
+    pub block_number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChainProfile {
@@ -46,6 +57,8 @@ pub struct ChainProfile {
     pub max_reorg_depth: u64,
     pub min_quorum: usize,
     pub exclusive_private_rpc: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consensus_checkpoint: Option<ConsensusCheckpoint>,
 }
 
 impl ChainProfile {
@@ -60,6 +73,7 @@ impl ChainProfile {
             max_reorg_depth: 6,
             min_quorum: 2,
             exclusive_private_rpc: false,
+            consensus_checkpoint: None,
         }
     }
 }
@@ -70,6 +84,8 @@ pub struct BlockHeaderRef {
     pub number: u64,
     pub hash: String,
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +122,8 @@ pub struct RpcObservation {
     pub vault_state: VaultStateView,
     pub factory_code_hash: Option<String>,
     pub verifier_code_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_block: Option<BlockHeaderRef>,
 }
 
 /// Trait for fetching block-pinned observations from an RPC provider.
@@ -121,6 +139,7 @@ pub struct EvidenceReport {
     pub allows_signing: bool,
     pub allows_submission: bool,
     pub reduced_corroboration: bool,
+    pub checkpoint_verified: bool,
     pub healthy_sources: usize,
     pub quorum_required: usize,
     pub reasons: Vec<String>,
@@ -160,6 +179,11 @@ impl ChainEvidenceEvaluator {
 
     pub fn last_verified_vault(&self) -> Option<&VaultStateView> {
         self.last_verified_vault.as_ref()
+    }
+
+    /// Update the trusted consensus / light-client checkpoint (e.g. from Helios).
+    pub fn set_consensus_checkpoint(&mut self, checkpoint: Option<ConsensusCheckpoint>) {
+        self.profile.consensus_checkpoint = checkpoint;
     }
 
     /// Mark an active `Disputed` or `Reconciling` state as having completed independent
@@ -214,11 +238,13 @@ impl ChainEvidenceEvaluator {
                 NetworkState::Degraded
             };
             self.current_state = next_state;
-            return self.build_report(next_state, 0, quorum_required, reasons, None, None, None);
+            return self.build_report(next_state, false, 0, quorum_required, reasons, None, None, None);
         }
 
-        // 1. Check hard safety invariants (chainId, genesis, pinned code hashes) -> Disputed on mismatch
+        // 1. Check hard safety invariants (chainId, genesis, pinned code hashes, consensus checkpoint) -> Disputed on mismatch
         let mut dispute_reasons = Vec::new();
+        let mut checkpoint_degraded_reasons = Vec::new();
+        let mut checkpoint_verified = false;
         for obs in observations {
             if obs.chain_id != self.profile.chain_id {
                 dispute_reasons.push(format!(
@@ -263,6 +289,77 @@ impl ChainEvidenceEvaluator {
                     "{}: latest block {} < finalized block {}",
                     obs.endpoint_id, obs.latest.number, obs.finalized.number
                 ));
+            }
+        }
+
+        // 1b. Optional trusted consensus / light-client checkpoint verification (e.g. Helios)
+        if let Some(ref cp) = self.profile.consensus_checkpoint {
+            if cp.block_hash.is_none() && cp.state_root.is_none() {
+                dispute_reasons.push(
+                    "consensus checkpoint must specify blockHash and/or stateRoot".to_string(),
+                );
+            } else {
+                let mut all_matched = true;
+                for obs in observations {
+                    let mut matched_headers: Vec<&BlockHeaderRef> = Vec::new();
+                    if obs.finalized.number == cp.block_number {
+                        matched_headers.push(&obs.finalized);
+                    }
+                    if obs.latest.number == cp.block_number {
+                        matched_headers.push(&obs.latest);
+                    }
+                    if let Some(ref cb) = obs.checkpoint_block {
+                        if cb.number != cp.block_number {
+                            dispute_reasons.push(format!(
+                                "{}: checkpoint block height {} != expected {}",
+                                obs.endpoint_id, cb.number, cp.block_number
+                            ));
+                        } else {
+                            matched_headers.push(cb);
+                        }
+                    }
+
+                    if matched_headers.is_empty() {
+                        all_matched = false;
+                        checkpoint_degraded_reasons.push(format!(
+                            "{}: no observed header at consensus checkpoint block {}",
+                            obs.endpoint_id, cp.block_number
+                        ));
+                        continue;
+                    }
+
+                    for hdr in matched_headers {
+                        if let Some(ref exp_hash) = cp.block_hash {
+                            if !hdr.hash.eq_ignore_ascii_case(exp_hash) {
+                                dispute_reasons.push(format!(
+                                    "{}: consensus checkpoint blockHash mismatch at block {} (got {}, expected {})",
+                                    obs.endpoint_id, cp.block_number, hdr.hash, exp_hash
+                                ));
+                            }
+                        }
+                        if let Some(ref exp_root) = cp.state_root {
+                            match &hdr.state_root {
+                                Some(got_root) if !got_root.eq_ignore_ascii_case(exp_root) => {
+                                    dispute_reasons.push(format!(
+                                        "{}: consensus checkpoint stateRoot mismatch at block {} (got {}, expected {})",
+                                        obs.endpoint_id, cp.block_number, got_root, exp_root
+                                    ));
+                                }
+                                None => {
+                                    all_matched = false;
+                                    checkpoint_degraded_reasons.push(format!(
+                                        "{}: header at checkpoint block {} missing stateRoot",
+                                        obs.endpoint_id, cp.block_number
+                                    ));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+                if all_matched && dispute_reasons.is_empty() && checkpoint_degraded_reasons.is_empty() {
+                    checkpoint_verified = true;
+                }
             }
         }
 
@@ -318,6 +415,27 @@ impl ChainEvidenceEvaluator {
             self.dispute_checkpoint_reconciled = false;
             return self.build_report(
                 NetworkState::Disputed,
+                false,
+                observations.len(),
+                quorum_required,
+                reasons,
+                None,
+                None,
+                None,
+            );
+        }
+
+        if !checkpoint_degraded_reasons.is_empty() {
+            reasons.extend(checkpoint_degraded_reasons);
+            let next_state = if self.current_state == NetworkState::Disputed {
+                NetworkState::Disputed
+            } else {
+                NetworkState::Degraded
+            };
+            self.current_state = next_state;
+            return self.build_report(
+                next_state,
+                false,
                 observations.len(),
                 quorum_required,
                 reasons,
@@ -355,6 +473,7 @@ impl ChainEvidenceEvaluator {
             self.current_state = next_state;
             return self.build_report(
                 next_state,
+                checkpoint_verified,
                 fresh_obs.len(),
                 quorum_required,
                 reasons,
@@ -392,6 +511,7 @@ impl ChainEvidenceEvaluator {
             self.current_state = next_state;
             return self.build_report(
                 next_state,
+                checkpoint_verified,
                 fresh_obs.len(),
                 quorum_required,
                 reasons,
@@ -423,6 +543,7 @@ impl ChainEvidenceEvaluator {
             self.current_state = NetworkState::Reconciling;
             return self.build_report(
                 NetworkState::Reconciling,
+                checkpoint_verified,
                 best_group.len(),
                 quorum_required,
                 reasons,
@@ -446,6 +567,7 @@ impl ChainEvidenceEvaluator {
                 self.current_state = NetworkState::Reconciling;
                 return self.build_report(
                     NetworkState::Reconciling,
+                    checkpoint_verified,
                     best_group.len(),
                     quorum_required,
                     reasons,
@@ -465,6 +587,7 @@ impl ChainEvidenceEvaluator {
 
         self.build_report(
             NetworkState::Verified,
+            checkpoint_verified,
             best_group.len(),
             quorum_required,
             reasons,
@@ -478,6 +601,7 @@ impl ChainEvidenceEvaluator {
     fn build_report(
         &self,
         state: NetworkState,
+        checkpoint_verified: bool,
         healthy_sources: usize,
         quorum_required: usize,
         reasons: Vec<String>,
@@ -490,6 +614,7 @@ impl ChainEvidenceEvaluator {
             allows_signing: state.allows_signing(),
             allows_submission: state.allows_submission(),
             reduced_corroboration: self.profile.exclusive_private_rpc,
+            checkpoint_verified,
             healthy_sources,
             quorum_required,
             reasons,
@@ -525,11 +650,13 @@ mod tests {
                 number: fin_num,
                 hash: fin_hash.to_string(),
                 timestamp: lat_ts.saturating_sub(768),
+                state_root: None,
             },
             latest: BlockHeaderRef {
                 number: lat_num,
                 hash: lat_hash.to_string(),
                 timestamp: lat_ts,
+                state_root: None,
             },
             vault_state: VaultStateView {
                 vault: VAULT.to_string(),
@@ -543,6 +670,7 @@ mod tests {
             },
             factory_code_hash: None,
             verifier_code_hash: None,
+            checkpoint_block: None,
         }
     }
 
@@ -717,5 +845,71 @@ mod tests {
             .unwrap()
             .active);
         assert_eq!(report.reasons.len(), 1);
+    }
+
+    #[test]
+    fn consensus_checkpoint_verifies_matching_header_and_escalates_mismatches_to_disputed() {
+        let now = 1_800_000_200;
+        let cp = ConsensusCheckpoint {
+            block_number: 100,
+            block_hash: Some("0xfin100".to_string()),
+            state_root: Some("0xroot100".to_string()),
+        };
+
+        let mut profile = ChainProfile::ethereum_l1(CODE_HASH);
+        profile.consensus_checkpoint = Some(cp.clone());
+        let mut eval = ChainEvidenceEvaluator::new(profile);
+
+        let mut o1 = obs("rpc-a", 100, "0xfin100", 164, "0xlat164", now - 10, 2);
+        o1.finalized.state_root = Some("0xroot100".to_string());
+        let mut o2 = obs("rpc-b", 100, "0xfin100", 164, "0xlat164", now - 10, 2);
+        o2.finalized.state_root = Some("0xroot100".to_string());
+
+        let verified = eval.evaluate(&[o1.clone(), o2.clone()], &[], now);
+        assert_eq!(verified.state, NetworkState::Verified);
+        assert!(verified.checkpoint_verified);
+        assert!(verified.allows_signing);
+
+        // Tampered stateRoot from one RPC -> Disputed
+        let mut bad_root = o2.clone();
+        bad_root.finalized.state_root = Some("0xbadroot".to_string());
+        let disputed_root = eval.evaluate(&[o1.clone(), bad_root], &[], now + 12);
+        assert_eq!(disputed_root.state, NetworkState::Disputed);
+        assert!(!disputed_root.checkpoint_verified);
+        assert!(!disputed_root.allows_signing);
+
+        // Tampered blockHash via dynamic set_consensus_checkpoint -> Disputed
+        let mut eval2 = ChainEvidenceEvaluator::new(ChainProfile::ethereum_l1(CODE_HASH));
+        eval2.set_consensus_checkpoint(Some(ConsensusCheckpoint {
+            block_number: 100,
+            block_hash: Some("0xexpected_helios_hash".to_string()),
+            state_root: None,
+        }));
+        let disputed_hash = eval2.evaluate(&[o1.clone(), o2.clone()], &[], now);
+        assert_eq!(disputed_hash.state, NetworkState::Disputed);
+        assert!(!disputed_hash.checkpoint_verified);
+
+        // Missing checkpoint header at height -> Degraded (cannot verify)
+        let mut eval3 = ChainEvidenceEvaluator::new(ChainProfile::ethereum_l1(CODE_HASH));
+        eval3.set_consensus_checkpoint(Some(ConsensusCheckpoint {
+            block_number: 99,
+            block_hash: Some("0xfin99".to_string()),
+            state_root: None,
+        }));
+        let degraded = eval3.evaluate(&[o1.clone(), o2.clone()], &[], now);
+        assert_eq!(degraded.state, NetworkState::Degraded);
+        assert!(!degraded.checkpoint_verified);
+
+        // Supplying checkpoint_block at height 99 -> Verified
+        o1.checkpoint_block = Some(BlockHeaderRef {
+            number: 99,
+            hash: "0xfin99".to_string(),
+            timestamp: now - 800,
+            state_root: None,
+        });
+        o2.checkpoint_block = o1.checkpoint_block.clone();
+        let verified_hist = eval3.evaluate(&[o1, o2], &[], now);
+        assert_eq!(verified_hist.state, NetworkState::Verified);
+        assert!(verified_hist.checkpoint_verified);
     }
 }

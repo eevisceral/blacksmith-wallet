@@ -1,0 +1,92 @@
+name: pq-ci
+
+on:
+  push:
+    branches: [pq-protected-accounts, main]
+  pull_request:
+
+jobs:
+  freeze-and-node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Install forge-std (V1)
+        run: cd onchain-ui/contracts && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge build
+      - name: Verify V1 contract invariance against main
+        run: |
+          git fetch origin main --depth=1 || true
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            git diff --exit-code origin/main -- onchain-ui/contracts/src/ onchain-ui/contracts/foundry.toml
+          fi
+      - name: Rebuild freeze with bun 1.4.4 and verify EIP-170 / EIP-3541 / pin invariance
+        run: |
+          node onchain-ui/build.mjs
+          git diff --exit-code
+          node onchain-ui/dev/pin-check.mjs
+          node -e "import('./release/manifest.mjs').then(({inspectFreezeDist})=>{const f=inspectFreezeDist(process.cwd()); console.log(f); if(f.pageChunks>16||!f.eip3541Clean||f.pageKeccak!==f.pinnedPageKeccak) process.exit(1);})"
+      - name: Run V1 + MCP + V1 Foundry suite (npm test)
+        run: npm test
+      - name: Run PQ protocol, PQ UI, and release manifest suites
+        run: node --test pq-protocol/test/*.test.mjs onchain-ui/dev/pq-ui.test.mjs release/test/manifest.test.mjs
+
+  contracts-pq:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Install forge-std (contracts-pq)
+        run: cd contracts-pq && forge install foundry-rs/forge-std@v1.16.2 --no-git
+      - name: Run PQVault & SLH-DSA Foundry unit, fuzz, and invariant tests (solc 0.8.30)
+        run: cd contracts-pq && forge test -vv
+
+  rust-signer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: signer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Cargo test (--locked)
+        run: cargo test --workspace --locked
+
+  e2e-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Build contracts-pq artifacts
+        run: cd contracts-pq && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge build
+      - name: Build blacksmith-signer binary
+        run: cd signer && cargo build --locked -p pq-cli
+      - name: Run cross-component Rust -> MCP/JS -> Anvil E2E
+        run: node --test release/test/cross-component-e2e.test.mjs
+      - name: Run live browser + injected wallet + 127.0.0.1 pq-daemon + Anvil E2E
+        run: node --test onchain-ui/dev/pq-browser-e2e.test.mjs

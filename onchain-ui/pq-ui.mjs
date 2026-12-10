@@ -126,6 +126,19 @@ function setBadge(state, reasons = []) {
   }
 }
 
+function serializeSignedEnvelope(env) {
+  return JSON.stringify(
+    {
+      version: env.version,
+      operationId: env.operationId,
+      opHex: env.opHex,
+      signatures: env.signatures,
+    },
+    null,
+    2
+  );
+}
+
 function setSignStep(text) {
   const el = $('pqSignStatus');
   if (el) el.textContent = text;
@@ -421,7 +434,7 @@ async function sendToLocalSigner() {
   );
   if (lastDraft.kind === 'BKVLT001') {
     lastEnvelope = res;
-    $('pqSignedIn').value = JSON.stringify(res, null, 2);
+    $('pqSignedIn').value = serializeSignedEnvelope(res);
     upsertPqJournalEntry(res.decoded.vault, {
       id: res.operationId,
       kind: OP_KIND_NAME[res.decoded.opKind],
@@ -766,7 +779,7 @@ export function initPqUi(api) {
     try {
       const env = parseSignedEnvelopeText(await file.text());
       lastEnvelope = env;
-      $('pqSignedIn').value = JSON.stringify(env, null, 2);
+      $('pqSignedIn').value = serializeSignedEnvelope(env);
       setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
       ctx.setStatus(`Loaded SignedEnvelope ${shortHex(env.operationId, 10, 4)}`, 'ok');
     } catch (err) {
