@@ -1,6 +1,7 @@
-# Blacksmith PQ Protected Accounts — Delivery & Evidence Register (W00–W04)
+# Blacksmith PQ Protected Accounts — Delivery & Evidence Register (W00–W17)
 
 **Baseline commit:** `e3a499b6c74f266cff0cac0aaffa2894e5289c85` (`main`)
+**Unified integration branch:** `agent/pq-phase4-integration-c4e6`
 **Active delivery spec:** [docs/protected-account/implementation-plan.md](implementation-plan.md) (v1.1, Dec 4, 2026)
 **First-release `profileId`:** `0x56636da62bc56c219e33f2440e3a222dd2aa05b114415cb6cea06ea53b67c952`
 
@@ -65,13 +66,37 @@
 
 ---
 
-## 4. Gate Status Register (`G0`–`G5`)
+## 4. Phase 1–4 Integration & Full Repo Verification Summary
+
+### Verified Commits on `agent/pq-phase4-integration-c4e6`
+
+| Phase | Work Packages | Commit SHA | Summary |
+| --- | --- | --- | --- |
+| Baseline | — | `e3a499b` | V1 Blacksmith wallet baseline (`main`) |
+| Phase 1 | W00–W04 | `660f29e`, `80ef428`, `6c5d972` | Governance docs, `pq-protocol/` canonical codec & golden vectors, isolated `contracts-pq/` FIPS 205 verifiers, `PQVault`, `PQVaultFactory` |
+| Phase 2 | W05–W08 | `2ad1926` | Rust `signer/` workspace (`pq-core`, `pq-keystore`, `pq-evidence`, `pq-daemon`, `pq-cli` / `blacksmith-signer`) |
+| Phase 3 | W05, W09–W14 | `6b4c0e2`, `ce3319b`, `87a4747` (merged at `e631f84`) | Browser `pq-protocol/evidence.mjs`, 5 non-custodial PQ MCP tools + `pq_delivery` policy, unified browser UI + V1 migration + `SKILL.md` + freeze |
+| Phase 4 | W15–W17 | `a35e8a1` | `release/` TUF-style hash-anchored PQ-safe release manifest tooling & CLI + real cross-component E2E test |
+
+### Full Repo Verification Results
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| V1 + MCP + Freeze + V1 Contracts | `npm test` | **PASS** — syntax check OK, `userop.selfcheck.mjs` OK, Node test suite: **59 passed, 0 failed, 2 skipped** (61 total), V1 Foundry (`onchain-ui/contracts`): **34 passed, 0 failed, 0 skipped** (4 suites) |
+| PQ Protocol + PQ UI + Release + E2E | `node --test pq-protocol/test/*.test.mjs onchain-ui/dev/pq-ui.test.mjs release/test/*.test.mjs` | **PASS** — **17 passed, 0 failed, 0 skipped** (17 total), including real cross-component E2E (`blacksmith-signer` → `mcp/pq-tools.mjs` + `pq-protocol/` → Anvil `SLHDSASHA2128sOpt` + `PQVaultFactory` + `PQVault.pay` + replay revert) |
+| PQ Contracts (`contracts-pq/`) | `(cd contracts-pq && forge test -vv)` | **PASS** — **18 passed, 0 failed, 0 skipped** (3 suites: `PQVaultFactoryTest` 4/4, `SLHDSAVerifierTest` 4/4, `PQVaultTest` 10/10) |
+| Rust Signer Workspace (`signer/`) | `(cd signer && cargo test --workspace --locked)` | **PASS** — **19 passed, 0 failed, 0 ignored** (`cli_e2e` 1/1, `pq-core` `golden_vectors` 5/5, `pq-daemon` 3/3, `pq-evidence` 8/8, `pq-keystore` 2/2) |
+| Freeze & V1 Pin Invariance | `npm run pin` + `inspectFreezeDist` + `git diff main` | **PASS** — `onchain-ui/dist/index.html` = `200,912 B`, **9 chunks** (`<= 16` EIP-170 ceiling), `eip3541Clean: true`, `PAGE_KECCAK` `0x69105b4196135e58f1aa1b0f8538db51b84539817539e047725f90cae776e810`, `VERSION_HOST` `0xA3CdEB3C4038F313a2d5a4457220E2d5B7011C25`, V1 `AccountFactory` `0xC1df2Df0C959FE14c453de649591Ac9AD6262Dbf`; `0` diff lines on V1 `AccountFactory.sol`, `VersionHost.sol`, and `onchain-ui/contracts/foundry.toml` |
+
+---
+
+## 5. Gate Status Register (`G0`–`G5`)
 
 | Gate | Scope | Status | Evidence |
 | --- | --- | --- | --- |
-| **G0** | Design ready (W00–W02) | **PASSED (Phase 1)** | Baseline `e3a499b` verified (`npm test`, `npm run pin`), `D1`–`D10` locked, `pq-protocol/` codec + golden vectors (`T02`, 7/7 tests passing). |
-| **G1** | Technical feasibility (W03–W04) | **IN PROGRESS (Contracts/Verifier Verified; Rust Signer pending Phase 2 W06)** | `contracts-pq/` verifier + vault + factory complete (`18/18` Foundry tests passing, gas & EIP-7623/7825 bounds verified); Rust `signer/` latency qualification follows in W06. |
-| **G2** | End-to-end testnets (W05–W14) | Pending Phase 2–3 | — |
-| **G3** | External security review (W15) | Pending human review | — |
-| **G4** | Controlled mainnet (W16) | Pending human authorization | — |
-| **G5** | Pilot & GA (W17) | Pending pilot | — |
+| **G0** | Design ready (W00–W02) | **PASSED** | Baseline `e3a499b` verified (`npm test`, `npm run pin`), `D1`–`D10` locked (`660f29e`), `pq-protocol/` codec + golden vectors (`80ef428`, `T02`). |
+| **G1** | Technical feasibility (W03–W04, W06) | **PASSED** | `contracts-pq/` verifier + vault + factory (`6c5d972`, `18/18` Foundry tests, gas & EIP-7623/7825 bounds verified); Rust `signer/` workspace (`2ad1926`, `19/19` cargo tests, cross-verified byte-for-byte with `pq-protocol/` golden vectors and onchain `SLHDSASHA2128sOpt`). |
+| **G2** | End-to-end integration & release candidate (W05–W14, W15–W17 tooling) | **PASSED (Local Fork / E2E RC; Public Testnet Rehearsal Pending)** | Unified branch `agent/pq-phase4-integration-c4e6` (`e631f84`, `a35e8a1`): all 4 repo suites passing (`59+34`, `17/17`, `18/18`, `19/19`), freeze `9/16` chunks (`eip3541Clean: true`), V1 contracts untouched, TUF hash-anchored PQ release manifest + 2-of-2 SLH-DSA threshold verification passing, real cross-component Rust → MCP/JS → Anvil `PQVault` E2E passing. Remaining before public G2 closure: live public testnet rehearsal + moderated WCAG/adversarial usability study. |
+| **G3** | External security review (W15) | **READY FOR EXTERNAL REVIEW (Human-Gated)** | Candidate commit + reproducible `release/` TUF hash-anchored manifest & SHA-256 artifact inventory ready for independent cryptography, contract, client, and release-root auditors. |
+| **G4** | Controlled mainnet (W16) | **PENDING HUMAN AUTHORIZATION** | Requires G3 sign-off, distinct human deployer/verifier, Foundry `--account` L1 broadcast, and live `T24` round-trip/recovery/exit rehearsal. |
+| **G5** | Pilot & GA (W17) | **PENDING PILOT** | Requires G4 sign-off and `>= 14`-day monitored L1 ETH pilot. |
