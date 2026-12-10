@@ -69,3 +69,7 @@ onchain-ui/contracts/broadcast/
 onchain-ui/contracts/broadcast-fork/
 onchain-ui/contracts/report.md
 onchain-ui/contracts/aderyn-report.md
+contracts-pq/cache/
+contracts-pq/out/
+contracts-pq/lib/
+contracts-pq/broadcast/
