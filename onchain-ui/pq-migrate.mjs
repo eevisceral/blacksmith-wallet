@@ -16,6 +16,7 @@ import {
   nativeOutValue,
 } from './kernel.mjs';
 import { EVIDENCE_STATE } from '../pq-protocol/evidence.mjs';
+import { readJson, removeKey, writeJson } from './pq-state.mjs';
 
 const LS_MIG_PREFIX = 'v1w-pq-mig-v1-';
 
@@ -24,27 +25,16 @@ function journalKey(chainId, legacyAa, destVault) {
 }
 
 export function loadMigrationJournal(chainId, legacyAa, destVault) {
-  try {
-    const raw = localStorage.getItem(journalKey(chainId, legacyAa, destVault));
-    if (!raw) return null;
-    const j = JSON.parse(raw);
-    return j && typeof j === 'object' ? j : null;
-  } catch {
-    return null;
-  }
+  return readJson(journalKey(chainId, legacyAa, destVault), null);
 }
 
 export function saveMigrationJournal(chainId, legacyAa, destVault, journal) {
-  try {
-    localStorage.setItem(journalKey(chainId, legacyAa, destVault), JSON.stringify(journal));
-  } catch {}
+  writeJson(journalKey(chainId, legacyAa, destVault), journal);
   return journal;
 }
 
 export function clearMigrationJournal(chainId, legacyAa, destVault) {
-  try {
-    localStorage.removeItem(journalKey(chainId, legacyAa, destVault));
-  } catch {}
+  removeKey(journalKey(chainId, legacyAa, destVault));
 }
 
 /**

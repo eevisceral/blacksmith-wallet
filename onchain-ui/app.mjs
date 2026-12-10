@@ -1110,6 +1110,7 @@ async function switchChainOnce(id) {
   clearReceipt();
   renderTokens();
   await refreshAccount();
+  if (document.body.dataset.tab === 'pq') onPqTabOpen();
 }
 
 function forkCfg() {
@@ -2076,6 +2077,8 @@ initPqUi({
   getChainId: () => chainId,
   getProvider: () => provider,
   getRpcUrl: () => getRpcUrl(),
-  isExclusiveRpc: () => Boolean(customRpc() || alchOn()),
+  ensureRpc,
+  isExclusiveRpc: () => Boolean(rpcPaste() || alchOn()),
+  copyOut,
   setStatus,
 });

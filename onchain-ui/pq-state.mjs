@@ -8,7 +8,7 @@ const LS_PQ_PREFS = 'v1w-pq-prefs-v1';
 const LS_PQ_JOURNAL = 'v1w-pq-journal-v1-';
 const MAX_JOURNAL = 64;
 
-function readJson(key, fallback) {
+export function readJson(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return fallback;
@@ -19,9 +19,15 @@ function readJson(key, fallback) {
   }
 }
 
-function writeJson(key, val) {
+export function writeJson(key, val) {
   try {
     localStorage.setItem(key, JSON.stringify(val));
+  } catch {}
+}
+
+export function removeKey(key) {
+  try {
+    localStorage.removeItem(key);
   } catch {}
 }
 

@@ -269,172 +269,220 @@
   <section class="panel-pq" id="panel-pq" role="tabpanel" aria-labelledby="tab-pq" hidden>
     <div class="pq-head">
       <div>
-        <h2 class="kicker">Protected Account (Ethereum L1 · SLH-DSA-SHA2-128s)</h2>
-        <p class="muted">Immutable native ETH vault authorized solely by FIPS 205 SLH-DSA-SHA2-128s keys held in your local signer. This page holds zero PQ keys.</p>
+        <h2 class="kicker">Protected Account · Ethereum L1</h2>
+        <p class="muted pq-p">Native ETH vault authorized solely by FIPS 205 SLH-DSA-SHA2-128s keys in your local signer. Zero PQ keys enter this browser.</p>
       </div>
-      <span id="pqEvBadge" class="badge pq-badge" aria-live="polite">Unchecked</span>
+      <span id="pqEvBadge" class="badge pq-badge" data-state="unchecked" aria-live="polite">Unchecked</span>
     </div>
-    <p id="pqBaseWarn" class="err" hidden>PQ Protected Accounts are Ethereum L1 (chain 1) only. Switch the header network to Ethereum.</p>
-    <p id="pqClaim" class="pq-claim" hidden>This vault independently verifies post-quantum authorization (FIPS 205 SLH-DSA-SHA2-128s) for spending and key changes on Ethereum L1 native ETH.</p>
+    <p id="pqBaseWarn" class="err" role="alert" hidden>PQ Protected Accounts are Ethereum L1 (chain 1) only. Switch the header network to Ethereum.</p>
+    <p id="pqEvExplain" class="muted pq-p" aria-live="polite">Enter an Ethereum L1 PQVault address and click Inspect to verify finality and key fingerprints.</p>
 
-    <div class="pq-grid">
-      <div class="well pq-card">
-        <h3 class="kicker">Inspect Vault</h3>
-        <div class="field">
-          <label for="pqVaultIn">PQVault address</label>
-          <div class="ig">
-            <input id="pqVaultIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-            <button type="button" id="pqInspectBtn" class="pri">Inspect</button>
-          </div>
+    <div class="well pq-card">
+      <div class="pq-head">
+        <h3 class="kicker">Vault Status</h3>
+        <span id="pqVaultLinks" class="aa-line" hidden>
+          <span class="mono" id="pqVaultShort"></span>
+          <button id="pqCopyVault" class="icon-btn tok-open quiet" type="button" aria-label="Copy PQVault address"><svg class="i copy" aria-hidden="true"><use href="#i-copy"/></svg><svg class="i ok" aria-hidden="true"><use href="#i-ok"/></svg></button>
+          <a id="pqOpenVault" class="icon-btn tok-open quiet" aria-disabled="true" tabindex="-1" aria-label="View PQVault on Etherscan" target="_blank" rel="noopener"><svg class="i" aria-hidden="true"><use href="#i-ext"/></svg></a>
+        </span>
+      </div>
+      <div class="field">
+        <label for="pqVaultIn">PQVault address</label>
+        <div class="ig">
+          <input id="pqVaultIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <button type="button" id="pqInspectBtn">Inspect</button>
         </div>
-        <div class="field">
-          <label for="pqCodeHashIn">Pinned runtime codeHash (optional)</label>
-          <input id="pqCodeHashIn" type="text" placeholder="0x… (32-byte keccak256)" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="pq-more">
+        <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqCodeHashBox">Pin runtime codeHash (optional)</button>
+        <div id="pqCodeHashBox" class="field" hidden>
+          <label for="pqCodeHashIn">Expected runtime codeHash (32-byte keccak256)</label>
+          <input id="pqCodeHashIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
         </div>
-        <pre id="pqStateOut" class="pq-pre">Enter an Ethereum L1 PQVault address and click Inspect, or deploy a new vault below.</pre>
-        <div id="pqReceiveBox" class="pq-rec" hidden>
-          <p class="kicker">Verified Receive (Ethereum L1 ETH only)</p>
-          <p class="mono" id="pqReceiveAddr"></p>
-          <p class="muted">Send native ETH on Ethereum L1 only. Unsolicited ERC-20 tokens cannot be moved by this vault profile.</p>
-        </div>
-        <div id="pqRecActions" class="pq-acts" hidden>
+      </div>
+      <p id="pqStateOut" class="muted pq-p">No vault inspected yet. Enter a deployed Ethereum L1 PQVault address above or deploy one below.</p>
+      <dl id="pqStatusGrid" class="pq-dl" hidden></dl>
+      <p id="pqClaim" class="pq-claim" hidden>Verified on Ethereum L1: spending and key changes require FIPS 205 SLH-DSA-SHA2-128s authorization.</p>
+      <div id="pqReceiveBox" class="pq-rec" hidden>
+        <p class="kicker">Verified Receive · Ethereum L1 ETH only</p>
+        <p class="mono" id="pqReceiveAddr"></p>
+        <p class="muted pq-p">Send native ETH on Ethereum L1 only. ERC-20 tokens sent here cannot be moved by this vault profile.</p>
+      </div>
+      <div id="pqRecBox" class="pq-rec pq-warn" hidden>
+        <p class="kicker">Recovery Active · PAY / VOID / ROTATE frozen</p>
+        <p id="pqRecMeta" class="pq-p"></p>
+        <div id="pqRecActions" class="pq-acts">
           <button type="button" id="pqFinalizeBtn" class="pri">Finalize recovery</button>
           <button type="button" id="pqExpireBtn" class="badge quiet">Expire recovery</button>
         </div>
       </div>
+    </div>
 
-      <div class="well pq-card">
-        <h3 class="kicker">Draft Request (BKVLT001 / BKVPK001 / BKVSE001)</h3>
+    <div class="well pq-card">
+      <div class="pq-head">
+        <h3 class="kicker">Send, Sign &amp; Submit</h3>
+        <span id="pqSignStatus" class="mono muted" aria-live="polite">Step 1 of 3 · Draft</span>
+      </div>
+      <div class="field">
+        <label for="pqOpKind">Operation</label>
+        <select id="pqOpKind" class="pq-sel">
+          <option value="PAY">PAY — Send native ETH (1–8 legs)</option>
+          <optgroup label="Advanced &amp; Recovery">
+            <option value="VOID">VOID — Cancel pending ordinary sequence</option>
+            <option value="ROTATE">ROTATE — Cooperative key rotation</option>
+            <option value="START_RECOVERY">START_RECOVERY — 48h delay + 7d window</option>
+            <option value="CANCEL_RECOVERY">CANCEL_RECOVERY — Recovery key only</option>
+            <option value="SETUP">SETUP — BKVSE001 offchain challenge</option>
+          </optgroup>
+        </select>
+      </div>
+      <div id="pqPayFields" class="field">
+        <label for="pqLegsIn">Recipients &amp; ETH amounts (one per line: 0xAddr, amountETH)</label>
+        <textarea id="pqLegsIn" class="pq-ta" rows="3" placeholder="0xRecipient, 0.1" spellcheck="false"></textarea>
+      </div>
+      <div id="pqMaskField" class="field" hidden>
+        <label for="pqChangeMask">Change mask</label>
+        <select id="pqChangeMask" class="pq-sel">
+          <option value="1">1 — Daily key only</option>
+          <option value="2">2 — Recovery key only</option>
+          <option value="3">3 — Both daily &amp; recovery keys</option>
+        </select>
+      </div>
+      <div id="pqKeyFields" class="pq-stack" hidden>
         <div class="field">
-          <label for="pqOpKind">Operation</label>
-          <select id="pqOpKind" class="pq-sel">
-            <option value="PAY">PAY (1–8 native ETH legs)</option>
-            <option value="VOID">VOID (cancel pending ordinary seq)</option>
-            <option value="ROTATE">ROTATE (cooperative key rotation)</option>
-            <option value="START_RECOVERY">START_RECOVERY (48h delay + 7d window)</option>
-            <option value="CANCEL_RECOVERY">CANCEL_RECOVERY (recovery key only)</option>
-            <option value="SETUP">BKVSE001 Setup challenge (offchain only)</option>
-          </select>
+          <label for="pqNewDailyIn">New / Daily PK (32-byte hex)</label>
+          <input id="pqNewDailyIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="pqNewRecoveryIn">New / Recovery PK (32-byte hex)</label>
+          <input id="pqNewRecoveryIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+      </div>
+      <div id="pqCancelField" class="field" hidden>
+        <label for="pqPendingIdIn">Pending recovery ID (32-byte hex)</label>
+        <input id="pqPendingIdIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      </div>
+      <div id="pqSetupField" hidden>
+        <div class="pq-row">
+          <div class="field">
+            <label for="pqChallengeIn">Challenge (32-byte hex)</label>
+            <input id="pqChallengeIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="pqSetupRole">Role</label>
+            <select id="pqSetupRole" class="pq-sel">
+              <option value="1">1 — Daily</option>
+              <option value="2">2 — Recovery</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="pq-more">
+        <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqOverrideBox">Epoch &amp; sequence overrides (auto from vault)</button>
+        <div id="pqOverrideBox" class="pq-row" hidden>
+          <div class="field">
+            <label for="pqEpochIn">Epoch</label>
+            <input id="pqEpochIn" type="text" placeholder="auto" autocomplete="off" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label for="pqSeqIn">Sequence</label>
+            <input id="pqSeqIn" type="text" placeholder="auto" autocomplete="off" inputmode="numeric" />
+          </div>
+        </div>
+      </div>
+      <div class="pq-acts">
+        <button type="button" id="pqDraftBtn">Draft request</button>
+        <button type="button" id="pqExportBtn" class="badge quiet" disabled>Export .bkv-intent.json</button>
+      </div>
+      <div id="pqDraftBox" class="field" hidden>
+        <label for="pqDraftOut">Drafted canonical request</label>
+        <textarea id="pqDraftOut" class="pq-ta mono" rows="4" readonly></textarea>
+      </div>
+
+      <div class="pq-row">
+        <div class="pq-box">
+          <h4 class="kicker">Option A · Localhost Signer Daemon</h4>
+          <div class="field">
+            <label for="pqSignerUrl">Daemon URL</label>
+            <div class="ig">
+              <input id="pqSignerUrl" type="text" placeholder="http://127.0.0.1:47919" autocomplete="off" spellcheck="false" />
+              <button type="button" id="pqHandoffBtn">Send to signer</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="pqSignerToken">Session Bearer token (memory only)</label>
+            <input id="pqSignerToken" type="password" placeholder="Printed by blacksmith-signer daemon" autocomplete="off" spellcheck="false" />
+          </div>
+        </div>
+        <div class="pq-box">
+          <h4 class="kicker">Option B · Offline File / Paste</h4>
+          <div class="field">
+            <label for="pqImportFile">Import .bkv-signed.json</label>
+            <input id="pqImportFile" type="file" accept=".json,application/json" />
+          </div>
+          <div class="field">
+            <label for="pqSignedIn">SignedEnvelope JSON</label>
+            <textarea id="pqSignedIn" class="pq-ta mono" rows="3" placeholder='{"version":"BKVLT001","opHex":"0x…","signatures":["0x…"]}' spellcheck="false"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <button type="button" id="pqSubmitBtn" class="pri wide">Simulate &amp; Submit (Connected EOA pays L1 gas)</button>
+
+      <div class="pq-stack">
+        <h4 class="kicker">Operation Journal</h4>
+        <ul id="pqJournal" class="pq-jlist"></ul>
+      </div>
+    </div>
+
+    <div class="well pq-fold" id="pqMigFold">
+      <button type="button" class="pq-fold-sum quiet" data-fold aria-expanded="false" aria-controls="pqMigBody">
+        <span class="kicker">Move From Legacy V1 Kernel (Resumable)</span>
+        <span class="muted pq-p">Deposit first, ETH last</span>
+      </button>
+      <div id="pqMigBody" class="pq-fold-body" hidden>
+        <p class="muted pq-p">Single-leg UserOps on Kernel 0.2.1; batch-capable on Kernel 0.2.2–0.2.4. Progress reconciles against onchain receipts.</p>
+        <div class="pq-acts">
+          <label class="pq-chk"><input id="pqMigTest" type="checkbox" /> Include 0.001 ETH test transfer first</label>
+          <button type="button" id="pqMigPlanBtn">Plan V1 Migration</button>
+          <button type="button" id="pqMigRun" class="pri" disabled>Execute next step</button>
+          <button type="button" id="pqMigReset" class="badge quiet">Reset journal</button>
+        </div>
+        <div id="pqMigOut" class="pq-mig-out" aria-live="polite">
+          <p class="muted pq-p">Inspect a Verified Ethereum L1 PQVault above, then click Plan V1 Migration.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="well pq-fold" id="pqDeployFold">
+      <button type="button" class="pq-fold-sum quiet" data-fold aria-expanded="false" aria-controls="pqDeployBody">
+        <span class="kicker">Deploy New PQVault</span>
+        <span class="muted pq-p">PQVaultFactory.createVault</span>
+      </button>
+      <div id="pqDeployBody" class="pq-fold-body" hidden>
+        <div class="pq-row">
+          <div class="field">
+            <label for="pqFactoryIn">PQVaultFactory address</label>
+            <input id="pqFactoryIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="pqDeploySaltIn">32-byte CREATE2 salt</label>
+            <input id="pqDeploySaltIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </div>
         </div>
         <div class="pq-row">
           <div class="field">
-            <label for="pqEpochIn">Epoch (override)</label>
-            <input id="pqEpochIn" type="text" placeholder="auto" autocomplete="off" />
+            <label for="pqDeployDailyIn">Initial Daily PK (32-byte hex)</label>
+            <input id="pqDeployDailyIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
           </div>
           <div class="field">
-            <label for="pqSeqIn">Sequence (override)</label>
-            <input id="pqSeqIn" type="text" placeholder="auto" autocomplete="off" />
+            <label for="pqDeployRecoveryIn">Initial Recovery PK (32-byte hex)</label>
+            <input id="pqDeployRecoveryIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
           </div>
-        </div>
-        <div id="pqPayFields" class="field">
-          <label for="pqLegsIn">Recipients &amp; ETH amounts (one per line: 0xAddr, amountETH)</label>
-          <textarea id="pqLegsIn" class="pq-ta" rows="3" placeholder="0xRecipient, 0.1" spellcheck="false"></textarea>
-        </div>
-        <div id="pqMaskField" class="field" hidden>
-          <label for="pqChangeMask">Change mask</label>
-          <select id="pqChangeMask" class="pq-sel">
-            <option value="1">1 — Daily key only</option>
-            <option value="2">2 — Recovery key only</option>
-            <option value="3">3 — Both daily &amp; recovery keys</option>
-          </select>
-        </div>
-        <div id="pqKeyFields" hidden>
-          <div class="field">
-            <label for="pqNewDailyIn">New / Daily PK (32-byte hex)</label>
-            <input id="pqNewDailyIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-          </div>
-          <div class="field">
-            <label for="pqNewRecoveryIn">New / Recovery PK (32-byte hex)</label>
-            <input id="pqNewRecoveryIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-          </div>
-        </div>
-        <div id="pqCancelField" class="field" hidden>
-          <label for="pqPendingIdIn">Pending recovery ID (32-byte hex)</label>
-          <input id="pqPendingIdIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-        </div>
-        <div id="pqSetupField" hidden>
-          <div class="pq-row">
-            <div class="field">
-              <label for="pqChallengeIn">Challenge (32-byte hex)</label>
-              <input id="pqChallengeIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-            </div>
-            <div class="field">
-              <label for="pqSetupRole">Role</label>
-              <select id="pqSetupRole" class="pq-sel">
-                <option value="1">1 — Daily</option>
-                <option value="2">2 — Recovery</option>
-              </select>
-            </div>
-          </div>
-        </div>
-        <div class="pq-acts">
-          <button type="button" id="pqDraftBtn" class="pri">Draft canonical bytes</button>
-          <button type="button" id="pqExportBtn" class="badge quiet">Export .bkv-intent.json</button>
-        </div>
-        <textarea id="pqDraftOut" class="pq-ta mono" rows="4" readonly aria-label="Drafted canonical request"></textarea>
-      </div>
-
-      <div class="well pq-card">
-        <h3 class="kicker">Local Signer Handoff &amp; Direct Outer-Payer Submit</h3>
-        <div class="field">
-          <label for="pqSignerUrl">Localhost signer daemon URL</label>
-          <div class="ig">
-            <input id="pqSignerUrl" type="text" placeholder="http://127.0.0.1:47919" autocomplete="off" spellcheck="false" />
-            <button type="button" id="pqHandoffBtn" class="badge quiet">Send to local signer</button>
-          </div>
-        </div>
-        <div class="field">
-          <label for="pqSignerToken">Daemon session Bearer token (memory only, never saved)</label>
-          <input id="pqSignerToken" type="password" placeholder="Printed by blacksmith-signer daemon" autocomplete="off" spellcheck="false" />
-        </div>
-        <div class="field">
-          <label for="pqImportFile">Or import offline .bkv-signed.json</label>
-          <input id="pqImportFile" type="file" accept=".json,application/json" />
-        </div>
-        <div class="field">
-          <label for="pqSignedIn">SignedEnvelope JSON</label>
-          <textarea id="pqSignedIn" class="pq-ta mono" rows="4" placeholder='{"version":"BKVLT001","opHex":"0x…","signatures":["0x…"]}' spellcheck="false"></textarea>
-        </div>
-        <div class="pq-acts">
-          <button type="button" id="pqSubmitBtn" class="pri">Simulate &amp; Submit (Connected EOA pays gas)</button>
-        </div>
-        <h4 class="kicker pq-sub">Operation Journal</h4>
-        <ul id="pqJournal" class="pq-jlist"></ul>
-      </div>
-
-      <div class="well pq-card">
-        <h3 class="kicker">Deploy New Vault (PQVaultFactory.createVault)</h3>
-        <div class="field">
-          <label for="pqFactoryIn">PQVaultFactory address</label>
-          <input id="pqFactoryIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-        </div>
-        <div class="field">
-          <label for="pqDeployDailyIn">Initial Daily PK (32-byte hex)</label>
-          <input id="pqDeployDailyIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-        </div>
-        <div class="field">
-          <label for="pqDeployRecoveryIn">Initial Recovery PK (32-byte hex)</label>
-          <input id="pqDeployRecoveryIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
-        </div>
-        <div class="field">
-          <label for="pqDeploySaltIn">32-byte CREATE2 salt</label>
-          <input id="pqDeploySaltIn" type="text" placeholder="0x…" autocomplete="off" spellcheck="false" />
         </div>
         <div class="pq-acts">
           <button type="button" id="pqDeployBtn" class="pri">Deploy PQVault</button>
         </div>
-      </div>
-
-      <div class="well pq-card pq-span">
-        <h3 class="kicker">Move From Legacy V1 Kernel (Resumable)</h3>
-        <p class="muted">Withdraws EntryPoint v0.6 Deposit first, then sweeps Kernel ETH last. Single-leg UserOps on Kernel 0.2.1; batch-capable on Kernel 0.2.2–0.2.4.</p>
-        <div class="pq-acts">
-          <label class="pq-chk"><input id="pqMigTest" type="checkbox" /> Include 0.001 ETH test transfer first</label>
-          <button type="button" id="pqMigPlanBtn" class="badge quiet">Plan V1 Migration</button>
-          <button type="button" id="pqMigRun" class="pri" disabled>Execute next step</button>
-          <button type="button" id="pqMigReset" class="badge quiet">Reset journal</button>
-        </div>
-        <pre id="pqMigOut" class="pq-pre">Inspect a Verified Ethereum L1 PQVault above, then click Plan V1 Migration.</pre>
       </div>
     </div>
   </section>
