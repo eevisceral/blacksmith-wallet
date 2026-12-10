@@ -36,15 +36,18 @@ export function makeCorrelationId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function pingSignerDaemon(rawUrl = DEFAULT_SIGNER_URL, timeoutMs = 3000) {
+export async function pingSignerDaemon(rawUrl = DEFAULT_SIGNER_URL, opts = {}) {
   const origin = normalizeLocalSignerUrl(rawUrl);
+  const timeoutMs = typeof opts === 'number' ? opts : (opts.timeoutMs ?? 3000);
+  const bearerToken = typeof opts === 'object' && opts.bearerToken ? String(opts.bearerToken).trim() : '';
+  const headers = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {};
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${origin}/v1/health`, { method: 'GET', signal: ctrl.signal });
+    const res = await fetch(`${origin}/v1/health`, { method: 'GET', headers, signal: ctrl.signal });
     if (!res.ok) return { ok: false, status: res.status };
     const data = await res.json().catch(() => ({}));
-    return { ok: true, origin, version: data.version || 'unknown' };
+    return { ok: true, origin, version: data.protocol || data.version || 'unknown' };
   } catch {
     return { ok: false, origin };
   } finally {
@@ -52,12 +55,26 @@ export async function pingSignerDaemon(rawUrl = DEFAULT_SIGNER_URL, timeoutMs = 
   }
 }
 
-export async function handoffToSignerDaemon(rawUrl, payload, { kind = 'BKVLT001', timeoutMs = 120000 } = {}) {
+export async function handoffToSignerDaemon(
+  rawUrl,
+  payload,
+  { kind = 'BKVLT001', bearerToken = '', timeoutMs = 120000 } = {}
+) {
   const origin = normalizeLocalSignerUrl(rawUrl);
+  const token = String(bearerToken || '').trim();
+  if (!token) {
+    throw new Error('Enter the session Bearer token printed by blacksmith-signer daemon.');
+  }
   const correlationId = makeCorrelationId();
   const expiresAt = Math.floor(Date.now() / 1000) + 180;
-  if (kind === 'BKVLT001') validateUnsignedIntent(payload);
-  const body = JSON.stringify({ correlationId, kind, expiresAt, payload });
+  let bodyObj;
+  if (kind === 'BKVLT001') {
+    validateUnsignedIntent(payload);
+    bodyObj = { correlationId, expiresAt, intent: payload };
+  } else {
+    bodyObj = { correlationId, kind, expiresAt, payload };
+  }
+  const body = JSON.stringify(bodyObj);
   if (body.length > TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES) {
     throw new Error('Handoff request exceeds transport size cap.');
   }
@@ -66,7 +83,10 @@ export async function handoffToSignerDaemon(rawUrl, payload, { kind = 'BKVLT001'
   try {
     const res = await fetch(`${origin}/v1/sign`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
       body,
       signal: ctrl.signal,
     });

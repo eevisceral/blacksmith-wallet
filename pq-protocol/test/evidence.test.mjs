@@ -101,6 +101,16 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     nowSec: now,
   });
   assert.equal(rec.state, EVIDENCE_STATE.RECONCILING);
+
+  // Corroboration at a different height does not falsely count as hash-corroborated
+  const diffHeight = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    corroborationFinalized: [{ number: '0xdf', hash: H3 }],
+    nowSec: now,
+  });
+  assert.equal(diffHeight.corroborated, false);
 });
 
 test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash', async () => {

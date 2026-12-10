@@ -38,28 +38,9 @@ test('pq-bridge restricts signer daemon to localhost and validates correlationId
   assert.equal(parsed.operationId, operationId);
   assert.equal(parsed.signatures.length, 1);
 
-  // Mock localhost signer daemon handoff with matching vs mismatched correlationId
+  // Mock localhost signer daemon handoff with Bearer auth, SignRequest {intent}, and correlationId checks
   const realFetch = globalThis.fetch;
   try {
-    globalThis.fetch = async (_url, init) => {
-      const req = JSON.parse(init.body);
-      return {
-        ok: true,
-        text: async () => JSON.stringify({ correlationId: req.correlationId, envelope }),
-      };
-    };
-    const signed = await handoffToSignerDaemon('http://127.0.0.1:47919', {
-      version: PROTOCOL_VERSION,
-      operationId,
-      opHex,
-      createdAt: now,
-    });
-    assert.equal(signed.operationId, operationId);
-
-    globalThis.fetch = async () => ({
-      ok: true,
-      text: async () => JSON.stringify({ correlationId: 'wrong-id', envelope }),
-    });
     await assert.rejects(
       () =>
         handoffToSignerDaemon('http://127.0.0.1:47919', {
@@ -68,6 +49,47 @@ test('pq-bridge restricts signer daemon to localhost and validates correlationId
           opHex,
           createdAt: now,
         }),
+      /Bearer token/i
+    );
+
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(init.headers.Authorization, 'Bearer test-session-token-1234567890abcdef');
+      const req = JSON.parse(init.body);
+      assert.ok(req.intent && req.intent.opHex === opHex, 'SignRequest must wrap UnsignedIntent in intent field');
+      assert.equal(typeof req.expiresAt, 'number');
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ correlationId: req.correlationId, envelope }),
+      };
+    };
+    const signed = await handoffToSignerDaemon(
+      'http://127.0.0.1:47919',
+      {
+        version: PROTOCOL_VERSION,
+        operationId,
+        opHex,
+        createdAt: now,
+      },
+      { bearerToken: 'test-session-token-1234567890abcdef' }
+    );
+    assert.equal(signed.operationId, operationId);
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ correlationId: 'wrong-id', envelope }),
+    });
+    await assert.rejects(
+      () =>
+        handoffToSignerDaemon(
+          'http://127.0.0.1:47919',
+          {
+            version: PROTOCOL_VERSION,
+            operationId,
+            opHex,
+            createdAt: now,
+          },
+          { bearerToken: 'test-session-token-1234567890abcdef' }
+        ),
       /correlationId mismatch/
     );
   } finally {

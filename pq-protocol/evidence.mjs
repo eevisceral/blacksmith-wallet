@@ -131,7 +131,7 @@ export function evaluateChainEvidence({
         if (aNum === finNum && aHash !== finHash) {
           disputed = true;
           reasons.push(`Independent RPC disagrees on finalized hash at height ${finNum}.`);
-        } else {
+        } else if (aNum === finNum && aHash === finHash) {
           agreed++;
         }
       }
@@ -242,9 +242,7 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
 
   if (deployed && profileId && profileId !== FIRST_RELEASE_PROFILE_ID && !opts.allowCustomProfile) {
     evidence.reasons.push(`Vault profileId ${profileId.slice(0, 14)}… does not match First-Release L1 ETH profile.`);
-    if (evidence.state === EVIDENCE_STATE.VERIFIED) {
-      evidence.state = EVIDENCE_STATE.DISPUTED;
-    }
+    evidence.state = EVIDENCE_STATE.DISPUTED;
   }
 
   return {

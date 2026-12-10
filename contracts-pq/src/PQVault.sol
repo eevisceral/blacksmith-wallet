@@ -40,9 +40,10 @@ contract PQVault {
     uint64 public constant RECOVERY_DELAY = 48 hours;
     uint64 public constant RECOVERY_FINALIZE_WINDOW = 7 days;
 
-    // 30,000-gas effective recipient budget; ceil(30000 * 64 / 63) = 30,477 caller headroom.
+    // 30,000-gas effective recipient budget:
+    // cold account (2,600) + value transfer (9,000) + ceil(30,000 * 64 / 63) (30,477) = 42,077 caller headroom.
     uint256 public constant RECIPIENT_CALL_GAS = 30_000;
-    uint256 public constant RECIPIENT_CALLER_HEADROOM = 30_477;
+    uint256 public constant RECIPIENT_CALLER_HEADROOM = 42_077;
 
     ISLHDSAVerifier private immutable VERIFIER;
     bytes32 private immutable PROFILE_ID;
@@ -504,7 +505,7 @@ contract PQVault {
         assembly ("memory-safe") {
             let base := op.offset
             let w0 := calldataload(base)
-            magic := w0
+            magic := shl(192, shr(192, w0))
             opKind := and(shr(184, w0), 0xff)
             chainId := and(shr(120, w0), 0xffffffffffffffff)
 

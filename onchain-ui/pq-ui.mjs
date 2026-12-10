@@ -48,6 +48,7 @@ import { FIRST_RELEASE_PROFILE_ID } from '../pq-protocol/manifest.mjs';
 import {
   EVIDENCE_STATE,
   checkGasBounds,
+  evaluateChainEvidence,
   inspectVaultAtPinnedBlock,
 } from '../pq-protocol/evidence.mjs';
 import {
@@ -300,16 +301,20 @@ function draftRequest() {
 async function sendToLocalSigner() {
   if (!lastDraft) throw new Error('Draft a request first.');
   const url = $('pqSignerUrl').value.trim() || DEFAULT_SIGNER_URL;
+  const bearerToken = $('pqSignerToken') ? $('pqSignerToken').value.trim() : '';
+  if (!bearerToken) {
+    throw new Error('Enter the session Bearer token printed by blacksmith-signer daemon.');
+  }
   savePqPrefs({ signerUrl: url });
   ctx.setStatus('Connecting to localhost signer daemon…', 'busy');
-  const health = await pingSignerDaemon(url);
+  const health = await pingSignerDaemon(url, { bearerToken });
   if (!health.ok) {
-    throw new Error(`Local signer daemon not reachable at ${url}. Start it or use Export / Import JSON.`);
+    throw new Error(`Local signer daemon not reachable or unauthorized at ${url} (${health.status || 'network'}).`);
   }
   const res = await handoffToSignerDaemon(
     url,
     lastDraft.kind === 'BKVLT001' ? lastDraft.intent : lastDraft.payload,
-    { kind: lastDraft.kind }
+    { kind: lastDraft.kind, bearerToken }
   );
   if (lastDraft.kind === 'BKVLT001') {
     lastEnvelope = res;
@@ -327,25 +332,74 @@ async function sendToLocalSigner() {
   }
 }
 
+async function ensureVerifiedEvidence(vaultAddr) {
+  const prefs = loadPqPrefs();
+  if (vaultAddr) {
+    const info = await inspectVaultAtPinnedBlock(rpcCall, vaultAddr, {
+      expectedCodeHash: prefs.expectedCodeHash || null,
+      priorFinalized: prefs.priorFinalized || null,
+      exclusiveRpc: ctx.isExclusiveRpc(),
+    });
+    renderVaultInfo(info);
+    if (!info.deployed) {
+      throw new Error(`PQVault ${vaultAddr} is not deployed on Ethereum L1.`);
+    }
+    if (info.evidence.state !== EVIDENCE_STATE.VERIFIED) {
+      throw new Error(`Refused: chain evidence is ${info.evidence.state}. Refresh to Verified L1 first.`);
+    }
+    return info.evidence;
+  }
+  const [chainHex, latestBlock, finalizedBlock] = await Promise.all([
+    rpcCall('eth_chainId', []),
+    rpcCall('eth_getBlockByNumber', ['latest', false]).catch(() => null),
+    rpcCall('eth_getBlockByNumber', ['finalized', false]).catch(() => null),
+  ]);
+  const ev = evaluateChainEvidence({
+    chainId: chainHex,
+    latestBlock,
+    finalizedBlock,
+    priorFinalized: prefs.priorFinalized || null,
+    exclusiveRpc: ctx.isExclusiveRpc(),
+  });
+  if (ev.state !== EVIDENCE_STATE.VERIFIED) {
+    throw new Error(`Refused: chain evidence is ${ev.state}. Refresh to Verified L1 first.`);
+  }
+  return ev;
+}
+
 async function submitOuterTx(to, calldata, opKindForCap, journalMeta) {
   if (ctx.getChainId() !== 1) throw new Error('Switch to Ethereum L1 (chain 1) before submitting.');
   const eoa = ctx.getEoa();
   const provider = ctx.getProvider();
   if (!eoa || !provider) throw new Error('Connect an outer-payer wallet first.');
 
-  if (currentInfo && currentInfo.evidence.state !== EVIDENCE_STATE.VERIFIED) {
-    throw new Error(`Refused: chain evidence is ${currentInfo.evidence.state}. Refresh to Verified L1 first.`);
+  const targetVault = journalMeta && journalMeta.vault ? journalMeta.vault : null;
+  if (
+    !currentInfo ||
+    (targetVault && currentInfo.vault !== targetVault) ||
+    currentInfo.evidence.state !== EVIDENCE_STATE.VERIFIED
+  ) {
+    ctx.setStatus('Verifying Ethereum L1 chain evidence…', 'busy');
+    await ensureVerifiedEvidence(targetVault);
   }
 
   ctx.setStatus('Simulating PQ transaction before wallet prompt…', 'busy');
   await rpcCall('eth_call', [{ from: eoa, to, data: calldata }, 'latest']);
   const estHex = await rpcCall('eth_estimateGas', [{ from: eoa, to, data: calldata }]);
   const estGas = BigInt(estHex);
-  const ceiling = opKindForCap ? checkGasBounds(opKindForCap, calldata, estGas).effectiveCeiling : GAS_BOUNDS.BUDGET_DEPLOY_GAS;
-  if (estGas > ceiling) {
+  let ceiling = GAS_BOUNDS.BUDGET_DEPLOY_GAS;
+  let requiredGas = estGas;
+  if (opKindForCap) {
+    const bounds = checkGasBounds(opKindForCap, calldata, estGas);
+    ceiling = bounds.effectiveCeiling;
+    requiredGas = bounds.estimatedGas > bounds.floorGas ? bounds.estimatedGas : bounds.floorGas;
+    if (!bounds.withinBounds) {
+      throw new Error(`Estimated gas ${estGas} (EIP-7623 floor ${bounds.floorGas}) exceeds ceiling ${ceiling}.`);
+    }
+  } else if (estGas > ceiling) {
     throw new Error(`Estimated gas ${estGas} exceeds ceiling ${ceiling}.`);
   }
-  const gasLimit = estGas + 80_000n > ceiling ? ceiling : estGas + 80_000n;
+  const gasLimit = requiredGas + 80_000n > ceiling ? ceiling : requiredGas + 80_000n;
   const txHash = await provider.request({
     method: 'eth_sendTransaction',
     params: [{ from: eoa, to, data: calldata, gas: hex(gasLimit) }],
@@ -404,6 +458,22 @@ async function planMigration() {
   const prefund = requiredPrefund(g.callGasLimit, g.verificationGasLimit, g.preVerificationGas, fees.maxFeePerGas);
   const testEth = $('pqMigTest').checked ? parseAmt('0.001', 18) : 0n;
   const existing = loadMigrationJournal(1, legacy.picked.aa, currentInfo.vault);
+  if (existing && existing.steps) {
+    let changed = false;
+    for (const st of Object.values(existing.steps)) {
+      if (st && st.status === 'submitted' && st.txHash) {
+        const rcpt = await rpcCall('eth_getTransactionReceipt', [st.txHash]).catch(() => null);
+        if (rcpt && rcpt.status === '0x1') {
+          st.status = 'confirmed';
+          changed = true;
+        } else if (rcpt && rcpt.status === '0x0') {
+          st.status = 'reverted';
+          changed = true;
+        }
+      }
+    }
+    if (changed) saveMigrationJournal(1, legacy.picked.aa, currentInfo.vault, existing);
+  }
 
   const plan = planV1Migration({
     chainId: 1,
@@ -498,9 +568,9 @@ async function executeNextMigrationStep() {
   });
 
   const journal = loadMigrationJournal(1, lastMigPlan.legacyAa, lastMigPlan.destVault) || { steps: {} };
-  journal.steps[step.id] = { status: 'confirmed', txHash, updatedAt: Math.floor(Date.now() / 1000) };
+  journal.steps[step.id] = { status: 'submitted', txHash, updatedAt: Math.floor(Date.now() / 1000) };
   saveMigrationJournal(1, lastMigPlan.legacyAa, lastMigPlan.destVault, journal);
-  ctx.setStatus(`Migration step submitted (${txHash.slice(0, 12)}…). Re-plan after confirmation to continue.`, 'ok');
+  ctx.setStatus(`Migration step submitted (${txHash.slice(0, 12)}…). Click Plan V1 Migration after confirmation to reconcile.`, 'ok');
   await planMigration();
 }
 
