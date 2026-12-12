@@ -133,6 +133,8 @@ def PendingRecovery.empty : PendingRecovery :=
     expiresAt := 0
     active := false }
 
+@[simp] theorem PendingRecovery.empty_active : PendingRecovery.empty.active = false := rfl
+
 structure VaultState where
   -- Immutable deployment identity
   selfAddr : Address

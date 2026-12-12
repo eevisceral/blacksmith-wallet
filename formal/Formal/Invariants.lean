@@ -4,13 +4,19 @@ import Formal.PQVault
   Machine-checked security and correctness theorems for `PQVault.sol` and
   `PQVaultFactory.sol`.
 
-  Zero `sorry`s. Zero custom axioms.
+  Zero `sorry`s. Zero custom axioms. Zero warnings (`-DwarningAsError=true`).
 -/
 
 namespace Blacksmith.PQVault
 
+private theorem eq_true_of_not_not_eq_true {b : Bool} (h : ¬ (!b) = true) : b = true := by
+  cases b <;> simp_all
+
+private theorem eq_false_of_not_eq_true {b : Bool} (h : ¬ b = true) : b = false := by
+  cases b <;> simp_all
+
 -- ============================================================================
--- 1. Header Validation Lemmas
+-- 1. Header Validation & Payment Leg Lemmas
 -- ============================================================================
 
 theorem validateHeader_ok
@@ -31,26 +37,22 @@ theorem validateHeader_ok
     h.validFrom ≤ env.timestamp ∧
     env.timestamp < h.validUntil := by
   unfold validateHeader at hv
-  split at hv
-  · cases hv
-  · split at hv
-    · cases hv
-    · split at hv
-      · cases hv
-      · split at hv
-        · cases hv
-        · rename_i h1 h2 h3 h4
-          simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at h1 h2 h3 h4
-          obtain ⟨h1a, h1b⟩ := h1
-          obtain ⟨⟨⟨⟨⟨⟨hMagic, hKind⟩, hChain⟩, hVault⟩, hProf⟩, hEpoch⟩, hSeq⟩ := h2
-          obtain ⟨hVfLt, hWin⟩ := h3
-          obtain ⟨hTsGe, hTsLt⟩ := h4
-          exact ⟨by omega, by omega,
-                 Decidable.of_not_not hMagic, Decidable.of_not_not hKind,
-                 Decidable.of_not_not hChain, Decidable.of_not_not hVault,
-                 Decidable.of_not_not hProf, Decidable.of_not_not hEpoch,
-                 Decidable.of_not_not hSeq,
-                 by omega, by omega, by omega, by omega⟩
+  split at hv; · cases hv
+  split at hv; · cases hv
+  split at hv; · cases hv
+  split at hv; · cases hv
+  rename_i h1 h2 h3 h4
+  simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at h1 h2 h3 h4
+  obtain ⟨h1a, h1b⟩ := h1
+  obtain ⟨⟨⟨⟨⟨⟨hMagic, hKind⟩, hChain⟩, hVault⟩, hProf⟩, hEpoch⟩, hSeq⟩ := h2
+  obtain ⟨hVfLt, hWin⟩ := h3
+  obtain ⟨hTsGe, hTsLt⟩ := h4
+  exact ⟨by omega, by omega,
+         Decidable.of_not_not hMagic, Decidable.of_not_not hKind,
+         Decidable.of_not_not hChain, Decidable.of_not_not hVault,
+         Decidable.of_not_not hProf, Decidable.of_not_not hEpoch,
+         Decidable.of_not_not hSeq,
+         by omega, by omega, by omega, by omega⟩
 
 theorem validateHeader_seq_ne
     {s : VaultState} {env : BlockEnv} {opLen : Nat} {h : OpHeader}
@@ -70,8 +72,19 @@ theorem validateHeader_epoch_ne
   have ⟨_, _, _, _, _, _, _, hEp, _, _⟩ := validateHeader_ok hv
   exact hne hEp
 
+theorem sumLegs_pos_of_valid
+    {selfAddr : Address} {legs : List PayLeg}
+    (hne : legs ≠ []) (hval : legsValid selfAddr legs = true) :
+    0 < sumLegs legs := by
+  cases legs with
+  | nil => exact absurd rfl hne
+  | cons l ls =>
+    simp only [legsValid, Bool.and_eq_true, decide_eq_true_eq] at hval
+    simp only [sumLegs]
+    omega
+
 -- ============================================================================
--- 2. Inductive State Invariants (`WellFormedVault`)
+-- 2. Inductive State Invariants (`WellFormedVault`) & Non-Vacuity Witness
 -- ============================================================================
 
 def PendingWellFormed (s : VaultState) : Prop :=
@@ -103,15 +116,22 @@ theorem mkVault_wellFormed
     (hmk : mkVault selfAddr verifierAddr codeLen profileId dailyPk recoveryPk initBal = .ok s) :
     WellFormedVault s := by
   unfold mkVault at hmk
-  split at hmk
-  · cases hmk
-  · rename_i hcond
-    injection hmk with hs
-    subst hs
-    simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hcond
-    obtain ⟨⟨⟨⟨⟨hv, _⟩, hp⟩, hd⟩, hr⟩, hne⟩ := hcond
-    refine ⟨hv, hp, hd, hr, hne, rfl, ?_⟩
-    simp [PendingWellFormed, PendingRecovery.empty]
+  split at hmk; · cases hmk
+  rename_i hcond
+  injection hmk with hs
+  subst hs
+  simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hcond
+  obtain ⟨⟨⟨⟨⟨hv, _⟩, hp⟩, hd⟩, hr⟩, hne⟩ := hcond
+  exact ⟨hv, hp, hd, hr, hne, rfl, by simp [PendingWellFormed]⟩
+
+/-- Non-vacuity witness: valid constructor arguments produce an inhabited `WellFormedVault`. -/
+theorem vault_reachable_witness :
+    ∃ s, mkVault 1 2 100 3 4 5 1000 = .ok s ∧ WellFormedVault s := by
+  have h : mkVault 1 2 100 3 4 5 1000 = .ok
+      { selfAddr := 1, verifier := 2, profileId := 3, dailyPk := 4, recoveryPk := 5,
+        epoch := 0, ordinarySeq := 0, controlSeq := 0, recoverySeq := 0,
+        pending := PendingRecovery.empty, locked := 1, balance := 1000 } := rfl
+  exact ⟨_, h, mkVault_wellFormed h⟩
 
 -- ============================================================================
 -- 3. Per-Transition Specification Lemmas (Extraction from `= .ok s'`)
@@ -133,8 +153,13 @@ theorem pay_requires_daily_authorization_and_domain
     h.validFrom ≤ env.timestamp ∧
     env.timestamp < h.validUntil ∧
     h.validUntil - h.validFrom ≤ ORDINARY_MAX_WINDOW ∧
+    1 ≤ legs.length ∧
+    legs.length ≤ MAX_LEGS ∧
+    legsValid s.selfAddr legs = true ∧
     c.verifyOp s.dailyPk rawOp dailySig = true ∧
     sumLegs legs ≤ s.balance ∧
+    RECIPIENT_CALLER_HEADROOM ≤ gas ∧
+    ok = true ∧
     s' = { s with ordinarySeq := s.ordinarySeq + 1, balance := s.balance - sumLegs legs } := by
   unfold pay at hpay
   split at hpay; · cases hpay
@@ -146,22 +171,24 @@ theorem pay_requires_daily_authorization_and_domain
   | ok u =>
     simp only [hvh] at hpay
     split at hpay; · cases hpay
+    rename_i hlegsCond
     split at hpay; · cases hpay
-    rename_i _ hbal
+    rename_i hbal
     split at hpay; · cases hpay
     rename_i hsig
     split at hpay; · cases hpay
+    rename_i hgas
     split at hpay; · cases hpay
+    rename_i hok
     injection hpay with hs
     have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _, hWin, hTsGe, hTsLt⟩ :=
       validateHeader_ok hvh
-    have hPendFalse : s.pending.active = false := by
-      cases hb : s.pending.active <;> simp_all
-    have hBalLe : sumLegs legs ≤ s.balance := by omega
-    have hSigTrue : c.verifyOp s.dailyPk rawOp dailySig = true := by
-      cases hv : c.verifyOp s.dailyPk rawOp dailySig <;> simp_all
-    exact ⟨hPendFalse, hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
-           hTsGe, hTsLt, hWin, hSigTrue, hBalLe, hs.symm⟩
+    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, bne_iff_ne, ne_eq, not_or] at hlegsCond
+    obtain ⟨⟨⟨⟨_, hCntNe0⟩, hCntLe⟩, _⟩, hLegsVal⟩ := hlegsCond
+    exact ⟨eq_false_of_not_eq_true hnotPend, hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
+           hTsGe, hTsLt, hWin, by omega, by omega, eq_true_of_not_not_eq_true hLegsVal,
+           eq_true_of_not_not_eq_true hsig, by omega, by omega,
+           eq_true_of_not_not_eq_true hok, hs.symm⟩
 
 theorem voidOp_spec
     {c : CryptoModel} {s s' : VaultState} {env : BlockEnv}
@@ -175,6 +202,9 @@ theorem voidOp_spec
     h.profileId = s.profileId ∧
     h.keyEpoch = s.epoch ∧
     h.seq = s.ordinarySeq ∧
+    h.validFrom ≤ env.timestamp ∧
+    env.timestamp < h.validUntil ∧
+    h.validUntil - h.validFrom ≤ ORDINARY_MAX_WINDOW ∧
     c.verifyOp s.dailyPk rawOp sig = true ∧
     s' = { s with ordinarySeq := s.ordinarySeq + 1 } := by
   unfold voidOp at hv
@@ -190,12 +220,10 @@ theorem voidOp_spec
     split at hv; · cases hv
     rename_i _ hsig
     injection hv with hs
-    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _⟩ := validateHeader_ok hvh
-    have hPendFalse : s.pending.active = false := by
-      cases hb : s.pending.active <;> simp_all
-    have hSigTrue : c.verifyOp s.dailyPk rawOp sig = true := by
-      cases hv' : c.verifyOp s.dailyPk rawOp sig <;> simp_all
-    exact ⟨hPendFalse, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, hSigTrue, hs.symm⟩
+    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _, hWin, hTsGe, hTsLt⟩ :=
+      validateHeader_ok hvh
+    exact ⟨eq_false_of_not_eq_true hnotPend, hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
+           hTsGe, hTsLt, hWin, eq_true_of_not_not_eq_true hsig, hs.symm⟩
 
 theorem rotate_requires_dual_keys_and_domain
     {c : CryptoModel} {s s' : VaultState} {env : BlockEnv}
@@ -210,11 +238,17 @@ theorem rotate_requires_dual_keys_and_domain
     h.profileId = s.profileId ∧
     h.keyEpoch = s.epoch ∧
     h.seq = s.controlSeq ∧
+    h.validFrom ≤ env.timestamp ∧
+    env.timestamp < h.validUntil ∧
+    h.validUntil - h.validFrom ≤ MGMT_MAX_WINDOW ∧
+    (mask = MASK_DAILY ∨ mask = MASK_RECOVERY ∨ mask = MASK_BOTH) ∧
     nd ≠ ZERO_BYTES32 ∧
     nr ≠ ZERO_BYTES32 ∧
     nd ≠ nr ∧
+    rotateConfigOk s mask nd nr pSigs = true ∧
     c.verifyOp s.dailyPk rawOp dSig = true ∧
     c.verifyOp s.recoveryPk rawOp rSig = true ∧
+    rotateProofsValid c mask nd nr rawOp pSigs = true ∧
     s' = { s with controlSeq := s.controlSeq + 1, epoch := s.epoch + 1, dailyPk := nd, recoveryPk := nr } := by
   unfold rotate at hrot
   split at hrot; · cases hrot
@@ -227,33 +261,44 @@ theorem rotate_requires_dual_keys_and_domain
     simp only [hvh] at hrot
     split at hrot; · cases hrot
     split at hrot; · cases hrot
+    rename_i _ hmask
     split at hrot; · cases hrot
-    rename_i _ _ hkeys
+    rename_i hkeys
     split at hrot; · cases hrot
+    rename_i hcfg
     split at hrot; · cases hrot
-    rename_i _ hdSig
+    rename_i hdSig
     split at hrot; · cases hrot
     rename_i hrSig
     split at hrot; · cases hrot
     rename_i hproofs
     injection hrot with hs
-    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _⟩ := validateHeader_ok hvh
+    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _, hWin, hTsGe, hTsLt⟩ :=
+      validateHeader_ok hvh
     simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hkeys
     obtain ⟨⟨hnd, hnr⟩, hne⟩ := hkeys
-    have hPendFalse : s.pending.active = false := by
-      cases hb : s.pending.active <;> simp_all
-    have hdTrue : c.verifyOp s.dailyPk rawOp dSig = true := by
-      cases hv : c.verifyOp s.dailyPk rawOp dSig <;> simp_all
-    have hrTrue : c.verifyOp s.recoveryPk rawOp rSig = true := by
-      cases hv : c.verifyOp s.recoveryPk rawOp rSig <;> simp_all
-    exact ⟨hPendFalse, hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
-           hnd, hnr, hne, hdTrue, hrTrue, hs.symm⟩
+    have hMaskValid : mask = MASK_DAILY ∨ mask = MASK_RECOVERY ∨ mask = MASK_BOTH := by
+      simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hmask
+      by_cases h1 : mask = MASK_DAILY
+      · exact Or.inl h1
+      · by_cases h2 : mask = MASK_RECOVERY
+        · exact Or.inr (Or.inl h2)
+        · by_cases h3 : mask = MASK_BOTH
+          · exact Or.inr (Or.inr h3)
+          · exact absurd ⟨⟨h1, h2⟩, h3⟩ hmask
+    exact ⟨eq_false_of_not_eq_true hnotPend, hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
+           hTsGe, hTsLt, hWin, hMaskValid, hnd, hnr, hne,
+           eq_true_of_not_not_eq_true hcfg,
+           eq_true_of_not_not_eq_true hdSig,
+           eq_true_of_not_not_eq_true hrSig,
+           eq_true_of_not_not_eq_true hproofs, hs.symm⟩
 
 theorem startRecovery_requires_recovery_key_and_possessions
     {c : CryptoModel} {s s' : VaultState} {env : BlockEnv}
     {rawOp : RawBytes} {h : OpHeader} {nd nr : Bytes32}
     {rSig dp rp : Signature}
     (hsr : startRecovery c s env rawOp h nd nr rSig dp rp = .ok s') :
+    s.pending.active = false ∧
     h.magic = MAGIC_OP ∧
     h.opKind = OP_START_RECOVERY ∧
     h.chainId = env.chainId ∧
@@ -261,6 +306,9 @@ theorem startRecovery_requires_recovery_key_and_possessions
     h.profileId = s.profileId ∧
     h.keyEpoch = s.epoch ∧
     h.seq = s.recoverySeq ∧
+    h.validFrom ≤ env.timestamp ∧
+    env.timestamp < h.validUntil ∧
+    h.validUntil - h.validFrom ≤ MGMT_MAX_WINDOW ∧
     nd ≠ ZERO_BYTES32 ∧
     nr ≠ ZERO_BYTES32 ∧
     nd ≠ nr ∧
@@ -287,6 +335,7 @@ theorem startRecovery_requires_recovery_key_and_possessions
   unfold startRecovery at hsr
   split at hsr; · cases hsr
   split at hsr; · cases hsr
+  rename_i _ hnotPend
   split at hsr; · cases hsr
   cases hvh : validateHeader s env rawOp.length h OP_START_RECOVERY s.epoch s.recoverySeq MGMT_MAX_WINDOW with
   | error e => simp [hvh] at hsr
@@ -302,18 +351,15 @@ theorem startRecovery_requires_recovery_key_and_possessions
     split at hsr; · cases hsr
     rename_i hrp
     injection hsr with hs
-    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _⟩ := validateHeader_ok hvh
+    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _, hWin, hTsGe, hTsLt⟩ :=
+      validateHeader_ok hvh
     simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hkeys
     obtain ⟨⟨⟨⟨⟨⟨hnd0, hnr0⟩, hndnr⟩, hndd⟩, hndr⟩, hnrd⟩, hnrr⟩ := hkeys
-    have hrTrue : c.verifyOp s.recoveryPk rawOp rSig = true := by
-      cases hv : c.verifyOp s.recoveryPk rawOp rSig <;> simp_all
-    have hdpTrue : c.verifyPossession nd ROLE_DAILY rawOp dp = true := by
-      cases hv : c.verifyPossession nd ROLE_DAILY rawOp dp <;> simp_all
-    have hrpTrue : c.verifyPossession nr ROLE_RECOVERY rawOp rp = true := by
-      cases hv : c.verifyPossession nr ROLE_RECOVERY rawOp rp <;> simp_all
-    exact ⟨hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
-           hnd0, hnr0, hndnr, hndd, hndr, hnrd, hnrr,
-           hrTrue, hdpTrue, hrpTrue, hs.symm⟩
+    exact ⟨eq_false_of_not_eq_true hnotPend, hMag, hKind, hChain, hVault, hProf, hEp, hSeq,
+           hTsGe, hTsLt, hWin, hnd0, hnr0, hndnr, hndd, hndr, hnrd, hnrr,
+           eq_true_of_not_not_eq_true hrSig,
+           eq_true_of_not_not_eq_true hdp,
+           eq_true_of_not_not_eq_true hrp, hs.symm⟩
 
 theorem cancelRecovery_requires_recovery_key
     {c : CryptoModel} {s s' : VaultState} {env : BlockEnv}
@@ -329,6 +375,9 @@ theorem cancelRecovery_requires_recovery_key
     h.profileId = s.profileId ∧
     h.keyEpoch = s.epoch ∧
     h.seq = s.pending.startSeq ∧
+    h.validFrom ≤ env.timestamp ∧
+    env.timestamp < h.validUntil ∧
+    h.validUntil - h.validFrom ≤ MGMT_MAX_WINDOW ∧
     c.verifyOp s.recoveryPk rawOp rSig = true ∧
     s' = { s with pending := PendingRecovery.empty, epoch := s.epoch + 1 } := by
   unfold cancelRecovery at hcr
@@ -348,15 +397,13 @@ theorem cancelRecovery_requires_recovery_key
     split at hcr; · cases hcr
     rename_i hrSig
     injection hcr with hs
-    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _⟩ := validateHeader_ok hvh
-    have hActTrue : s.pending.active = true := by
-      cases hb : s.pending.active <;> simp_all
-    have hLtExp : env.timestamp < s.pending.expiresAt := by omega
+    have ⟨_, _, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, _, hWin, hTsGe, hTsLt⟩ :=
+      validateHeader_ok hvh
     have hPidEq : pid = s.pending.pendingId := by
       simp only [bne_iff_ne, ne_eq] at hpid; exact Decidable.of_not_not hpid
-    have hrTrue : c.verifyOp s.recoveryPk rawOp rSig = true := by
-      cases hv : c.verifyOp s.recoveryPk rawOp rSig <;> simp_all
-    exact ⟨hActTrue, hLtExp, hPidEq, hMag, hKind, hChain, hVault, hProf, hEp, hSeq, hrTrue, hs.symm⟩
+    exact ⟨eq_true_of_not_not_eq_true hact, by omega, hPidEq,
+           hMag, hKind, hChain, hVault, hProf, hEp, hSeq, hTsGe, hTsLt, hWin,
+           eq_true_of_not_not_eq_true hrSig, hs.symm⟩
 
 theorem finalizeRecovery_spec
     {s s' : VaultState} {env : BlockEnv} {pid : Bytes32}
@@ -386,13 +433,9 @@ theorem finalizeRecovery_spec
   injection hfin with hs
   have hLockEq : s.locked = 1 := by
     simp only [bne_iff_ne, ne_eq] at hLock; exact Decidable.of_not_not hLock
-  have hActTrue : s.pending.active = true := by
-    cases hb : s.pending.active <;> simp_all
   have hPidEq : s.pending.pendingId = pid := by
     simp only [bne_iff_ne, ne_eq] at hPid; exact Decidable.of_not_not hPid
-  have hEligLe : s.pending.eligibleAt ≤ env.timestamp := by omega
-  have hExpLt : env.timestamp < s.pending.expiresAt := by omega
-  exact ⟨hLockEq, hActTrue, hPidEq, hEligLe, hExpLt, hs.symm⟩
+  exact ⟨hLockEq, eq_true_of_not_not_eq_true hAct, hPidEq, by omega, by omega, hs.symm⟩
 
 theorem expireRecovery_spec
     {s s' : VaultState} {env : BlockEnv} {pid : Bytes32}
@@ -415,12 +458,9 @@ theorem expireRecovery_spec
   injection hexp with hs
   have hLockEq : s.locked = 1 := by
     simp only [bne_iff_ne, ne_eq] at hLock; exact Decidable.of_not_not hLock
-  have hActTrue : s.pending.active = true := by
-    cases hb : s.pending.active <;> simp_all
   have hPidEq : s.pending.pendingId = pid := by
     simp only [bne_iff_ne, ne_eq] at hPid; exact Decidable.of_not_not hPid
-  have hExpLe : s.pending.expiresAt ≤ env.timestamp := by omega
-  exact ⟨hLockEq, hActTrue, hPidEq, hExpLe, hs.symm⟩
+  exact ⟨hLockEq, eq_true_of_not_not_eq_true hAct, hPidEq, by omega, hs.symm⟩
 
 -- ============================================================================
 -- 4. Inductive Preservation of `WellFormedVault`
@@ -437,53 +477,52 @@ theorem step_preserves_wellFormed
     subst hstep
     exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
            hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked, hwf.pending_wf⟩
-  | pay rawOp h legs sig gas ok =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := pay_requires_daily_authorization_and_domain hstep
+  | pay _ _ _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      pay_requires_daily_authorization_and_domain hstep
     subst hs'
     exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
            hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked, hwf.pending_wf⟩
-  | voidOp rawOp h sig =>
-    have ⟨_, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep
+  | voidOp _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep
     subst hs'
     exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
            hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked, hwf.pending_wf⟩
-  | rotate rawOp h mask nd nr dSig rSig pSigs =>
-    have ⟨hNotPend, _, _, _, _, _, _, _, hnd, hnr, hne, _, _, hs'⟩ :=
+  | rotate _ _ _ _ _ _ _ _ =>
+    have ⟨hNotPend, _, _, _, _, _, _, _, _, _, _, _, hnd, hnr, hne, _, _, _, _, hs'⟩ :=
       rotate_requires_dual_keys_and_domain hstep
     subst hs'
     have hp := hwf.pending_wf
     simp only [PendingWellFormed, hNotPend, Bool.false_eq_true, ↓reduceIte] at hp
-    refine ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hnd, hnr, hne, hwf.unlocked, ?_⟩
-    simp only [PendingWellFormed, hNotPend, Bool.false_eq_true, ↓reduceIte]
-    exact hp
-  | startRecovery rawOp h nd nr rSig dp rp =>
-    have ⟨_, _, _, _, _, _, _, hnd0, hnr0, hndnr, hndd, hndr, hnrd, hnrr, _, _, _, hs'⟩ :=
+    exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hnd, hnr, hne, hwf.unlocked,
+           by simp [PendingWellFormed, hp]⟩
+  | startRecovery _ _ _ _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, hnd0, hnr0, hndnr, hndd, hndr, hnrd, hnrr, _, _, _, hs'⟩ :=
       startRecovery_requires_recovery_key_and_possessions hstep
     subst hs'
-    refine ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
-            hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked, ?_⟩
-    simp only [PendingWellFormed, ↓reduceIte]
-    exact ⟨hnd0, hnr0, hndnr, hndd, hndr, hnrd, hnrr, trivial, trivial⟩
-  | cancelRecovery rawOp h pid rSig =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
+    exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
+           hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked,
+           by simp [PendingWellFormed, hnd0, hnr0, hndnr, hndd, hndr, hnrd, hnrr]⟩
+  | cancelRecovery _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
     subst hs'
-    refine ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
-            hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked, ?_⟩
-    simp [PendingWellFormed, PendingRecovery.empty]
-  | finalizeRecovery pid =>
+    exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
+           hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked,
+           by simp [PendingWellFormed]⟩
+  | finalizeRecovery _ =>
     have ⟨_, hAct, _, _, _, hs'⟩ := finalizeRecovery_spec hstep
     subst hs'
     have hp := hwf.pending_wf
     simp only [PendingWellFormed, hAct, ↓reduceIte] at hp
     obtain ⟨hnd0, hnr0, hndnr, _⟩ := hp
-    refine ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hnd0, hnr0, hndnr, hwf.unlocked, ?_⟩
-    simp [PendingWellFormed, PendingRecovery.empty]
-  | expireRecovery pid =>
+    exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hnd0, hnr0, hndnr, hwf.unlocked,
+           by simp [PendingWellFormed]⟩
+  | expireRecovery _ =>
     have ⟨_, _, _, _, hs'⟩ := expireRecovery_spec hstep
     subst hs'
-    refine ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
-            hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked, ?_⟩
-    simp [PendingWellFormed, PendingRecovery.empty]
+    exact ⟨hwf.verifier_nonzero, hwf.profile_nonzero, hwf.daily_nonzero,
+           hwf.recovery_nonzero, hwf.keys_distinct, hwf.unlocked,
+           by simp [PendingWellFormed]⟩
 
 theorem reachable_wellFormed
     {c : CryptoModel} {s₀ s : VaultState} {dep paid : Nat}
@@ -520,26 +559,28 @@ theorem step_immutables_unchanged
   cases a with
   | receive v =>
     simp only [step, receive, Except.ok.injEq] at hstep; subst hstep; exact ⟨rfl, rfl, rfl⟩
-  | pay rawOp h legs sig gas ok =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := pay_requires_daily_authorization_and_domain hstep
+  | pay _ _ _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      pay_requires_daily_authorization_and_domain hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
-  | voidOp rawOp h sig =>
-    have ⟨_, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep
+  | voidOp _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
-  | rotate rawOp h mask nd nr dSig rSig pSigs =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := rotate_requires_dual_keys_and_domain hstep
+  | rotate _ _ _ _ _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      rotate_requires_dual_keys_and_domain hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
-  | startRecovery rawOp h nd nr rSig dp rp =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+  | startRecovery _ _ _ _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
       startRecovery_requires_recovery_key_and_possessions hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
-  | cancelRecovery rawOp h pid rSig =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
+  | cancelRecovery _ _ _ _ =>
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
-  | finalizeRecovery pid =>
+  | finalizeRecovery _ =>
     have ⟨_, _, _, _, _, hs'⟩ := finalizeRecovery_spec hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
-  | expireRecovery pid =>
+  | expireRecovery _ =>
     have ⟨_, _, _, _, hs'⟩ := expireRecovery_spec hstep
     subst hs'; exact ⟨rfl, rfl, rfl⟩
 
@@ -584,16 +625,17 @@ theorem only_pay_decreases_balance
   | pay r h l sig g ok =>
     exact absurd rfl (hnotPay r h l sig g ok)
   | voidOp _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep; subst hs'; exact Nat.le_refl _
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep; subst hs'; exact Nat.le_refl _
   | rotate _ _ _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := rotate_requires_dual_keys_and_domain hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      rotate_requires_dual_keys_and_domain hstep
     subst hs'; exact Nat.le_refl _
   | startRecovery _ _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
       startRecovery_requires_recovery_key_and_possessions hstep
     subst hs'; exact Nat.le_refl _
   | cancelRecovery _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
     subst hs'; exact Nat.le_refl _
   | finalizeRecovery _ =>
     have ⟨_, _, _, _, _, hs'⟩ := finalizeRecovery_spec hstep; subst hs'; exact Nat.le_refl _
@@ -631,6 +673,24 @@ theorem startRecovery_blocked_during_recovery
     startRecovery c s env rawOp h nd nr rSig dp rp = .error .RecoveryPending := by
   simp [startRecovery, hunlocked, hpending]
 
+/-- While recovery is pending, no accepted action of any kind can decrease vault ETH balance. -/
+theorem no_balance_decrease_during_recovery
+    {c : CryptoModel} {s s' : VaultState} {env : BlockEnv} {a : VaultAction}
+    (hpending : s.pending.active = true)
+    (hstep : step c s env a = .ok s') :
+    s.balance ≤ s'.balance := by
+  cases a with
+  | pay r h l sig g ok =>
+    have ⟨hFalse, _⟩ := pay_requires_daily_authorization_and_domain hstep
+    simp [hpending] at hFalse
+  | receive _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+  | voidOp _ _ _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+  | rotate _ _ _ _ _ _ _ _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+  | startRecovery _ _ _ _ _ _ _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+  | cancelRecovery _ _ _ _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+  | finalizeRecovery _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+  | expireRecovery _ => exact only_pay_decreases_balance hstep (by intro _ _ _ _ _ _ h; cases h)
+
 theorem receive_balance_exact (s : VaultState) (msgValue : Nat) :
     (receive s msgValue).balance = s.balance + msgValue := rfl
 
@@ -640,7 +700,8 @@ theorem pay_balance_exact
     {sig : Signature} {gas : Nat} {ok : Bool}
     (hpay : pay c s env rawOp h legs sig gas ok = .ok s') :
     sumLegs legs ≤ s.balance ∧ s'.balance + sumLegs legs = s.balance := by
-  have ⟨_, _, _, _, _, _, _, _, _, _, _, _, hle, hs'⟩ := pay_requires_daily_authorization_and_domain hpay
+  have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hle, _, _, hs'⟩ :=
+    pay_requires_daily_authorization_and_domain hpay
   subst hs'
   exact ⟨hle, by dsimp; omega⟩
 
@@ -655,16 +716,17 @@ theorem step_balance_equation
     have ⟨_, hEq⟩ := pay_balance_exact hstep
     simpa [actionPaid, actionDeposited] using hEq
   | voidOp _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep; subst hs'; simp [actionPaid, actionDeposited]
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep; subst hs'; simp [actionPaid, actionDeposited]
   | rotate _ _ _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := rotate_requires_dual_keys_and_domain hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      rotate_requires_dual_keys_and_domain hstep
     subst hs'; simp [actionPaid, actionDeposited]
   | startRecovery _ _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
       startRecovery_requires_recovery_key_and_possessions hstep
     subst hs'; simp [actionPaid, actionDeposited]
   | cancelRecovery _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
     subst hs'; simp [actionPaid, actionDeposited]
   | finalizeRecovery _ =>
     have ⟨_, _, _, _, _, hs'⟩ := finalizeRecovery_spec hstep; subst hs'; simp [actionPaid, actionDeposited]
@@ -682,7 +744,7 @@ theorem trace_balance_conservation
     omega
 
 -- ============================================================================
--- 7. Strict Sequence & Epoch Monotonicity + Replay Immunity
+-- 7. Strict Sequence & Epoch Monotonicity, Counter Exhaustion & Replay Immunity
 -- ============================================================================
 
 theorem step_counters_monotone
@@ -697,20 +759,22 @@ theorem step_counters_monotone
     simp only [step, receive, Except.ok.injEq] at hstep; subst hstep
     exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
   | pay _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := pay_requires_daily_authorization_and_domain hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      pay_requires_daily_authorization_and_domain hstep
     subst hs'; exact ⟨Nat.le_refl _, Nat.le_succ _, Nat.le_refl _, Nat.le_refl _⟩
   | voidOp _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := voidOp_spec hstep
     subst hs'; exact ⟨Nat.le_refl _, Nat.le_succ _, Nat.le_refl _, Nat.le_refl _⟩
   | rotate _ _ _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := rotate_requires_dual_keys_and_domain hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+      rotate_requires_dual_keys_and_domain hstep
     subst hs'; exact ⟨Nat.le_succ _, Nat.le_refl _, Nat.le_succ _, Nat.le_refl _⟩
   | startRecovery _ _ _ _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
       startRecovery_requires_recovery_key_and_possessions hstep
     subst hs'; exact ⟨Nat.le_succ _, Nat.le_refl _, Nat.le_refl _, Nat.le_succ _⟩
   | cancelRecovery _ _ _ _ =>
-    have ⟨_, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
+    have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hstep
     subst hs'; exact ⟨Nat.le_succ _, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
   | finalizeRecovery _ =>
     have ⟨_, _, _, _, _, hs'⟩ := finalizeRecovery_spec hstep
@@ -733,6 +797,26 @@ theorem reachable_counters_monotone
     exact ⟨Nat.le_trans ih.1 h1, Nat.le_trans ih.2.1 h2,
            Nat.le_trans ih.2.2.1 h3, Nat.le_trans ih.2.2.2 h4⟩
 
+theorem pay_counter_exhausted
+    {c : CryptoModel} {s : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {legs : List PayLeg}
+    {sig : Signature} {gas : Nat} {ok : Bool}
+    (hunlocked : s.locked = 1) (hnotPend : s.pending.active = false)
+    (hmax : s.ordinarySeq = U64_MAX) :
+    pay c s env rawOp h legs sig gas ok = .error .CounterExhausted := by
+  simp [pay, hunlocked, hnotPend, hmax]
+
+theorem rotate_counter_exhausted
+    {c : CryptoModel} {s : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {mask : Nat}
+    {nd nr : Bytes32} {dSig rSig : Signature} {pSigs : List Signature}
+    (hunlocked : s.locked = 1) (hnotPend : s.pending.active = false)
+    (hmax : s.controlSeq = U64_MAX ∨ s.epoch = U64_MAX) :
+    rotate c s env rawOp h mask nd nr dSig rSig pSigs = .error .CounterExhausted := by
+  rcases hmax with hseq | hep
+  · simp [rotate, hunlocked, hnotPend, hseq]
+  · simp [rotate, hunlocked, hnotPend, hep]
+
 /-- Replaying any previously accepted `pay` fails in every future reachable state. -/
 theorem pay_replay_fails
     {c : CryptoModel} {s s' s'' s''' : VaultState} {env env' : BlockEnv}
@@ -742,7 +826,8 @@ theorem pay_replay_fails
     (hr : Reachable c s' s'' dep paid)
     (h2 : pay c s'' env' rawOp h legs sig' gas' ok' = .ok s''') :
     False := by
-  have ⟨_, _, _, _, _, _, _, hSeq1, _, _, _, _, _, hs'⟩ := pay_requires_daily_authorization_and_domain h1
+  have ⟨_, _, _, _, _, _, _, hSeq1, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+    pay_requires_daily_authorization_and_domain h1
   have ⟨_, _, _, _, _, _, _, hSeq2, _⟩ := pay_requires_daily_authorization_and_domain h2
   have ⟨_, hMono, _, _⟩ := reachable_counters_monotone hr
   subst hs'; dsimp at hMono; omega
@@ -755,8 +840,8 @@ theorem voidOp_replay_fails
     (hr : Reachable c s' s'' dep paid)
     (h2 : voidOp c s'' env' rawOp h sig' = .ok s''') :
     False := by
-  have ⟨_, _, _, _, _, _, _, hSeq1, _, hs'⟩ := voidOp_spec h1
-  have ⟨_, _, _, _, _, _, _, hSeq2, _, _⟩ := voidOp_spec h2
+  have ⟨_, _, _, _, _, _, _, hSeq1, _, _, _, _, hs'⟩ := voidOp_spec h1
+  have ⟨_, _, _, _, _, _, _, hSeq2, _⟩ := voidOp_spec h2
   have ⟨_, hMono, _, _⟩ := reachable_counters_monotone hr
   subst hs'; dsimp at hMono; omega
 
@@ -770,7 +855,7 @@ theorem voidOp_invalidates_pay_at_same_seq
     (hr : Reachable c s' s'' dep paid)
     (hp : pay c s'' env' payRaw hPay legs pSig gas ok = .ok s''') :
     False := by
-  have ⟨_, _, _, _, _, _, _, hSeqV, _, hs'⟩ := voidOp_spec hv
+  have ⟨_, _, _, _, _, _, _, hSeqV, _, _, _, _, hs'⟩ := voidOp_spec hv
   have ⟨_, _, _, _, _, _, _, hSeqP, _⟩ := pay_requires_daily_authorization_and_domain hp
   have ⟨_, hMono, _, _⟩ := reachable_counters_monotone hr
   subst hs'; dsimp at hMono; omega
@@ -784,7 +869,8 @@ theorem rotate_replay_fails
     (hr : Reachable c s' s'' dep paid)
     (h2 : rotate c s'' env' rawOp h mask nd nr dSig' rSig' pSigs' = .ok s''') :
     False := by
-  have ⟨_, _, _, _, _, _, _, hSeq1, _, _, _, _, _, hs'⟩ := rotate_requires_dual_keys_and_domain h1
+  have ⟨_, _, _, _, _, _, _, hSeq1, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+    rotate_requires_dual_keys_and_domain h1
   have ⟨_, _, _, _, _, _, _, hSeq2, _⟩ := rotate_requires_dual_keys_and_domain h2
   have ⟨_, _, hMono, _⟩ := reachable_counters_monotone hr
   subst hs'; dsimp at hMono; omega
@@ -798,9 +884,9 @@ theorem startRecovery_replay_fails
     (hr : Reachable c s' s'' dep paid)
     (h2 : startRecovery c s'' env' rawOp h nd nr rSig' dp' rp' = .ok s''') :
     False := by
-  have ⟨_, _, _, _, _, _, hSeq1, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
+  have ⟨_, _, _, _, _, _, _, hSeq1, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ :=
     startRecovery_requires_recovery_key_and_possessions h1
-  have ⟨_, _, _, _, _, _, hSeq2, _⟩ :=
+  have ⟨_, _, _, _, _, _, _, hSeq2, _⟩ :=
     startRecovery_requires_recovery_key_and_possessions h2
   have ⟨_, _, _, hMono⟩ := reachable_counters_monotone hr
   subst hs'; dsimp at hMono; omega
@@ -814,7 +900,7 @@ theorem cancelRecovery_replay_fails
     (hr : Reachable c s' s'' dep paid)
     (h2 : cancelRecovery c s'' env' rawOp h pid rSig' = .ok s''') :
     False := by
-  have ⟨_, _, _, _, _, _, _, _, hEp1, _, _, hs'⟩ := cancelRecovery_requires_recovery_key h1
+  have ⟨_, _, _, _, _, _, _, _, hEp1, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key h1
   have ⟨_, _, _, _, _, _, _, _, hEp2, _⟩ := cancelRecovery_requires_recovery_key h2
   have ⟨hMono, _, _, _⟩ := reachable_counters_monotone hr
   subst hs'; dsimp at hMono; omega
@@ -829,6 +915,44 @@ theorem epoch_bump_invalidates_prior_pay
     (hp : pay c s' env rawOp h legs sig gas ok = .ok s'') :
     False := by
   have ⟨_, _, _, _, _, _, hEp, _⟩ := pay_requires_daily_authorization_and_domain hp
+  have ⟨hMono, _, _, _⟩ := reachable_counters_monotone hr
+  omega
+
+/-- Any epoch bump permanently invalidates `voidOp` operations signed under earlier epochs. -/
+theorem epoch_bump_invalidates_prior_voidOp
+    {c : CryptoModel} {s s' s'' : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {sig : Signature} {dep paid : Nat}
+    (hStaleEpoch : h.keyEpoch < s.epoch)
+    (hr : Reachable c s s' dep paid)
+    (hv : voidOp c s' env rawOp h sig = .ok s'') :
+    False := by
+  have ⟨_, _, _, _, _, _, hEp, _⟩ := voidOp_spec hv
+  have ⟨hMono, _, _, _⟩ := reachable_counters_monotone hr
+  omega
+
+/-- Any epoch bump permanently invalidates `rotate` operations signed under earlier epochs. -/
+theorem epoch_bump_invalidates_prior_rotate
+    {c : CryptoModel} {s s' s'' : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {mask : Nat} {nd nr : Bytes32}
+    {dSig rSig : Signature} {pSigs : List Signature} {dep paid : Nat}
+    (hStaleEpoch : h.keyEpoch < s.epoch)
+    (hr : Reachable c s s' dep paid)
+    (hrot : rotate c s' env rawOp h mask nd nr dSig rSig pSigs = .ok s'') :
+    False := by
+  have ⟨_, _, _, _, _, _, hEp, _⟩ := rotate_requires_dual_keys_and_domain hrot
+  have ⟨hMono, _, _, _⟩ := reachable_counters_monotone hr
+  omega
+
+/-- Any epoch bump permanently invalidates `startRecovery` operations signed under earlier epochs. -/
+theorem epoch_bump_invalidates_prior_startRecovery
+    {c : CryptoModel} {s s' s'' : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {nd nr : Bytes32}
+    {rSig dp rp : Signature} {dep paid : Nat}
+    (hStaleEpoch : h.keyEpoch < s.epoch)
+    (hr : Reachable c s s' dep paid)
+    (hsr : startRecovery c s' env rawOp h nd nr rSig dp rp = .ok s'') :
+    False := by
+  have ⟨_, _, _, _, _, _, hEp, _⟩ := startRecovery_requires_recovery_key_and_possessions hsr
   have ⟨hMono, _, _, _⟩ := reachable_counters_monotone hr
   omega
 
@@ -921,6 +1045,15 @@ theorem finalizeRecovery_fails_at_expiry
     unfold RECOVERY_DELAY RECOVERY_FINALIZE_WINDOW at *; omega
   simp [finalizeRecovery, hwf.unlocked, hActive, hPid, hNotLt, hGe]
 
+theorem cancelRecovery_fails_at_or_after_expiry
+    {c : CryptoModel} {s : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {pid : Bytes32} {rSig : Signature}
+    (hunlocked : s.locked = 1)
+    (hActive : s.pending.active = true)
+    (hExp : s.pending.expiresAt ≤ env.timestamp) :
+    cancelRecovery c s env rawOp h pid rSig = .error .RecoveryExpiredError := by
+  simp [cancelRecovery, hunlocked, hActive, hExp]
+
 theorem expireRecovery_fails_before_expiry
     {s : VaultState} {env : BlockEnv} {pid : Bytes32}
     (hwf : WellFormedVault s)
@@ -955,8 +1088,41 @@ theorem expireRecovery_succeeds_at_expiry
   simp [expireRecovery, hwf.unlocked, hActive, hPid, hNotLt, hEpNe]
 
 -- ============================================================================
--- 9. Cancellation & Finalization Atomicity / Superseding Safety
+-- 9. Cancellation, Finalization & Pending-ID / Inactive Guards
 -- ============================================================================
+
+theorem cancelRecovery_fails_when_inactive
+    {c : CryptoModel} {s : VaultState} {env : BlockEnv}
+    {rawOp : RawBytes} {h : OpHeader} {pid : Bytes32} {rSig : Signature}
+    (hunlocked : s.locked = 1) (hinactive : s.pending.active = false) :
+    cancelRecovery c s env rawOp h pid rSig = .error .NoPendingRecovery := by
+  simp [cancelRecovery, hunlocked, hinactive]
+
+theorem finalizeRecovery_fails_when_inactive
+    {s : VaultState} {env : BlockEnv} {pid : Bytes32}
+    (hunlocked : s.locked = 1) (hinactive : s.pending.active = false) :
+    finalizeRecovery s env pid = .error .NoPendingRecovery := by
+  simp [finalizeRecovery, hunlocked, hinactive]
+
+theorem expireRecovery_fails_when_inactive
+    {s : VaultState} {env : BlockEnv} {pid : Bytes32}
+    (hunlocked : s.locked = 1) (hinactive : s.pending.active = false) :
+    expireRecovery s env pid = .error .NoPendingRecovery := by
+  simp [expireRecovery, hunlocked, hinactive]
+
+theorem finalizeRecovery_wrong_pid
+    {s : VaultState} {env : BlockEnv} {pid : Bytes32}
+    (hunlocked : s.locked = 1) (hActive : s.pending.active = true)
+    (hne : s.pending.pendingId ≠ pid) :
+    finalizeRecovery s env pid = .error .PendingIdMismatch := by
+  simp [finalizeRecovery, hunlocked, hActive, hne]
+
+theorem expireRecovery_wrong_pid
+    {s : VaultState} {env : BlockEnv} {pid : Bytes32}
+    (hunlocked : s.locked = 1) (hActive : s.pending.active = true)
+    (hne : s.pending.pendingId ≠ pid) :
+    expireRecovery s env pid = .error .PendingIdMismatch := by
+  simp [expireRecovery, hunlocked, hActive, hne]
 
 theorem cancelRecovery_clears_pending_and_blocks_finalize
     {c : CryptoModel} {s s' : VaultState} {env env' : BlockEnv}
@@ -968,10 +1134,9 @@ theorem cancelRecovery_clears_pending_and_blocks_finalize
     s'.dailyPk = s.dailyPk ∧
     s'.recoveryPk = s.recoveryPk ∧
     finalizeRecovery s' env' pid' = .error .NoPendingRecovery := by
-  have ⟨_, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hcr
+  have ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hs'⟩ := cancelRecovery_requires_recovery_key hcr
   subst hs'
-  refine ⟨rfl, rfl, rfl, rfl, ?_⟩
-  simp [finalizeRecovery, hwf.unlocked, PendingRecovery.empty]
+  exact ⟨rfl, rfl, rfl, rfl, by simp [finalizeRecovery, hwf.unlocked]⟩
 
 theorem finalizeRecovery_atomic_rotation
     {s s' : VaultState} {env env' : BlockEnv} {pid pid' : Bytes32}
@@ -983,17 +1148,42 @@ theorem finalizeRecovery_atomic_rotation
     finalizeRecovery s' env' pid' = .error .NoPendingRecovery := by
   have ⟨hLockEq, _, _, _, _, hs'⟩ := finalizeRecovery_spec hfin
   subst hs'
-  exact ⟨rfl, rfl, rfl, rfl, by simp [finalizeRecovery, hLockEq, PendingRecovery.empty]⟩
+  exact ⟨rfl, rfl, rfl, rfl, by simp [finalizeRecovery, hLockEq]⟩
 
 -- ============================================================================
 -- 10. PQVaultFactory Invariants (PQVaultFactory.sol)
 -- ============================================================================
+
+theorem mkFactory_rejects_invalid_config
+    (addr verifierAddr codeLen pid : Nat)
+    (hbad : verifierAddr = ZERO_ADDRESS ∨ codeLen = 0 ∨ pid = ZERO_BYTES32) :
+    mkFactory addr verifierAddr codeLen pid = .error .InvalidConfig := by
+  rcases hbad with rfl | rfl | rfl <;> simp [mkFactory, ZERO_ADDRESS, ZERO_BYTES32]
+
+theorem mkFactory_ok
+    {addr verifierAddr codeLen pid : Nat} {f : FactoryConfig}
+    (hmk : mkFactory addr verifierAddr codeLen pid = .ok f) :
+    f.verifier ≠ ZERO_ADDRESS ∧ 0 < f.verifierCodeLen ∧ f.profileId ≠ ZERO_BYTES32 := by
+  unfold mkFactory at hmk
+  split at hmk; · cases hmk
+  rename_i hcond
+  injection hmk with hf
+  subst hf
+  simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hcond
+  obtain ⟨⟨hv, hc⟩, hp⟩ := hcond
+  exact ⟨hv, by dsimp; omega, hp⟩
 
 theorem factory_rejects_invalid_keys
     (f : FactoryConfig) (d r predicted : Nat) (existing : ExistingCode)
     (hbad : d = ZERO_BYTES32 ∨ r = ZERO_BYTES32 ∨ d = r) :
     createVault f d r predicted existing = .error .InvalidConfig := by
   rcases hbad with rfl | rfl | rfl <;> simp [createVault, ZERO_BYTES32]
+
+theorem factory_deploys_on_none
+    (f : FactoryConfig) (d r predicted : Nat)
+    (hd : d ≠ ZERO_BYTES32) (hr : r ≠ ZERO_BYTES32) (hne : d ≠ r) :
+    createVault f d r predicted .none = .ok predicted := by
+  simp [createVault, hd, hr, hne]
 
 theorem factory_idempotent_on_matching_deployment
     (f : FactoryConfig) (d r predicted : Nat)

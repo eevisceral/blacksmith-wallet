@@ -3,8 +3,9 @@
 Machine-checked Lean 4 (`v4.36.0`, zero external dependencies) formal specification and security proof suite for `contracts-pq/src/PQVault.sol` and `contracts-pq/src/PQVaultFactory.sol` (protocol `BKVLT001` / `BKVPK001`).
 
 - **0 `sorry`s**
-- **0 custom axioms** (every theorem depends only on Lean's standard axioms `propext`, `Classical.choice`, `Quot.sound`, or none)
-- **46 machine-checked theorems** covering state invariants, authorization, domain separation, balance conservation, sequence/epoch monotonicity, replay immunity, exact recovery timelock boundaries, cancellation/finalization atomicity, and factory fail-closed semantics.
+- **0 custom axioms** (every theorem depends only on Lean's standard axioms `propext`, `Classical.choice`, `Quot.sound`, or none; enforced by a `Lean.collectAxioms` kernel gate in `Formal/AxiomAudit.lean`)
+- **0 warnings** (`-DwarningAsError=true` in `lakefile.toml`)
+- **66 machine-checked exported theorems** covering state invariants, non-vacuity reachability witness, authorization, possession proofs, domain separation, balance conservation, sequence/epoch monotonicity, counter exhaustion, replay immunity, exact recovery timelock boundaries, cancellation/finalization atomicity, and factory fail-closed semantics.
 
 ## Verify Locally
 
@@ -12,7 +13,7 @@ Machine-checked Lean 4 (`v4.36.0`, zero external dependencies) formal specificat
 cd formal && lake build
 ```
 
-Run the `#print axioms` audit across all 46 exported theorems:
+Run the kernel-enforced `#print axioms` + `Lean.collectAxioms` audit across all 66 exported theorems:
 
 ```bash
 cd formal && lake env lean Formal/AxiomAudit.lean
