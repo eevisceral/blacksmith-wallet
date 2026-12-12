@@ -411,16 +411,20 @@ impl LoopbackDaemon {
             Err(e) => return write_error(stream, 400, origin, e.code, e.message),
         };
 
-        let daily_pk = req
-            .daily_pk
-            .as_deref()
-            .and_then(|h| pq_core::codec::hex_to_fixed::<32>(h).ok())
-            .or_else(|| self.keys.daily.as_ref().map(|k| *k.pk.as_bytes()));
-        let recovery_pk = req
-            .recovery_pk
-            .as_deref()
-            .and_then(|h| pq_core::codec::hex_to_fixed::<32>(h).ok())
-            .or_else(|| self.keys.recovery.as_ref().map(|k| *k.pk.as_bytes()));
+        let daily_pk = match req.daily_pk.as_deref() {
+            Some(h) => match pq_core::codec::hex_to_fixed::<32>(h) {
+                Ok(pk) => Some(pk),
+                Err(e) => return write_error(stream, 400, origin, "INVALID_PUBLIC_KEY", format!("invalid dailyPk: {e}")),
+            },
+            None => self.keys.daily.as_ref().map(|k| *k.pk.as_bytes()),
+        };
+        let recovery_pk = match req.recovery_pk.as_deref() {
+            Some(h) => match pq_core::codec::hex_to_fixed::<32>(h) {
+                Ok(pk) => Some(pk),
+                Err(e) => return write_error(stream, 400, origin, "INVALID_PUBLIC_KEY", format!("invalid recoveryPk: {e}")),
+            },
+            None => self.keys.recovery.as_ref().map(|k| *k.pk.as_bytes()),
+        };
 
         let (valid, reason) = verify_operation_signatures(
             &op_bytes,

@@ -15,7 +15,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { keccak256 } from '../mcp/eth-crypto.mjs';
 import {
   PAGE_BYTES,
@@ -416,10 +416,20 @@ export function verifyReleaseManifest(manifest, repoRoot, opts = {}) {
     fail('manifest artifacts inventory is empty');
   }
 
+  const resolvedRoot = resolve(repoRoot);
+  const safePath = (rel) => {
+    const abs = resolve(resolvedRoot, String(rel || ''));
+    return abs.startsWith(resolvedRoot + sep) ? abs : null;
+  };
+
   let verifiedArtifacts = 0;
   for (const relPath of artifactPaths) {
     const entry = artifacts[relPath];
-    const abs = join(repoRoot, relPath);
+    const abs = safePath(relPath);
+    if (!abs) {
+      fail(`artifact path escapes repository root: ${relPath}`);
+      continue;
+    }
     if (!existsSync(abs)) {
       fail(`missing artifact on disk: ${relPath}`);
       continue;
@@ -454,7 +464,11 @@ export function verifyReleaseManifest(manifest, repoRoot, opts = {}) {
   // Verify compiled contract bytecode digests if recorded in manifest and present on disk
   const compiled = payload.compiledContracts || {};
   for (const [name, entry] of Object.entries(compiled)) {
-    const abs = join(repoRoot, entry.artifactPath);
+    const abs = safePath(entry.artifactPath);
+    if (!abs) {
+      fail(`compiled contract path escapes repository root: ${entry.artifactPath}`);
+      continue;
+    }
     if (!existsSync(abs)) {
       if (opts.requireCompiledArtifacts) {
         fail(`missing compiled contract artifact on disk: ${entry.artifactPath}`);

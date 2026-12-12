@@ -90,11 +90,8 @@ export function validateSignedEnvelope(envelope) {
       `Operation requires exactly ${expected} signature(s), got ${envelope.signatures.length}`
     );
   }
-  const signatures = envelope.signatures.map((s, i) => {
-    const b = hexToBytes(s, SIZES.SIG_LEN);
-    if (b.length !== SIZES.SIG_LEN) {
-      throw new ProtocolError('INVALID_SIG_LEN', `Signature ${i} invalid length`);
-    }
+  const signatures = envelope.signatures.map((s) => {
+    hexToBytes(s, SIZES.SIG_LEN);
     return s.toLowerCase();
   });
   return {

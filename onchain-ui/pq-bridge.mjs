@@ -101,6 +101,13 @@ export async function handoffToSignerDaemon(
         );
       }
       if (res.status === 403) {
+        let code = '';
+        try {
+          code = JSON.parse(text).code || '';
+        } catch {}
+        if (code === 'USER_REJECTED') {
+          throw new Error('Signing was declined in blacksmith-signer daemon.');
+        }
         throw new Error(
           'Signer rejected browser origin (403 Forbidden). Start blacksmith-signer daemon with --origin matching this page.'
         );

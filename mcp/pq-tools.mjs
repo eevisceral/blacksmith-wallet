@@ -350,7 +350,9 @@ export function createPqHandlers(withChain) {
     }
     const latestBlock = await rpcCall('eth_getBlockByNumber', ['latest', false]);
     const fees = feesFromBlock(latestBlock || {});
-    const gasLimit = estGas + 100_000n > bounds.effectiveCeiling ? bounds.effectiveCeiling : estGas + 100_000n;
+    const requiredGas = estGas > bounds.floorGas ? estGas : bounds.floorGas;
+    const gasLimit =
+      requiredGas + 100_000n > bounds.effectiveCeiling ? bounds.effectiveCeiling : requiredGas + 100_000n;
     const maxOuterGasWei = gasLimit * fees.maxFeePerGas;
 
     return { env, info, method, calldata, estGas, gasLimit, bounds, fees, maxOuterGasWei };

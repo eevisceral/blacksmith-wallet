@@ -372,7 +372,9 @@ pub fn write_keystore_file(path: &Path, ks: &EncryptedKeystore) -> Result<(), Ke
     let json = serde_json::to_vec_pretty(ks)
         .map_err(|e| KeystoreError::InvalidFormat(e.to_string()))?;
 
-    let tmp_path = path.with_extension("tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
