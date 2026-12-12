@@ -79,7 +79,6 @@ const EVIDENCE_COPY = {
 let ctx = null;
 let currentInfo = null;
 let lastDraft = null;
-let lastEnvelope = null;
 let lastMigPlan = null;
 
 const val = (id) => ($((id))?.value || '').trim();
@@ -397,7 +396,6 @@ async function sendToLocalSigner() {
   }
   ctx.setStatus('Waiting for local signer approval…', 'wait');
   const res = await handoffToSignerDaemon(url, lastDraft.intent, { bearerToken });
-  lastEnvelope = res;
   $('pqSignedIn').value = serializeSignedEnvelope(res);
   upsertPqJournalEntry(res.decoded.vault, {
     id: res.operationId,
@@ -489,7 +487,6 @@ async function submitOuterTx(to, calldata, opKindForCap, journalMeta) {
 
 async function submitSignedEnvelope() {
   const env = parseSignedEnvelopeText($('pqSignedIn').value);
-  lastEnvelope = env;
   const { method, calldata } = encodeEnvelopeCall(env);
   await submitOuterTx(env.decoded.vault, calldata, env.decoded.opKind, {
     vault: env.decoded.vault,
@@ -731,7 +728,6 @@ export function initPqUi(api) {
     if (!file) return;
     try {
       const env = parseSignedEnvelopeText(await file.text());
-      lastEnvelope = env;
       $('pqSignedIn').value = serializeSignedEnvelope(env);
       setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
       ctx.setStatus(`Loaded SignedEnvelope ${shortHex(env.operationId, 10, 4)}`, 'ok');

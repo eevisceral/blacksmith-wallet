@@ -13,12 +13,12 @@ A stdio MCP (no npm dependencies) lets an agent operate V1 Kernel accounts (`mcp
 
 ## Open the UI
 
-The canonical URL is `web3://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7` (Base chain id `:8453`).
+The canonical URL is `web3://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5` (Base chain id `:8453`).
 
 In a normal browser:
 
-- Ethereum: <https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.w3eth.io/> and <https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.1.w3link.io/>
-- Base: <https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.8453.w3link.io/>
+- Ethereum: <https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.w3eth.io/> and <https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.1.w3link.io/>
+- Base: <https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.8453.w3link.io/>
 
 Those HTTPS links are conveniences. A gateway calls `request()` and may wrap the HTML. Verification is the `html()` keccak on the host, compared with the hash below, not whatever a gateway returns. The same Ethereum page is also at `*.eth.w3link.io`, `w3link.io/<address>:1/`, and `*.1.web3gateway.dev`.
 
@@ -84,7 +84,7 @@ Connect an injected wallet (EIP-6963, else `window.ethereum`). After Connect, ER
 
 - `onchain-ui/index.html` + `wallet.css` + `app.mjs` + `kernel.mjs` + `account.mjs` + `gas.mjs` — source page (`kernel.mjs` encodes, `account.mjs` resolves, `gas.mjs` sets UserOp gas; the agent imports the same three; do not add `@zerodev/sdk`)
 - `onchain-ui/dest.mjs` — dest / 7702 checks
-- `onchain-ui/dist/index.html` — freeze (`SKILL.md` inlined; **9** EIP-170 chunks / **209862** B)
+- `onchain-ui/dist/index.html` — freeze (`SKILL.md` inlined; **9** EIP-170 chunks / **209836** B)
 - `contracts-pq/` — immutable Ethereum L1 `PQVault`, `PQVaultFactory`, and pure external FIPS 205 `SLHDSASHA2128sOpt` verifier
 - `pq-protocol/` — canonical `BKVLT001` / `BKVPK001` / `BKVSE001` codec, ABI encoders, and block-pinned L1 chain-evidence evaluator
 - `signer/` — independent Rust PQ keystore, offline CLI, and authenticated `127.0.0.1` loopback signer daemon (`blacksmith-signer`)
@@ -98,13 +98,13 @@ Unbundled `index.html` + `app.mjs` needs a static server (`file://` blocks ES mo
 ## Freeze
 
 ```
-keccak256(utf8(onchain-ui/dist/index.html)) = 0xa4ca34cac63e891b786281f0d06a528da5b17747732a0a15ed6648abb679c72e
+keccak256(utf8(onchain-ui/dist/index.html)) = 0xc6d4bdf318f07d9e689eb5976985bc014bf75deed52013187dd0d0d9283ff1d0
 ```
 
 VersionHost (CREATE2, Nick factory `0x4e59b44847b379578588920cA78FbF26c0B4956C`; same address on Ethereum and Base). The value is `VERSION_HOST` in `onchain-ui/host-pin.mjs` and `Deploy.PUBLISHED_HOST`. `npm run pin` fails if they differ:
 
 ```
-0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7
+0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5
 ```
 
 AccountFactory (same CREATE2 factory and compiler pin; no owner):
@@ -129,7 +129,7 @@ Base      0x4a8dc2c53d4b1c02913c54403c211a929f04a9c75df28f08587064722541db34
 
 `node onchain-ui/dev/pin-check.mjs --live` reads `html()` on both chains, checks that keccak against this freeze, and exits 0 only when it prints `factory live host live` for chain 1 and 8453. Forge `broadcast/` JSON is a local operator log and is not in git.
 
-The pin is `html()` keccak at that host, not a gateway. Open it as `web3://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7` (Base `:8453`), or in a browser at `https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.w3eth.io/` and `https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.1.w3link.io/` (Ethereum) and `https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.8453.w3link.io/` (Base). Gateways call `request()` and may wrap the HTML. VersionHost capacity is 1–16 chunks. `dist/index.html` is the page those commands deploy. Changing it changes the keccak and the host address.
+The pin is `html()` keccak at that host, not a gateway. Open it as `web3://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5` (Base `:8453`), or in a browser at `https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.w3eth.io/` and `https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.1.w3link.io/` (Ethereum) and `https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.8453.w3link.io/` (Base). Gateways call `request()` and may wrap the HTML. VersionHost capacity is 1–16 chunks. `dist/index.html` is the page those commands deploy. Changing it changes the keccak and the host address.
 
 ### Publishing a new freeze
 

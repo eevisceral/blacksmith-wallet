@@ -9,8 +9,8 @@ The freeze's VersionHost address is checked with `html()` on Ethereum and Base. 
 
 ## How to get to it (user POV)
 
-- Open `https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.w3eth.io/` or `https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.1.w3link.io/`. Heading is Your smart account. `#hostAddr` is the page contract, filled from that URL. Connect wallet is there. SKILL.md opens the manual inlined in `dist/index.html`. The page links `w3eth.io`.
-- The same host is `web3://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7` and Base `https://0xB1193235aA3AceAF7bf131Ae3476Cc6038d46bf7.8453.w3link.io/`.
+- Open `https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.w3eth.io/` or `https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.1.w3link.io/`. Heading is Your smart account. `#hostAddr` is the page contract, filled from that URL. Connect wallet is there. SKILL.md opens the manual inlined in `dist/index.html`. The page links `w3eth.io`.
+- The same host is `web3://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5` and Base `https://0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5.8453.w3link.io/`.
 
 ## Driving it with Chrome DevTools
 
@@ -19,8 +19,8 @@ Preconditions:
 - Repo-root `.env` may supply `ETH_RPC` / `BASE_RPC`. Public snapshot URLs in `CHAINS` are the fallback.
 - Do not click Connect. Do not click Send.
 
-- **Keccak.** `node onchain-ui/dev/pin-check.mjs --live` from the repo root. Both chains show factory live and host live. Host `html()` keccak equals `0xa4ca34cac63e891b786281f0d06a528da5b17747732a0a15ed6648abb679c72e`.
-- **Landing.** `node .cursor/skills/verify-blacksmith/drive-pin.mjs /tmp/blacksmith-verify-evidence/<run-id>`. Proof is `pin.json`. When the host has no code, the script exits 1 and writes no `pin.json`. `#hostAddr` is `0xb1193235aa3aceaf7bf131ae3476cc6038d46bf7`.
+- **Keccak.** `node onchain-ui/dev/pin-check.mjs --live` from the repo root. Both chains show factory live and host live. Host `html()` keccak equals `0xc6d4bdf318f07d9e689eb5976985bc014bf75deed52013187dd0d0d9283ff1d0`.
+- **Landing.** `node .cursor/skills/verify-blacksmith/drive-pin.mjs /tmp/blacksmith-verify-evidence/<run-id>`. Proof is `pin.json`. When the host has no code, the script exits 1 and writes no `pin.json`. `#hostAddr` is `0x0f6d7e6b64932785a8d01f0ccb0add198d634cb5`.
 - **Manual.** After `#skillOpen`, `#skillView` contains `Blacksmith V1 wallet`, `EntryPoint`, and factory `0xC1df2Df0C959FE14c453de649591Ac9AD6262Dbf`. `#copySkill` is enabled. `document.body` does not have class `on`.
 
 ## Gotchas
