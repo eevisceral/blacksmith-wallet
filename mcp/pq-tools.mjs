@@ -15,15 +15,14 @@ import {
   OP_KIND,
   OP_KIND_NAME,
   PROTOCOL_VERSION,
-  ROLE,
   TIMING,
 } from '../pq-protocol/constants.mjs';
 import {
+  buildPossessionMessages,
   bytesToHex,
   computeOperationId,
   decodeOperation,
   encodeOperation,
-  encodePossessionMessage,
   expectedSignatureCount,
   normalizeAddress,
   normalizeBytes32,
@@ -231,30 +230,10 @@ export function createPqHandlers(withChain) {
     };
     const validated = validateUnsignedIntent(intent);
 
-    const possessionMessages = [];
-    if (opKind === OP_KIND.ROTATE) {
-      if (op.changeMask & CHANGE_MASK.DAILY) {
-        possessionMessages.push({
-          role: 'daily (1)',
-          messageHex: bytesToHex(encodePossessionMessage(ROLE.DAILY, opBytes)),
-        });
-      }
-      if (op.changeMask & CHANGE_MASK.RECOVERY) {
-        possessionMessages.push({
-          role: 'recovery (2)',
-          messageHex: bytesToHex(encodePossessionMessage(ROLE.RECOVERY, opBytes)),
-        });
-      }
-    } else if (opKind === OP_KIND.START_RECOVERY) {
-      possessionMessages.push({
-        role: 'daily (1)',
-        messageHex: bytesToHex(encodePossessionMessage(ROLE.DAILY, opBytes)),
-      });
-      possessionMessages.push({
-        role: 'recovery (2)',
-        messageHex: bytesToHex(encodePossessionMessage(ROLE.RECOVERY, opBytes)),
-      });
-    }
+    const possessionMessages = buildPossessionMessages(op, opBytes).map((p) => ({
+      role: p.role === 1 ? 'daily (1)' : 'recovery (2)',
+      messageHex: p.messageHex,
+    }));
 
     const out = {
       intent,
