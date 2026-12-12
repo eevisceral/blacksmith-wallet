@@ -295,15 +295,17 @@
       <div class="field">
         <label for="pqVaultIn">PQVault address</label>
         <div class="ig">
-          <input id="pqVaultIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <input id="pqVaultIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pqVaultErr" />
           <button type="button" id="pqInspectBtn">Inspect</button>
         </div>
+        <p id="pqVaultErr" class="err" hidden></p>
       </div>
       <div class="pq-more">
         <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqCodeHashBox">Pin runtime codeHash (optional)</button>
         <div id="pqCodeHashBox" class="field" hidden>
           <label for="pqCodeHashIn">Expected runtime codeHash (32-byte keccak256)</label>
-          <input id="pqCodeHashIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <input id="pqCodeHashIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pqCodeHashErr" />
+          <p id="pqCodeHashErr" class="err" hidden></p>
         </div>
       </div>
       <p id="pqStateOut" class="muted pq-p">No vault inspected yet. Enter a deployed Ethereum L1 PQVault address above or deploy one below.</p>
@@ -311,7 +313,10 @@
       <p id="pqClaim" class="pq-claim" hidden>Verified on Ethereum L1: spending and key changes require FIPS 205 SLH-DSA-SHA2-128s authorization.</p>
       <div id="pqReceiveBox" class="pq-rec" hidden>
         <p class="kicker">Verified Receive · Ethereum L1 ETH only</p>
-        <p class="mono" id="pqReceiveAddr"></p>
+        <span class="aa-line">
+          <span class="mono" id="pqReceiveAddr"></span>
+          <button id="pqCopyReceive" class="icon-btn tok-open quiet" type="button" aria-label="Copy verified receive address"><svg class="i copy" aria-hidden="true"><use href="#i-copy"/></svg><svg class="i ok" aria-hidden="true"><use href="#i-ok"/></svg></button>
+        </span>
         <p class="muted pq-p">Send native ETH on Ethereum L1 only. ERC-20 tokens sent here cannot be moved by this vault profile.</p>
       </div>
       <div id="pqRecBox" class="pq-rec pq-warn" hidden>
@@ -343,7 +348,8 @@
       </div>
       <div id="pqPayFields" class="field">
         <label for="pqLegsIn">Recipients &amp; ETH amounts (one per line: 0xAddr, amountETH)</label>
-        <textarea id="pqLegsIn" class="pq-ta" rows="3" placeholder="0xRecipient, 0.1" spellcheck="false"></textarea>
+        <textarea id="pqLegsIn" class="pq-ta" rows="3" placeholder="0xRecipient, 0.1" spellcheck="false" aria-describedby="pqLegsErr"></textarea>
+        <p id="pqLegsErr" class="err" hidden></p>
       </div>
       <div id="pqMaskField" class="field" hidden>
         <label for="pqChangeMask">Change mask</label>
@@ -395,9 +401,10 @@
           <div class="field">
             <label for="pqSignerUrl">Daemon URL</label>
             <div class="ig">
-              <input id="pqSignerUrl" type="text" placeholder="http://127.0.0.1:47919" autocomplete="off" spellcheck="false" />
-              <button type="button" id="pqHandoffBtn">Send to signer</button>
+              <input id="pqSignerUrl" type="text" placeholder="http://127.0.0.1:47919" autocomplete="off" spellcheck="false" aria-describedby="pqSignerUrlErr" />
+              <button type="button" id="pqHandoffBtn" disabled>Send to signer</button>
             </div>
+            <p id="pqSignerUrlErr" class="err" hidden></p>
           </div>
           <div class="field">
             <label for="pqSignerToken">Session Bearer token (memory only)</label>
@@ -417,7 +424,7 @@
         </div>
       </div>
 
-      <button type="button" id="pqSubmitBtn" class="pri wide">Simulate &amp; Submit (Connected EOA pays L1 gas)</button>
+      <button type="button" id="pqSubmitBtn" class="pri wide" disabled>Simulate &amp; Submit (Connected EOA pays L1 gas)</button>
 
       <div class="pq-more">
         <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqJournalBox">Operation journal</button>
@@ -438,7 +445,7 @@
           <label class="pq-chk"><input id="pqMigTest" type="checkbox" /> Include 0.001 ETH test transfer first</label>
           <button type="button" id="pqMigPlanBtn">Plan V1 Migration</button>
           <button type="button" id="pqMigRun" class="pri" disabled>Execute next step</button>
-          <button type="button" id="pqMigReset" class="badge quiet">Reset journal</button>
+          <button type="button" id="pqMigReset" class="badge quiet" disabled>Reset journal</button>
         </div>
         <div id="pqMigOut" class="pq-mig-out" aria-live="polite">
           <p class="muted pq-p">Inspect a Verified Ethereum L1 PQVault above, then click Plan V1 Migration.</p>

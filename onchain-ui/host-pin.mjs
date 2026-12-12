@@ -1,6 +1,6 @@
-export const VERSION_HOST = '0x0F6D7E6b64932785A8d01f0cCB0Add198d634cB5';
-export const PAGE_KECCAK = '0xc6d4bdf318f07d9e689eb5976985bc014bf75deed52013187dd0d0d9283ff1d0';
-export const PAGE_BYTES = 209836;
+export const VERSION_HOST = '0x7c8E04170C7f08111A050aE8F9dD445df4404128';
+export const PAGE_KECCAK = '0x9040614d11ef26d64a00a5342516955ce516a84c66ff4b9c8e5ffdf414eedb48';
+export const PAGE_BYTES = 215625;
 export const PAGE_CHUNKS = 9;
 
 export function gatewayUrl(chain) {

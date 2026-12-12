@@ -5,7 +5,12 @@ import { EVIDENCE_STATE } from '../../pq-protocol/evidence.mjs';
 import { PROTOCOL_VERSION, SIZES } from '../../pq-protocol/constants.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
 import { bytesToHex, computeOperationId, encodeOperation } from '../../pq-protocol/codec.mjs';
-import { normalizeLocalSignerUrl, parseSignedEnvelopeText, handoffToSignerDaemon } from '../pq-bridge.mjs';
+import {
+  normalizeLocalSignerUrl,
+  parseSignedEnvelopeText,
+  handoffToSignerDaemon,
+  pingSignerDaemon,
+} from '../pq-bridge.mjs';
 import { planV1Migration } from '../pq-migrate.mjs';
 
 const LEGACY_AA = '0x1111111111111111111111111111111111111111';
@@ -91,6 +96,73 @@ test('pq-bridge restricts signer daemon to localhost and validates correlationId
           { bearerToken: 'test-session-token-1234567890abcdef' }
         ),
       /correlationId mismatch/
+    );
+
+    // 401 Unauthorized, 403 Forbidden, invalid JSON, network failure, and timeout give actionable errors
+    globalThis.fetch = async () => ({ ok: false, status: 401, text: async () => 'unauthorized' });
+    await assert.rejects(
+      () =>
+        handoffToSignerDaemon(
+          'http://127.0.0.1:47919',
+          { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now },
+          { bearerToken: 'bad-token' }
+        ),
+      /401 Unauthorized/
+    );
+
+    globalThis.fetch = async () => ({ ok: false, status: 403, text: async () => 'forbidden' });
+    await assert.rejects(
+      () =>
+        handoffToSignerDaemon(
+          'http://127.0.0.1:47919',
+          { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now },
+          { bearerToken: 'tok' }
+        ),
+      /403 Forbidden/
+    );
+
+    globalThis.fetch = async () => ({ ok: true, text: async () => '<html>not json</html>' });
+    await assert.rejects(
+      () =>
+        handoffToSignerDaemon(
+          'http://127.0.0.1:47919',
+          { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now },
+          { bearerToken: 'tok' }
+        ),
+      /invalid JSON/
+    );
+
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    const pingNet = await pingSignerDaemon('http://127.0.0.1:47919', { bearerToken: 'tok', timeoutMs: 500 });
+    assert.equal(pingNet.ok, false);
+    assert.equal(pingNet.reason, 'network');
+    await assert.rejects(
+      () =>
+        handoffToSignerDaemon(
+          'http://127.0.0.1:47919',
+          { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now },
+          { bearerToken: 'tok' }
+        ),
+      /not reachable/
+    );
+
+    globalThis.fetch = (_url, init) =>
+      new Promise((_res, rej) => {
+        init.signal.addEventListener('abort', () => rej(new Error('aborted')));
+      });
+    const pingTo = await pingSignerDaemon('http://127.0.0.1:47919', { bearerToken: 'tok', timeoutMs: 25 });
+    assert.equal(pingTo.ok, false);
+    assert.equal(pingTo.reason, 'timeout');
+    await assert.rejects(
+      () =>
+        handoffToSignerDaemon(
+          'http://127.0.0.1:47919',
+          { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now },
+          { bearerToken: 'tok', timeoutMs: 25 }
+        ),
+      /timed out/
     );
   } finally {
     globalThis.fetch = realFetch;

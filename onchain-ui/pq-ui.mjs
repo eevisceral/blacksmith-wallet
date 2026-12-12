@@ -52,6 +52,7 @@ import {
   DEFAULT_SIGNER_URL,
   downloadJsonFile,
   handoffToSignerDaemon,
+  normalizeLocalSignerUrl,
   parseSignedEnvelopeText,
   pingSignerDaemon,
 } from './pq-bridge.mjs';
@@ -80,8 +81,89 @@ let ctx = null;
 let currentInfo = null;
 let lastDraft = null;
 let lastMigPlan = null;
+let inspectGen = 0;
 
 const val = (id) => ($((id))?.value || '').trim();
+
+function setFieldErr(inputId, errId, msg) {
+  const input = $(inputId);
+  const err = $(errId);
+  if (err) {
+    err.textContent = msg || '';
+    err.hidden = !msg;
+  }
+  if (input) {
+    if (msg) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+  return !msg;
+}
+
+function validateVaultField() {
+  const v = val('pqVaultIn');
+  if (!v) return setFieldErr('pqVaultIn', 'pqVaultErr', '');
+  return setFieldErr('pqVaultIn', 'pqVaultErr', isAddress(v) ? '' : 'Enter a valid Ethereum address (0x + 40 hex characters).');
+}
+
+function validateCodeHashField() {
+  const v = val('pqCodeHashIn');
+  if (!v) return setFieldErr('pqCodeHashIn', 'pqCodeHashErr', '');
+  const ok = /^0x[0-9a-fA-F]{64}$/.test(v);
+  return setFieldErr('pqCodeHashIn', 'pqCodeHashErr', ok ? '' : 'Expected 32-byte keccak256 hex (0x + 64 hex characters).');
+}
+
+function validateLegsField() {
+  const raw = ($('pqLegsIn')?.value || '').trim();
+  if (!raw) return setFieldErr('pqLegsIn', 'pqLegsErr', '');
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 8) return setFieldErr('pqLegsIn', 'pqLegsErr', 'Maximum 8 PAY legs per operation.');
+  for (let i = 0; i < lines.length; i++) {
+    const parts = lines[i].split(/[,\s]+/).filter(Boolean);
+    if (parts.length < 2) {
+      return setFieldErr('pqLegsIn', 'pqLegsErr', `Line ${i + 1}: use "0xRecipient, amountETH" (e.g. 0x…, 0.1).`);
+    }
+    if (!isAddress(parts[0])) {
+      return setFieldErr('pqLegsIn', 'pqLegsErr', `Line ${i + 1}: invalid recipient address.`);
+    }
+    try {
+      const amt = parseAmt(parts[1], 18);
+      if (amt <= 0n) return setFieldErr('pqLegsIn', 'pqLegsErr', `Line ${i + 1}: amount must be greater than 0.`);
+    } catch {
+      return setFieldErr('pqLegsIn', 'pqLegsErr', `Line ${i + 1}: invalid ETH amount.`);
+    }
+  }
+  return setFieldErr('pqLegsIn', 'pqLegsErr', '');
+}
+
+function validateSignerUrlField() {
+  const v = val('pqSignerUrl');
+  if (!v) return setFieldErr('pqSignerUrl', 'pqSignerUrlErr', '');
+  try {
+    normalizeLocalSignerUrl(v);
+    return setFieldErr('pqSignerUrl', 'pqSignerUrlErr', '');
+  } catch (e) {
+    return setFieldErr('pqSignerUrl', 'pqSignerUrlErr', e.message);
+  }
+}
+
+function syncStepButtons() {
+  const hasDraft = Boolean(lastDraft);
+  const hasSigned = Boolean(val('pqSignedIn'));
+  if ($('pqExportBtn')) $('pqExportBtn').disabled = !hasDraft;
+  if ($('pqHandoffBtn')) $('pqHandoffBtn').disabled = !hasDraft;
+  if ($('pqSubmitBtn')) $('pqSubmitBtn').disabled = !hasSigned;
+  if (hasSigned) setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
+  else if (hasDraft) setSignStep('Step 2 of 3 · Sign via daemon or offline file');
+  else setSignStep('Step 1 of 3 · Draft');
+}
+
+function invalidateDraft() {
+  if (!lastDraft) return;
+  lastDraft = null;
+  if ($('pqDraftBox')) $('pqDraftBox').hidden = true;
+  if ($('pqDraftOut')) $('pqDraftOut').value = '';
+  syncStepButtons();
+}
 
 function shortHex(s, head = 10, tail = 6) {
   const t = String(s || '');
@@ -155,6 +237,8 @@ function bindAsync(id, fn, fallbackErr) {
       btn.removeAttribute('aria-busy');
       if (id === 'pqMigRun') {
         btn.disabled = !(lastMigPlan && lastMigPlan.ok && lastMigPlan.nextStep && lastMigPlan.nextStep.status !== 'submitted');
+      } else if (id === 'pqHandoffBtn' || id === 'pqSubmitBtn') {
+        syncStepButtons();
       } else {
         btn.disabled = false;
       }
@@ -224,20 +308,27 @@ function renderVaultInfo(info) {
     dl.hidden = false;
     dl.innerHTML = [
       item('Balance', `${fmtAmt(info.balanceWei, 18)} ETH`, 'mono pq-bal'),
-      item('Checkpoint', `blk ${info.evidence.blockNumber ?? '-'} · fin ${info.evidence.finalizedNumber ?? '-'}`),
-      item('Daily key fp', shortHex(info.state.dailyPkFingerprint, 12, 6), 'mono', info.state.dailyPkFingerprint),
-      item('Recovery key fp', shortHex(info.state.recoveryPkFingerprint, 12, 6), 'mono', info.state.recoveryPkFingerprint),
+      item('L1 checkpoint', `block ${info.evidence.blockNumber ?? '-'} · finalized ${info.evidence.finalizedNumber ?? '-'}`),
+      item('Daily key', shortHex(info.state.dailyPkFingerprint, 12, 6), 'mono', info.state.dailyPkFingerprint),
+      item('Recovery key', shortHex(info.state.recoveryPkFingerprint, 12, 6), 'mono', info.state.recoveryPkFingerprint),
       item(
-        'Epoch & seq',
-        `ep ${info.state.epoch} · ord ${info.state.ordinarySeq} · ctrl ${info.state.controlSeq} · rec ${info.state.recoverySeq}`
+        'Epoch & sequences',
+        `epoch ${info.state.epoch} · ord ${info.state.ordinarySeq} · ctrl ${info.state.controlSeq} · rec ${info.state.recoverySeq}`
       ),
       item('Verifier & profile', `${short(info.verifier)} · ${shortHex(info.profileId, 10, 4)}`, 'mono', `${info.verifier} / ${info.profileId}`),
     ].join('');
 
     if (info.state.recoveryActive && info.pending) {
       recWrap.hidden = false;
+      const nowBlk = Number(info.evidence.blockTimestamp || Math.floor(Date.now() / 1000));
+      const phase =
+        nowBlk >= Number(info.pending.expiresAt)
+          ? 'Window expired — ready to clear'
+          : nowBlk >= Number(info.pending.eligibleAt)
+            ? 'Eligible to finalize now'
+            : 'Waiting for 48h timelock';
       $('pqRecMeta').textContent =
-        `Pending ID ${shortHex(info.pending.pendingId)} · Eligible ${fmtUtc(info.pending.eligibleAt)} · Expires ${fmtUtc(info.pending.expiresAt)}`;
+        `${phase} · Pending ID ${shortHex(info.pending.pendingId)} · Eligible ${fmtUtc(info.pending.eligibleAt)} · Expires ${fmtUtc(info.pending.expiresAt)}`;
       $('pqPendingIdIn').value = info.pending.pendingId;
     } else {
       recWrap.hidden = true;
@@ -259,6 +350,7 @@ function renderVaultInfo(info) {
 }
 
 async function inspectAndPersist(rawVault) {
+  const gen = ++inspectGen;
   await ensureExclusiveReady();
   const prefs = loadPqPrefs();
   const info = await inspectVaultAtPinnedBlock(rpcCall, rawVault, {
@@ -266,6 +358,7 @@ async function inspectAndPersist(rawVault) {
     priorFinalized: prefs.priorFinalized || null,
     exclusiveRpc: ctx.isExclusiveRpc(),
   });
+  if (gen !== inspectGen || ctx.getChainId() !== 1) return info;
   if (info.evidence.state === EVIDENCE_STATE.VERIFIED && info.evidence.finalizedHash) {
     savePqPrefs({
       priorFinalized: { number: info.evidence.finalizedNumber, hash: info.evidence.finalizedHash },
@@ -277,21 +370,30 @@ async function inspectAndPersist(rawVault) {
 
 async function inspectVault() {
   if (ctx.getChainId() !== 1) {
+    inspectGen++;
     renderVaultInfo(null);
     ctx.setStatus('PQ Vaults live on Ethereum L1 (chain 1) only. Switch network to Ethereum.', 'err');
     return;
   }
   const rawVault = val('pqVaultIn');
   if (!isAddress(rawVault)) {
+    setFieldErr('pqVaultIn', 'pqVaultErr', 'Enter a valid Ethereum address (0x + 40 hex characters).');
     ctx.setStatus('Enter a valid PQVault address (0x + 40 hex).', 'err');
     return;
   }
+  if (!validateCodeHashField()) {
+    ctx.setStatus('Expected runtime codeHash must be 32-byte hex (0x + 64 hex) or empty.', 'err');
+    return;
+  }
+  setFieldErr('pqVaultIn', 'pqVaultErr', '');
   savePqPrefs({
     vault: rawVault,
     expectedCodeHash: val('pqCodeHashIn'),
   });
   ctx.setStatus('Inspecting PQVault at pinned L1 block…', 'wait');
+  const gen = inspectGen + 1;
   const info = await inspectAndPersist(rawVault);
+  if (gen !== inspectGen || ctx.getChainId() !== 1) return;
   ctx.setStatus(
     `PQVault inspected (${info.evidence.state}).`,
     info.evidence.state === EVIDENCE_STATE.VERIFIED ? 'ok' : 'err'
@@ -374,15 +476,16 @@ function draftRequest() {
   lastDraft = { intent, possession };
   $('pqDraftOut').value = JSON.stringify({ intent, possessionMessages: possession }, null, 2);
   $('pqDraftBox').hidden = false;
-  $('pqExportBtn').disabled = false;
+  setFieldErr('pqLegsIn', 'pqLegsErr', '');
   upsertPqJournalEntry(vault, { id: operationId, kind: OP_KIND_NAME[opKind], status: 'draft' });
   renderJournal(vault);
-  setSignStep('Step 2 of 3 · Sign via daemon or offline file');
+  syncStepButtons();
   ctx.setStatus(`Drafted ${OP_KIND_NAME[opKind]} (${shortHex(operationId, 10, 4)}). Hand off to local signer.`, 'ok');
 }
 
 async function sendToLocalSigner() {
   if (!lastDraft) throw new Error('Draft a request first.');
+  if (!validateSignerUrlField()) throw new Error('Enter a valid localhost signer URL (e.g. http://127.0.0.1:47919).');
   const url = val('pqSignerUrl') || DEFAULT_SIGNER_URL;
   const bearerToken = val('pqSignerToken');
   if (!bearerToken) {
@@ -392,7 +495,16 @@ async function sendToLocalSigner() {
   ctx.setStatus('Connecting to localhost signer daemon…', 'wait');
   const health = await pingSignerDaemon(url, { bearerToken });
   if (!health.ok) {
-    throw new Error(`Local signer daemon not reachable or unauthorized at ${url} (${health.status || 'network'}).`);
+    if (health.status === 401) {
+      throw new Error('Local signer rejected Bearer token (401 Unauthorized). Check the session token printed by blacksmith-signer daemon.');
+    }
+    if (health.status === 403) {
+      throw new Error('Local signer rejected this browser origin (403 Forbidden). Start blacksmith-signer daemon with --origin matching this page.');
+    }
+    if (health.reason === 'timeout') {
+      throw new Error(`Local signer daemon timed out at ${url}. Check that blacksmith-signer daemon is running or use Offline File export.`);
+    }
+    throw new Error(`Local signer daemon not reachable at ${url} (${health.status || 'network'}). Start blacksmith-signer daemon or use Offline File export.`);
   }
   ctx.setStatus('Waiting for local signer approval…', 'wait');
   const res = await handoffToSignerDaemon(url, lastDraft.intent, { bearerToken });
@@ -403,7 +515,7 @@ async function sendToLocalSigner() {
     status: 'approved',
   });
   renderJournal(res.decoded.vault);
-  setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
+  syncStepButtons();
   ctx.setStatus('Received verified SignedEnvelope from local signer. Ready to submit.', 'ok');
 }
 
@@ -493,6 +605,7 @@ async function submitSignedEnvelope() {
     id: env.operationId,
     kind: `PQVault.${method}`,
   });
+  inspectAndPersist(env.decoded.vault).catch(() => {});
 }
 
 async function submitPermissionlessRecovery(mode) {
@@ -504,6 +617,7 @@ async function submitPermissionlessRecovery(mode) {
     id: `${mode}-${pid.slice(0, 14)}`,
     kind: mode === 'finalize' ? 'finalizeRecovery' : 'expireRecovery',
   });
+  inspectAndPersist(vault).catch(() => {});
 }
 
 async function deployNewVault() {
@@ -571,10 +685,12 @@ async function planMigration() {
 function renderMigrationPlan(plan) {
   const box = $('pqMigOut');
   const runBtn = $('pqMigRun');
+  const resetBtn = $('pqMigReset');
   if (!plan || !plan.ok) {
     box.innerHTML = `<p class="err">${esc(plan?.reason || 'Migration plan unavailable.')}</p>`;
     runBtn.disabled = true;
     runBtn.textContent = 'Execute next step';
+    if (resetBtn) resetBtn.disabled = true;
     return;
   }
 
@@ -610,6 +726,10 @@ function renderMigrationPlan(plan) {
     : plan.nextStep
       ? `Execute: ${plan.nextStep.label}`
       : 'Migration complete';
+  if (resetBtn) {
+    const j = loadMigrationJournal(1, plan.legacyAa, plan.destVault);
+    resetBtn.disabled = !(j && j.steps && Object.keys(j.steps).length > 0);
+  }
 }
 
 async function executeNextMigrationStep() {
@@ -677,8 +797,12 @@ export function initPqUi(api) {
   if ($('pqCodeHashIn')) $('pqCodeHashIn').value = prefs.expectedCodeHash || '';
   if ($('pqSignerUrl')) $('pqSignerUrl').value = prefs.signerUrl || DEFAULT_SIGNER_URL;
 
-  $('pqOpKind').onchange = toggleDraftFields;
+  $('pqOpKind').onchange = () => {
+    toggleDraftFields();
+    invalidateDraft();
+  };
   toggleDraftFields();
+  syncStepButtons();
 
   $('panel-pq').addEventListener('click', (e) => {
     const b = e.target.closest('[data-fold]');
@@ -696,20 +820,60 @@ export function initPqUi(api) {
       $('pqInspectBtn').click();
     }
   };
+  $('pqVaultIn').onblur = validateVaultField;
+  $('pqVaultIn').oninput = () => {
+    if (!val('pqVaultIn') || isAddress(val('pqVaultIn'))) setFieldErr('pqVaultIn', 'pqVaultErr', '');
+    invalidateDraft();
+    if (lastMigPlan && val('pqVaultIn').toLowerCase() !== lastMigPlan.destVault) {
+      lastMigPlan = null;
+      $('pqMigRun').disabled = true;
+      $('pqMigRun').textContent = 'Execute next step';
+      if ($('pqMigReset')) $('pqMigReset').disabled = true;
+      $('pqMigOut').innerHTML =
+        '<p class="muted pq-p">Inspect a Verified Ethereum L1 PQVault above, then click Plan V1 Migration.</p>';
+    }
+  };
+  $('pqCodeHashIn').onblur = validateCodeHashField;
+  $('pqCodeHashIn').oninput = () => {
+    if (!val('pqCodeHashIn') || /^0x[0-9a-fA-F]{64}$/.test(val('pqCodeHashIn'))) {
+      setFieldErr('pqCodeHashIn', 'pqCodeHashErr', '');
+    }
+  };
+  $('pqLegsIn').onblur = validateLegsField;
+  $('pqSignerUrl').onblur = validateSignerUrlField;
+  $('pqSignerUrl').oninput = () => {
+    if (!val('pqSignerUrl')) setFieldErr('pqSignerUrl', 'pqSignerUrlErr', '');
+    else {
+      try {
+        normalizeLocalSignerUrl(val('pqSignerUrl'));
+        setFieldErr('pqSignerUrl', 'pqSignerUrlErr', '');
+      } catch {}
+    }
+  };
+  for (const id of ['pqLegsIn', 'pqChangeMask', 'pqNewDailyIn', 'pqNewRecoveryIn', 'pqPendingIdIn', 'pqEpochIn', 'pqSeqIn']) {
+    const el = $(id);
+    if (el) el.addEventListener('input', invalidateDraft);
+  }
   $('pqCopyVault').onclick = () => {
     if (currentInfo && ctx.copyOut) {
       ctx.copyOut(currentInfo.vault, $('pqVaultShort'), $('pqCopyVault'));
     }
   };
-  $('pqSignedIn').oninput = () => {
-    setSignStep(val('pqSignedIn') ? 'Step 3 of 3 · SignedEnvelope ready to submit' : 'Step 2 of 3 · Sign via daemon or offline file');
-  };
+  if ($('pqCopyReceive')) {
+    $('pqCopyReceive').onclick = () => {
+      if (currentInfo && ctx.copyOut) {
+        ctx.copyOut(currentInfo.vault, $('pqReceiveAddr'), $('pqCopyReceive'));
+      }
+    };
+  }
+  $('pqSignedIn').oninput = syncStepButtons;
 
   bindAsync('pqInspectBtn', inspectVault, 'Inspect failed.');
   $('pqDraftBtn').onclick = () => {
     try {
       draftRequest();
     } catch (e) {
+      if ($('pqOpKind').value === 'PAY') validateLegsField();
       ctx.setStatus((e && e.message) || 'Draft failed.', 'err');
     }
   };
@@ -729,7 +893,7 @@ export function initPqUi(api) {
     try {
       const env = parseSignedEnvelopeText(await file.text());
       $('pqSignedIn').value = serializeSignedEnvelope(env);
-      setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
+      syncStepButtons();
       ctx.setStatus(`Loaded SignedEnvelope ${shortHex(env.operationId, 10, 4)}`, 'ok');
     } catch (err) {
       ctx.setStatus((err && err.message) || 'Invalid signed envelope file.', 'err');
@@ -756,6 +920,7 @@ export function onPqTabOpen() {
   if (!ctx) return;
   $('pqBaseWarn').hidden = ctx.getChainId() === 1;
   if (ctx.getChainId() !== 1) {
+    inspectGen++;
     renderVaultInfo(null);
     return;
   }

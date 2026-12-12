@@ -44,11 +44,11 @@ export async function pingSignerDaemon(rawUrl = DEFAULT_SIGNER_URL, opts = {}) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(`${origin}/v1/health`, { method: 'GET', headers, signal: ctrl.signal });
-    if (!res.ok) return { ok: false, status: res.status };
+    if (!res.ok) return { ok: false, origin, status: res.status };
     const data = await res.json().catch(() => ({}));
     return { ok: true, origin, version: data.protocol || data.version || 'unknown' };
   } catch {
-    return { ok: false, origin };
+    return { ok: false, origin, reason: ctrl.signal.aborted ? 'timeout' : 'network' };
   } finally {
     clearTimeout(timer);
   }
@@ -74,23 +74,48 @@ export async function handoffToSignerDaemon(
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${origin}/v1/sign`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body,
-      signal: ctrl.signal,
-    });
+    let res;
+    try {
+      res = await fetch(`${origin}/v1/sign`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body,
+        signal: ctrl.signal,
+      });
+    } catch {
+      if (ctrl.signal.aborted) {
+        throw new Error('Signer request timed out waiting for approval in blacksmith-signer daemon.');
+      }
+      throw new Error(
+        `Local signer daemon is not reachable at ${origin}. Start blacksmith-signer daemon or use Offline File export.`
+      );
+    }
     const text = await res.text();
     if (!res.ok) {
+      if (res.status === 401) {
+        throw new Error(
+          'Signer rejected Bearer token (401 Unauthorized). Copy the current session token printed by blacksmith-signer daemon.'
+        );
+      }
+      if (res.status === 403) {
+        throw new Error(
+          'Signer rejected browser origin (403 Forbidden). Start blacksmith-signer daemon with --origin matching this page.'
+        );
+      }
       throw new Error(`Signer rejected request (${res.status}): ${text.slice(0, 160)}`);
     }
     if (text.length > TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES) {
       throw new Error('Signer response exceeds transport size cap.');
     }
-    const resp = JSON.parse(text);
+    let resp;
+    try {
+      resp = JSON.parse(text);
+    } catch {
+      throw new Error('Local signer returned invalid JSON.');
+    }
     if (resp.correlationId !== correlationId) {
       throw new Error('Signer correlationId mismatch — refusing response.');
     }

@@ -592,7 +592,7 @@
       inset-inline: calc(-1 * var(--s1));
     }
     .field input[type="text"], .field input[type="password"] { width: 100%; }
-    .field:has(.err:not([hidden])) :is(input, .ig) { box-shadow: 0 0 0 1px var(--err), var(--in); }
+    .field:has(.err:not([hidden])) :is(input, textarea, .ig) { box-shadow: 0 0 0 1px var(--err), var(--in); }
     .field:has(.err:not([hidden])) .ig input,
     .field:has(.err:not([hidden])) .ig button { box-shadow: none; }
     .ig { display: flex; }
@@ -1087,7 +1087,7 @@
       .dock { padding-block-start: var(--s2); padding-block-end: max(var(--s2), var(--sb)); }
     }
     @media (prefers-reduced-motion: reduce) {
-      button, input, html, .icon-btn .copy, .icon-btn .ok, #theme .i, .ask-list .ask-sum::after { transition: none; }
+      button, input, html, .icon-btn .copy, .icon-btn .ok, #theme .i, .ask-list .ask-sum::after, .pq-fold-sum::after { transition: none; }
       button:active:not(:disabled) { transform: none; }
       .receipt.ok, #note { animation: none; }
     }
@@ -1115,11 +1115,12 @@
     .pq-bal { font-size: var(--fs-lg); font-weight: 600; }
     .pq-rec { display: grid; gap: var(--s2); }
     .pq-rec p { margin: 0; }
-    .pq-more > button { background: 0; box-shadow: none; padding: var(--s1) 0; min-height: 0; font-size: var(--fs-sm); color: var(--muted); }
+    .pq-more > button { position: relative; background: 0; box-shadow: none; padding: var(--s1) 0; min-height: 0; font-size: var(--fs-sm); color: var(--muted); }
+    .pq-more > button::before, .pq-acts button.badge::before { content: ""; position: absolute; inset-block: calc((var(--h) - 1.75em) / -2); inset-inline: calc(-1 * var(--s1)); }
     .pq-more > div { margin-block-start: var(--s2); }
     .pq-fold { padding: 0; overflow: hidden; }
     .pq-fold-sum { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); width: 100%; text-align: start; padding: var(--s4); background: 0; box-shadow: none; border-radius: 0; min-height: var(--h); }
-    .pq-fold-sum::after { content: ""; width: 0.38rem; height: 0.38rem; flex-shrink: 0; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: 0.55; margin-inline-start: auto; }
+    .pq-fold-sum::after { content: ""; width: 0.38rem; height: 0.38rem; flex-shrink: 0; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: 0.55; margin-inline-start: auto; transition: transform var(--move) var(--ease); }
     .pq-fold-sum[aria-expanded="true"]::after { transform: rotate(225deg); }
     .pq-fold-body { padding: var(--s3) var(--s4) var(--s4); box-shadow: var(--hair-up); }
     .pq-jlist, .pq-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s1); font-size: var(--fs-sm); }
@@ -1134,5 +1135,8 @@
     }
     @media (max-width: 36rem) {
       .pq-row { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 30rem) {
+      .tabs { gap: var(--s3); }
     }
   

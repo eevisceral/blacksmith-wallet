@@ -413,6 +413,26 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       await js(`document.getElementById('tab-pq').click()`);
       await waitJs(`!document.querySelector('[aria-labelledby="tab-pq"]')?.hidden`);
 
+      // Verify step buttons start disabled before draft/signed envelope and inline blur validation works
+      const initState = await js(`(() => {
+        const v = document.getElementById('pqVaultIn');
+        v.value = 'not-an-address';
+        v.dispatchEvent(new Event('blur'));
+        const res = {
+          handoffDisabled: document.getElementById('pqHandoffBtn')?.disabled,
+          submitDisabled: document.getElementById('pqSubmitBtn')?.disabled,
+          vaultErrHidden: document.getElementById('pqVaultErr')?.hidden,
+          vaultInvalid: v.getAttribute('aria-invalid'),
+        };
+        v.value = '';
+        v.dispatchEvent(new Event('input', { bubbles: true }));
+        return res;
+      })()`);
+      assert.equal(initState.handoffDisabled, true, 'Send to signer must stay disabled before drafting');
+      assert.equal(initState.submitDisabled, true, 'Submit must stay disabled before SignedEnvelope is loaded');
+      assert.equal(initState.vaultErrHidden, false, 'Invalid PQVault address must show inline error on blur');
+      assert.equal(initState.vaultInvalid, 'true', 'Invalid PQVault address must set aria-invalid');
+
       // Inspect deployed PQVault -> must classify as Verified
       await js(`(() => {
         const v = document.getElementById('pqVaultIn');
@@ -425,10 +445,12 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       const inspected = await js(`({
         badge: document.getElementById('pqEvBadge')?.textContent,
         claimVisible: !document.getElementById('pqClaim')?.hidden,
+        copyReceiveVisible: !document.getElementById('pqReceiveBox')?.hidden && !!document.getElementById('pqCopyReceive'),
         gridText: document.getElementById('pqStatusGrid')?.textContent || '',
       })`);
       assert.equal(inspected.badge, 'Verified');
       assert.equal(inspected.claimVisible, true);
+      assert.equal(inspected.copyReceiveVisible, true);
       assert.match(inspected.gridText, /2\s*ETH/);
       assert.match(inspected.gridText, /ord 0/);
 
