@@ -3,8 +3,7 @@
  * Zero PQ private keys or seeds ever enter the browser.
  */
 
-import { SIZES, TRANSPORT_LIMITS } from '../pq-protocol/constants.mjs';
-import { hexToBytes } from '../pq-protocol/codec.mjs';
+import { TRANSPORT_LIMITS } from '../pq-protocol/constants.mjs';
 import { validateSignedEnvelope, validateUnsignedIntent } from '../pq-protocol/journal.mjs';
 
 export const DEFAULT_SIGNER_URL = 'http://127.0.0.1:47919';
@@ -57,24 +56,18 @@ export async function pingSignerDaemon(rawUrl = DEFAULT_SIGNER_URL, opts = {}) {
 
 export async function handoffToSignerDaemon(
   rawUrl,
-  payload,
-  { kind = 'BKVLT001', bearerToken = '', timeoutMs = 120000 } = {}
+  intent,
+  { bearerToken = '', timeoutMs = 120000 } = {}
 ) {
   const origin = normalizeLocalSignerUrl(rawUrl);
   const token = String(bearerToken || '').trim();
   if (!token) {
     throw new Error('Enter the session Bearer token printed by blacksmith-signer daemon.');
   }
+  validateUnsignedIntent(intent);
   const correlationId = makeCorrelationId();
   const expiresAt = Math.floor(Date.now() / 1000) + 180;
-  let bodyObj;
-  if (kind === 'BKVLT001') {
-    validateUnsignedIntent(payload);
-    bodyObj = { correlationId, expiresAt, intent: payload };
-  } else {
-    bodyObj = { correlationId, kind, expiresAt, payload };
-  }
-  const body = JSON.stringify(bodyObj);
+  const body = JSON.stringify({ correlationId, expiresAt, intent });
   if (body.length > TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES) {
     throw new Error('Handoff request exceeds transport size cap.');
   }
@@ -101,12 +94,7 @@ export async function handoffToSignerDaemon(
     if (resp.correlationId !== correlationId) {
       throw new Error('Signer correlationId mismatch — refusing response.');
     }
-    if (kind === 'BKVLT001') {
-      return validateSignedEnvelope(resp.envelope || resp);
-    }
-    const sigHex = String(resp.signature || '').trim();
-    hexToBytes(sigHex, SIZES.SIG_LEN);
-    return { correlationId, kind, signature: sigHex.toLowerCase() };
+    return validateSignedEnvelope(resp.envelope || resp);
   } finally {
     clearTimeout(timer);
   }

@@ -20,21 +20,18 @@ import { executionRevert, jrpc } from './rpc.mjs';
 import { $, esc, fmtAmt, hex, short, word } from './util.mjs';
 import { readAccount } from './account.mjs';
 import {
-  CHANGE_MASK,
   ETHEREUM_L1_CHAIN_ID,
   GAS_BOUNDS,
   OP_KIND,
   OP_KIND_NAME,
   PROTOCOL_VERSION,
-  ROLE,
   TIMING,
 } from '../pq-protocol/constants.mjs';
 import {
+  buildPossessionMessages,
   bytesToHex,
   computeOperationId,
   encodeOperation,
-  encodePossessionMessage,
-  encodeSetupChallenge,
   normalizeAddress,
   normalizeBytes32,
 } from '../pq-protocol/codec.mjs';
@@ -262,23 +259,9 @@ function renderVaultInfo(info) {
   renderJournal(info.vault);
 }
 
-async function inspectVault() {
-  if (ctx.getChainId() !== 1) {
-    renderVaultInfo(null);
-    ctx.setStatus('PQ Protected Accounts are Ethereum L1 (chain 1) only. Switch network to Ethereum.', 'err');
-    return;
-  }
-  const rawVault = val('pqVaultIn');
-  if (!isAddress(rawVault)) {
-    ctx.setStatus('Enter a valid PQVault address (0x + 40 hex).', 'err');
-    return;
-  }
-  const prefs = savePqPrefs({
-    vault: rawVault,
-    expectedCodeHash: val('pqCodeHashIn'),
-  });
-  ctx.setStatus('Inspecting PQVault at pinned L1 block…', 'wait');
+async function inspectAndPersist(rawVault) {
   await ensureExclusiveReady();
+  const prefs = loadPqPrefs();
   const info = await inspectVaultAtPinnedBlock(rpcCall, rawVault, {
     expectedCodeHash: prefs.expectedCodeHash || null,
     priorFinalized: prefs.priorFinalized || null,
@@ -290,6 +273,26 @@ async function inspectVault() {
     });
   }
   renderVaultInfo(info);
+  return info;
+}
+
+async function inspectVault() {
+  if (ctx.getChainId() !== 1) {
+    renderVaultInfo(null);
+    ctx.setStatus('PQ Vaults live on Ethereum L1 (chain 1) only. Switch network to Ethereum.', 'err');
+    return;
+  }
+  const rawVault = val('pqVaultIn');
+  if (!isAddress(rawVault)) {
+    ctx.setStatus('Enter a valid PQVault address (0x + 40 hex).', 'err');
+    return;
+  }
+  savePqPrefs({
+    vault: rawVault,
+    expectedCodeHash: val('pqCodeHashIn'),
+  });
+  ctx.setStatus('Inspecting PQVault at pinned L1 block…', 'wait');
+  const info = await inspectAndPersist(rawVault);
   ctx.setStatus(
     `PQVault inspected (${info.evidence.state}).`,
     info.evidence.state === EVIDENCE_STATE.VERIFIED ? 'ok' : 'err'
@@ -299,37 +302,15 @@ async function inspectVault() {
 function toggleDraftFields() {
   const kind = $('pqOpKind').value;
   $('pqPayFields').hidden = kind !== 'PAY';
-  $('pqKeyFields').hidden = kind !== 'ROTATE' && kind !== 'START_RECOVERY' && kind !== 'SETUP';
+  $('pqKeyFields').hidden = kind !== 'ROTATE' && kind !== 'START_RECOVERY';
   $('pqMaskField').hidden = kind !== 'ROTATE';
   $('pqCancelField').hidden = kind !== 'CANCEL_RECOVERY';
-  $('pqSetupField').hidden = kind !== 'SETUP';
 }
 
 function draftRequest() {
   const kind = $('pqOpKind').value;
   const vault = normalizeAddress(val('pqVaultIn'));
   const now = Math.floor(Date.now() / 1000);
-
-  if (kind === 'SETUP') {
-    const bytes = encodeSetupChallenge({
-      chainId: ETHEREUM_L1_CHAIN_ID,
-      factory: normalizeAddress(val('pqFactoryIn')),
-      profileId: FIRST_RELEASE_PROFILE_ID,
-      vault,
-      dailyPk: normalizeBytes32(val('pqNewDailyIn')),
-      recoveryPk: normalizeBytes32(val('pqNewRecoveryIn')),
-      challenge: normalizeBytes32(val('pqChallengeIn')),
-      role: Number($('pqSetupRole').value),
-    });
-    const out = { kind: 'BKVSE001', role: Number($('pqSetupRole').value), messageHex: bytesToHex(bytes) };
-    lastDraft = { kind: 'BKVSE001', payload: out };
-    $('pqDraftOut').value = JSON.stringify(out, null, 2);
-    $('pqDraftBox').hidden = false;
-    $('pqExportBtn').disabled = false;
-    setSignStep('Step 2 of 3 · Sign setup challenge');
-    ctx.setStatus('Drafted BKVSE001 setup challenge (never accepted onchain).', 'ok');
-    return;
-  }
 
   const opKind = OP_KIND[kind];
   const keyEpoch = val('pqEpochIn')
@@ -389,21 +370,9 @@ function draftRequest() {
   const opHex = bytesToHex(opBytes);
   const operationId = computeOperationId(opBytes);
   const intent = { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now };
+  const possession = buildPossessionMessages(op, opBytes);
 
-  const possession = [];
-  if (opKind === OP_KIND.ROTATE) {
-    if (op.changeMask & CHANGE_MASK.DAILY) {
-      possession.push({ role: 1, hex: bytesToHex(encodePossessionMessage(ROLE.DAILY, opBytes)) });
-    }
-    if (op.changeMask & CHANGE_MASK.RECOVERY) {
-      possession.push({ role: 2, hex: bytesToHex(encodePossessionMessage(ROLE.RECOVERY, opBytes)) });
-    }
-  } else if (opKind === OP_KIND.START_RECOVERY) {
-    possession.push({ role: 1, hex: bytesToHex(encodePossessionMessage(ROLE.DAILY, opBytes)) });
-    possession.push({ role: 2, hex: bytesToHex(encodePossessionMessage(ROLE.RECOVERY, opBytes)) });
-  }
-
-  lastDraft = { kind: 'BKVLT001', intent, possession };
+  lastDraft = { intent, possession };
   $('pqDraftOut').value = JSON.stringify({ intent, possessionMessages: possession }, null, 2);
   $('pqDraftBox').hidden = false;
   $('pqExportBtn').disabled = false;
@@ -427,39 +396,22 @@ async function sendToLocalSigner() {
     throw new Error(`Local signer daemon not reachable or unauthorized at ${url} (${health.status || 'network'}).`);
   }
   ctx.setStatus('Waiting for local signer approval…', 'wait');
-  const res = await handoffToSignerDaemon(
-    url,
-    lastDraft.kind === 'BKVLT001' ? lastDraft.intent : lastDraft.payload,
-    { kind: lastDraft.kind, bearerToken }
-  );
-  if (lastDraft.kind === 'BKVLT001') {
-    lastEnvelope = res;
-    $('pqSignedIn').value = serializeSignedEnvelope(res);
-    upsertPqJournalEntry(res.decoded.vault, {
-      id: res.operationId,
-      kind: OP_KIND_NAME[res.decoded.opKind],
-      status: 'approved',
-    });
-    renderJournal(res.decoded.vault);
-    setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
-    ctx.setStatus('Received verified SignedEnvelope from local signer. Ready to submit.', 'ok');
-  } else {
-    $('pqSignedIn').value = JSON.stringify(res, null, 2);
-    setSignStep('Setup signature received');
-    ctx.setStatus('Received setup signature from local signer.', 'ok');
-  }
+  const res = await handoffToSignerDaemon(url, lastDraft.intent, { bearerToken });
+  lastEnvelope = res;
+  $('pqSignedIn').value = serializeSignedEnvelope(res);
+  upsertPqJournalEntry(res.decoded.vault, {
+    id: res.operationId,
+    kind: OP_KIND_NAME[res.decoded.opKind],
+    status: 'approved',
+  });
+  renderJournal(res.decoded.vault);
+  setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
+  ctx.setStatus('Received verified SignedEnvelope from local signer. Ready to submit.', 'ok');
 }
 
 async function ensureVerifiedEvidence(vaultAddr) {
-  await ensureExclusiveReady();
-  const prefs = loadPqPrefs();
   if (vaultAddr) {
-    const info = await inspectVaultAtPinnedBlock(rpcCall, vaultAddr, {
-      expectedCodeHash: prefs.expectedCodeHash || null,
-      priorFinalized: prefs.priorFinalized || null,
-      exclusiveRpc: ctx.isExclusiveRpc(),
-    });
-    renderVaultInfo(info);
+    const info = await inspectAndPersist(vaultAddr);
     if (!info.deployed) {
       throw new Error(`PQVault ${vaultAddr} is not deployed on Ethereum L1.`);
     }
@@ -468,6 +420,8 @@ async function ensureVerifiedEvidence(vaultAddr) {
     }
     return info.evidence;
   }
+  await ensureExclusiveReady();
+  const prefs = loadPqPrefs();
   const [chainHex, latestBlock, finalizedBlock] = await Promise.all([
     rpcCall('eth_chainId', []),
     rpcCall('eth_getBlockByNumber', ['latest', false]).catch(() => null),
@@ -768,8 +722,7 @@ export function initPqUi(api) {
       ctx.setStatus('Draft a request before exporting.', 'err');
       return;
     }
-    const payload = lastDraft.kind === 'BKVLT001' ? lastDraft.intent : lastDraft.payload;
-    downloadJsonFile(payload, `blacksmith-${lastDraft.kind.toLowerCase()}.bkv-intent.json`);
+    downloadJsonFile(lastDraft.intent, 'blacksmith-bkvlt001.bkv-intent.json');
     setSignStep('Step 2 of 3 · Exported for offline signer');
     ctx.setStatus('Exported unsigned intent JSON for offline signer.', 'ok');
   };

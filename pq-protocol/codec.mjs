@@ -577,6 +577,25 @@ export function computeKeyFingerprint(pkHex) {
 }
 
 /**
+ * Build the required BKVPK001 possession-proof messages for a ROTATE or START_RECOVERY operation.
+ */
+export function buildPossessionMessages(op, opBytes) {
+  const out = [];
+  if (op.opKind === OP_KIND.ROTATE) {
+    if (op.changeMask & CHANGE_MASK.DAILY) {
+      out.push({ role: ROLE.DAILY, messageHex: bytesToHex(encodePossessionMessage(ROLE.DAILY, opBytes)) });
+    }
+    if (op.changeMask & CHANGE_MASK.RECOVERY) {
+      out.push({ role: ROLE.RECOVERY, messageHex: bytesToHex(encodePossessionMessage(ROLE.RECOVERY, opBytes)) });
+    }
+  } else if (op.opKind === OP_KIND.START_RECOVERY) {
+    out.push({ role: ROLE.DAILY, messageHex: bytesToHex(encodePossessionMessage(ROLE.DAILY, opBytes)) });
+    out.push({ role: ROLE.RECOVERY, messageHex: bytesToHex(encodePossessionMessage(ROLE.RECOVERY, opBytes)) });
+  }
+  return out;
+}
+
+/**
  * Required signature count for a decoded canonical operation.
  */
 export function expectedSignatureCount(decodedOp) {

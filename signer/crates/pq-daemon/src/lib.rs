@@ -231,7 +231,7 @@ impl LoopbackDaemon {
         let req = match read_http_request(&mut stream) {
             Ok(r) => r,
             Err((status, code, msg)) => {
-                write_json_response(&mut stream, status, None, &ErrorBody { error: msg, code });
+                write_error(&mut stream, status, None, &code, msg);
                 return;
             }
         };
@@ -241,27 +241,11 @@ impl LoopbackDaemon {
         let allowed_origin = match origin.as_deref() {
             Some(o) if self.config.allowed_origins.iter().any(|a| a == o) => Some(o.to_string()),
             Some(o) => {
-                write_json_response(
-                    &mut stream,
-                    403,
-                    None,
-                    &ErrorBody {
-                        code: "FORBIDDEN_ORIGIN".to_string(),
-                        error: format!("Origin not allowed: {o}"),
-                    },
-                );
+                write_error(&mut stream, 403, None, "FORBIDDEN_ORIGIN", format!("Origin not allowed: {o}"));
                 return;
             }
             None => {
-                write_json_response(
-                    &mut stream,
-                    403,
-                    None,
-                    &ErrorBody {
-                        code: "MISSING_ORIGIN".to_string(),
-                        error: "Explicit Origin header is required".to_string(),
-                    },
-                );
+                write_error(&mut stream, 403, None, "MISSING_ORIGIN", "Explicit Origin header is required");
                 return;
             }
         };
@@ -280,14 +264,12 @@ impl LoopbackDaemon {
             .map(|tok| self.config.session_token.matches(tok))
             .unwrap_or(false);
         if !auth_ok {
-            write_json_response(
+            write_error(
                 &mut stream,
                 401,
                 allowed_origin.as_deref(),
-                &ErrorBody {
-                    code: "UNAUTHORIZED".to_string(),
-                    error: "Missing or invalid session Bearer token".to_string(),
-                },
+                "UNAUTHORIZED",
+                "Missing or invalid session Bearer token",
             );
             return;
         }
@@ -316,32 +298,10 @@ impl LoopbackDaemon {
             ("POST", "/v1/inspect") => {
                 match serde_json::from_slice::<UnsignedIntent>(&req.body) {
                     Ok(intent) => match intent.validate().and_then(|(raw, _, _)| summarize_operation(&raw)) {
-                        Ok(summary) => {
-                            write_json_response(&mut stream, 200, allowed_origin.as_deref(), &summary);
-                        }
-                        Err(e) => {
-                            write_json_response(
-                                &mut stream,
-                                400,
-                                allowed_origin.as_deref(),
-                                &ErrorBody {
-                                    code: e.code.to_string(),
-                                    error: e.message,
-                                },
-                            );
-                        }
+                        Ok(summary) => write_json_response(&mut stream, 200, allowed_origin.as_deref(), &summary),
+                        Err(e) => write_error(&mut stream, 400, allowed_origin.as_deref(), e.code, e.message),
                     },
-                    Err(e) => {
-                        write_json_response(
-                            &mut stream,
-                            400,
-                            allowed_origin.as_deref(),
-                            &ErrorBody {
-                                code: "INVALID_JSON".to_string(),
-                                error: e.to_string(),
-                            },
-                        );
-                    }
+                    Err(e) => write_error(&mut stream, 400, allowed_origin.as_deref(), "INVALID_JSON", e.to_string()),
                 }
             }
             ("POST", "/v1/sign") => {
@@ -350,48 +310,30 @@ impl LoopbackDaemon {
             ("POST", "/v1/verify") => {
                 self.handle_verify(&mut stream, &req.body, allowed_origin.as_deref());
             }
-            _ => {
-                write_json_response(
-                    &mut stream,
-                    404,
-                    allowed_origin.as_deref(),
-                    &ErrorBody {
-                        code: "NOT_FOUND".to_string(),
-                        error: format!("Unknown route {} {}", req.method, req.path),
-                    },
-                );
-            }
+            _ => write_error(
+                &mut stream,
+                404,
+                allowed_origin.as_deref(),
+                "NOT_FOUND",
+                format!("Unknown route {} {}", req.method, req.path),
+            ),
         }
     }
 
     fn handle_sign(&self, stream: &mut TcpStream, body: &[u8], origin: Option<&str>) {
         let req: SignRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: "INVALID_JSON".to_string(),
-                        error: e.to_string(),
-                    },
-                );
-                return;
-            }
+            Err(e) => return write_error(stream, 400, origin, "INVALID_JSON", e.to_string()),
         };
 
         if req.correlation_id.trim().is_empty() || req.correlation_id.len() > 128 {
-            write_json_response(
+            return write_error(
                 stream,
                 400,
                 origin,
-                &ErrorBody {
-                    code: "INVALID_CORRELATION_ID".to_string(),
-                    error: "correlationId must be 1..=128 characters".to_string(),
-                },
+                "INVALID_CORRELATION_ID",
+                "correlationId must be 1..=128 characters",
             );
-            return;
         }
 
         let now = SystemTime::now()
@@ -399,97 +341,43 @@ impl LoopbackDaemon {
             .unwrap_or_default()
             .as_secs();
         if req.expires_at <= now {
-            write_json_response(
-                stream,
-                400,
-                origin,
-                &ErrorBody {
-                    code: "REQUEST_EXPIRED".to_string(),
-                    error: "signing request has expired".to_string(),
-                },
-            );
-            return;
+            return write_error(stream, 400, origin, "REQUEST_EXPIRED", "signing request has expired");
         }
 
         // One-time correlationId replay check
         {
             let mut used = self.used_correlations.lock().unwrap();
             if !used.insert(req.correlation_id.clone()) {
-                write_json_response(
+                return write_error(
                     stream,
                     409,
                     origin,
-                    &ErrorBody {
-                        code: "REPLAY_DETECTED".to_string(),
-                        error: "correlationId was already consumed".to_string(),
-                    },
+                    "REPLAY_DETECTED",
+                    "correlationId was already consumed",
                 );
-                return;
             }
         }
 
         // Validate intent strictly from canonical bytes and build independent HumanSummary
         let (op_bytes, decoded, op_id) = match req.intent.validate() {
             Ok(v) => v,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: e.code.to_string(),
-                        error: e.message,
-                    },
-                );
-                return;
-            }
+            Err(e) => return write_error(stream, 400, origin, e.code, e.message),
         };
 
         let summary = match summarize_operation(&op_bytes) {
             Ok(s) => s,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: e.code.to_string(),
-                        error: e.message,
-                    },
-                );
-                return;
-            }
+            Err(e) => return write_error(stream, 400, origin, e.code, e.message),
         };
 
         // Explicit human approval boundary
         if let Err(reason) = self.approver.approve(&req.correlation_id, &summary) {
-            write_json_response(
-                stream,
-                403,
-                origin,
-                &ErrorBody {
-                    code: "USER_REJECTED".to_string(),
-                    error: reason,
-                },
-            );
-            return;
+            return write_error(stream, 403, origin, "USER_REJECTED", reason);
         }
 
         // Sign with required authority key(s) + verify-before-export
         let signatures = match sign_operation_with_keyset(&op_bytes, &decoded.body, &self.keys) {
             Ok(sigs) => sigs,
-            Err((code, msg)) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: code.to_string(),
-                        error: msg,
-                    },
-                );
-                return;
-            }
+            Err((code, msg)) => return write_error(stream, 400, origin, code, msg),
         };
 
         let envelope = SignedEnvelope {
@@ -510,50 +398,17 @@ impl LoopbackDaemon {
     fn handle_verify(&self, stream: &mut TcpStream, body: &[u8], origin: Option<&str>) {
         let req: VerifyRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: "INVALID_JSON".to_string(),
-                        error: e.to_string(),
-                    },
-                );
-                return;
-            }
+            Err(e) => return write_error(stream, 400, origin, "INVALID_JSON", e.to_string()),
         };
 
         let (op_bytes, decoded, op_id, sigs) = match req.envelope.validate() {
             Ok(v) => v,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: e.code.to_string(),
-                        error: e.message,
-                    },
-                );
-                return;
-            }
+            Err(e) => return write_error(stream, 400, origin, e.code, e.message),
         };
 
         let summary = match summarize_operation(&op_bytes) {
             Ok(s) => s,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    400,
-                    origin,
-                    &ErrorBody {
-                        code: e.code.to_string(),
-                        error: e.message,
-                    },
-                );
-                return;
-            }
+            Err(e) => return write_error(stream, 400, origin, e.code, e.message),
         };
 
         let daily_pk = req
@@ -907,6 +762,24 @@ fn write_cors_preflight(stream: &mut TcpStream, origin: Option<&str>) {
     resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn write_error(
+    stream: &mut TcpStream,
+    status: u16,
+    origin: Option<&str>,
+    code: &str,
+    error: impl Into<String>,
+) {
+    write_json_response(
+        stream,
+        status,
+        origin,
+        &ErrorBody {
+            code: code.to_string(),
+            error: error.into(),
+        },
+    );
 }
 
 fn write_json_response<T: Serialize>(

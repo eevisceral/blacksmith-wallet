@@ -168,6 +168,12 @@
           </div>
         </div>
         <div class="ask">
+          <button type="button" class="ask-sum quiet" aria-expanded="false" aria-controls="ask-14">What is the Post-Quantum Vault?</button>
+          <div class="ask-body" id="ask-14" hidden>
+            <p>Alongside the V1 Kernel, this page includes a minimal, immutable native ETH vault on Ethereum L1 authorized solely by FIPS 205 SLH-DSA-SHA2-128s signatures — no ECDSA owner, no proxy, no admin key, and no server. It is built for long-term storage where the smallest auditable contract surface beats feature-heavy wallets. Private keys stay in your independent local or offline signer; this browser only inspects L1 finality, drafts intents, and submits already-signed envelopes.</p>
+          </div>
+        </div>
+        <div class="ask">
           <button type="button" class="ask-sum quiet" aria-expanded="false" aria-controls="ask-12">Can I audit the source code?</button>
           <div class="ask-body" id="ask-12" hidden>
             <p>Yes. github.com/eevisceral/blacksmith-wallet is the public source of this page, the account lookup, the send, and the contracts. Read it before you connect. Connect and Send talk to Ethereum or Base. They do not call a private server. The contract stores a copy of this HTML.</p>
@@ -179,7 +185,7 @@
 
   <div class="tabs" id="tabs" role="tablist" aria-label="Wallet sections">
     <button type="button" role="tab" class="quiet" id="tab-wallet" data-tab="wallet" aria-controls="panel-wallet" aria-selected="true">Wallet</button>
-    <button type="button" role="tab" class="quiet" id="tab-pq" data-tab="pq" aria-controls="panel-pq" aria-selected="false" tabindex="-1">Protected</button>
+    <button type="button" role="tab" class="quiet" id="tab-pq" data-tab="pq" aria-controls="panel-pq" aria-selected="false" tabindex="-1">PQ Vault</button>
     <button type="button" role="tab" class="quiet" id="tab-activity" data-tab="activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button>
     <button type="button" role="tab" class="quiet" id="tab-skill" data-tab="skill" aria-controls="panel-skill" aria-selected="false" tabindex="-1">SKILL.md</button>
   </div>
@@ -269,12 +275,12 @@
   <section class="panel-pq" id="panel-pq" role="tabpanel" aria-labelledby="tab-pq" hidden>
     <div class="pq-head">
       <div>
-        <h2 class="kicker">Protected Account · Ethereum L1</h2>
-        <p class="muted pq-p">Native ETH vault authorized solely by FIPS 205 SLH-DSA-SHA2-128s keys in your local signer. Zero PQ keys enter this browser.</p>
+        <h2 class="kicker">Post-Quantum Onchain Vault · Ethereum L1</h2>
+        <p class="muted pq-p">Immutable native ETH vault authorized solely by FIPS 205 SLH-DSA-SHA2-128s keys. No ECDSA owner, no proxy, no admin key. Private keys stay in your local signer.</p>
       </div>
       <span id="pqEvBadge" class="badge pq-badge" data-state="unchecked" aria-live="polite">Unchecked</span>
     </div>
-    <p id="pqBaseWarn" class="err" role="alert" hidden>PQ Protected Accounts are Ethereum L1 (chain 1) only. Switch the header network to Ethereum.</p>
+    <p id="pqBaseWarn" class="err" role="alert" hidden>PQ Vaults live on Ethereum L1 (chain 1) only. Switch the header network to Ethereum.</p>
     <p id="pqEvExplain" class="muted pq-p" aria-live="polite">Enter an Ethereum L1 PQVault address and click Inspect to verify finality and key fingerprints.</p>
 
     <div class="well pq-card">
@@ -327,12 +333,11 @@
         <label for="pqOpKind">Operation</label>
         <select id="pqOpKind" class="pq-sel">
           <option value="PAY">PAY — Send native ETH (1–8 legs)</option>
-          <optgroup label="Advanced &amp; Recovery">
+          <optgroup label="Key Management &amp; Recovery">
             <option value="VOID">VOID — Cancel pending ordinary sequence</option>
             <option value="ROTATE">ROTATE — Cooperative key rotation</option>
             <option value="START_RECOVERY">START_RECOVERY — 48h delay + 7d window</option>
             <option value="CANCEL_RECOVERY">CANCEL_RECOVERY — Recovery key only</option>
-            <option value="SETUP">SETUP — BKVSE001 offchain challenge</option>
           </optgroup>
         </select>
       </div>
@@ -362,21 +367,6 @@
         <label for="pqPendingIdIn">Pending recovery ID (32-byte hex)</label>
         <input id="pqPendingIdIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
       </div>
-      <div id="pqSetupField" hidden>
-        <div class="pq-row">
-          <div class="field">
-            <label for="pqChallengeIn">Challenge (32-byte hex)</label>
-            <input id="pqChallengeIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
-          </div>
-          <div class="field">
-            <label for="pqSetupRole">Role</label>
-            <select id="pqSetupRole" class="pq-sel">
-              <option value="1">1 — Daily</option>
-              <option value="2">2 — Recovery</option>
-            </select>
-          </div>
-        </div>
-      </div>
       <div class="pq-more">
         <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqOverrideBox">Epoch &amp; sequence overrides (auto from vault)</button>
         <div id="pqOverrideBox" class="pq-row" hidden>
@@ -401,7 +391,7 @@
 
       <div class="pq-row">
         <div class="pq-box">
-          <h4 class="kicker">Option A · Localhost Signer Daemon</h4>
+          <h4 class="kicker">Localhost Signer</h4>
           <div class="field">
             <label for="pqSignerUrl">Daemon URL</label>
             <div class="ig">
@@ -415,7 +405,7 @@
           </div>
         </div>
         <div class="pq-box">
-          <h4 class="kicker">Option B · Offline File / Paste</h4>
+          <h4 class="kicker">Offline File / Paste</h4>
           <div class="field">
             <label for="pqImportFile">Import .bkv-signed.json</label>
             <input id="pqImportFile" type="file" accept=".json,application/json" />
@@ -429,9 +419,11 @@
 
       <button type="button" id="pqSubmitBtn" class="pri wide">Simulate &amp; Submit (Connected EOA pays L1 gas)</button>
 
-      <div class="pq-stack">
-        <h4 class="kicker">Operation Journal</h4>
-        <ul id="pqJournal" class="pq-jlist"></ul>
+      <div class="pq-more">
+        <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqJournalBox">Operation journal</button>
+        <div id="pqJournalBox" hidden>
+          <ul id="pqJournal" class="pq-jlist"></ul>
+        </div>
       </div>
     </div>
 
