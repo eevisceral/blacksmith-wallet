@@ -52,6 +52,34 @@ jobs:
       - name: Run PQVault & SLH-DSA Foundry unit, fuzz, and invariant tests (solc 0.8.30)
         run: cd contracts-pq && forge test -vv
 
+  formal-lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean 4 (elan)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean 4 formal verification suite (0 errors, 0 sorrys)
+        run: cd formal && lake build
+      - name: Audit axioms (no sorryAx, only standard Lean axioms)
+        run: |
+          cd formal
+          AUDIT_OUT=$(lake env lean Formal/AxiomAudit.lean)
+          echo "$AUDIT_OUT"
+          node -e '
+            const out = process.argv[1];
+            const allowed = new Set(["propext", "Classical.choice", "Quot.sound"]);
+            const matches = [...out.matchAll(/depends on axioms: \[([^\]]+)\]/g)];
+            if (matches.length === 0) { console.error("No axiom lines found"); process.exit(1); }
+            for (const m of matches) {
+              for (const ax of m[1].split(",").map(s => s.trim()).filter(Boolean)) {
+                if (!allowed.has(ax)) { console.error("Disallowed axiom:", ax); process.exit(1); }
+              }
+            }
+            console.log(`Verified ${matches.length} theorems use only standard Lean axioms.`);
+          ' "$AUDIT_OUT"
+
   rust-signer:
     strategy:
       fail-fast: false
