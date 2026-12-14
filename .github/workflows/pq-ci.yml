@@ -33,12 +33,13 @@ jobs:
         run: |
           node onchain-ui/build.mjs
           git diff --exit-code
+          node onchain-ui/dev/sync-pins.mjs --check
           node onchain-ui/dev/pin-check.mjs
           node -e "import('./release/manifest.mjs').then(({inspectFreezeDist})=>{const f=inspectFreezeDist(process.cwd()); console.log(f); if(f.pageChunks>16||!f.eip3541Clean||f.pageKeccak!==f.pinnedPageKeccak) process.exit(1);})"
       - name: Run V1 + MCP + V1 Foundry suite (npm test)
         run: npm test
       - name: Run PQ protocol, PQ UI, and release manifest suites
-        run: node --test pq-protocol/test/*.test.mjs onchain-ui/dev/pq-ui.test.mjs release/test/manifest.test.mjs
+        run: node --test pq-protocol/test/*.test.mjs onchain-ui/dev/pq-ui.test.mjs release/test/manifest.test.mjs release/test/ceremony.test.mjs
 
   contracts-pq:
     runs-on: ubuntu-latest
@@ -56,6 +57,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify Lean sync_commit freshness against contracts-pq/src/
+        run: |
+          SYNC_COMMIT=$(sed -n 's/^sync_commit:[[:space:]]*//p' .cursor/skills/verify-pq-vault/SKILL.md | head -n 1 | tr -d '\r')
+          if [ -z "$SYNC_COMMIT" ]; then
+            echo "ERROR: sync_commit missing from .cursor/skills/verify-pq-vault/SKILL.md"
+            exit 1
+          fi
+          echo "Checking contracts-pq/src/ drift since sync_commit=$SYNC_COMMIT"
+          if ! git diff --quiet "$SYNC_COMMIT..HEAD" -- contracts-pq/src/; then
+            echo "ERROR: contracts-pq/src/ changed since Lean sync_commit $SYNC_COMMIT."
+            git diff --stat "$SYNC_COMMIT..HEAD" -- contracts-pq/src/
+            echo "Re-verify formal/ against contracts-pq/src/ and advance sync_commit in .cursor/skills/verify-pq-vault/SKILL.md."
+            exit 1
+          fi
+          echo "Verified: contracts-pq/src/ unchanged since sync_commit $SYNC_COMMIT."
       - name: Install Lean 4 (elan)
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
@@ -114,7 +132,7 @@ jobs:
         run: cd contracts-pq && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge build
       - name: Build blacksmith-signer binary
         run: cd signer && cargo build --locked -p pq-cli
-      - name: Run cross-component Rust -> MCP/JS -> Anvil E2E
-        run: node --test release/test/cross-component-e2e.test.mjs
+      - name: Run cross-component Rust -> MCP/JS -> Anvil E2E and EIP-7623 Prague gas verification
+        run: node --test release/test/cross-component-e2e.test.mjs release/test/eip7623-gas.test.mjs
       - name: Run live browser + injected wallet + 127.0.0.1 pq-daemon + Anvil E2E
         run: node --test onchain-ui/dev/pq-browser-e2e.test.mjs

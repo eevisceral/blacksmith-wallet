@@ -11,7 +11,7 @@
 //!              [--recovery-pk <0x...> | --recovery-keystore <file>]
 //! - `daemon`   --port <u16> --origin <origin> --daily-keystore <file> --pass-file <file>
 //!              [--recovery-keystore <file>] [--recovery-pass-file <file>]
-//! - `evidence` --profile <profile.json> --observations <obs.json> [--now <unix_sec>]
+//! - `evidence` --profile <profile.json> --observations <obs.json> [--now <unix_sec>] [--beacon-url <url>]
 
 use std::env;
 use std::fs;
@@ -28,7 +28,7 @@ use pq_daemon::{
     sign_operation_with_keyset, verify_operation_signatures, ApprovalBoundary, DaemonConfig,
     LoopbackDaemon, SessionToken, SignerKeySet,
 };
-use pq_evidence::{ChainEvidenceEvaluator, ChainProfile, RpcObservation};
+use pq_evidence::{fetch_finalized_checkpoint, ChainEvidenceEvaluator, ChainProfile, RpcObservation};
 use pq_keystore::{
     decrypt_keystore, encrypt_keystore, generate_vault_key_bundle, read_keystore_file,
     read_passphrase_file, write_keystore_file, KdfParams,
@@ -325,10 +325,14 @@ fn cmd_evidence(args: &[String]) -> Result<(), String> {
             .as_secs(),
     };
 
-    let profile: ChainProfile = serde_json::from_str(
+    let mut profile: ChainProfile = serde_json::from_str(
         &fs::read_to_string(&profile_path).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if let Some(beacon_url) = flag_value(args, "--beacon-url") {
+        let cp = fetch_finalized_checkpoint(&beacon_url).map_err(|e| e.to_string())?;
+        profile.consensus_checkpoint = Some(cp);
+    }
     let observations: Vec<RpcObservation> = serde_json::from_str(
         &fs::read_to_string(&obs_path).map_err(|e| e.to_string())?,
     )

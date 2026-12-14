@@ -301,11 +301,18 @@
         <p id="pqVaultErr" class="err" hidden></p>
       </div>
       <div class="pq-more">
-        <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqCodeHashBox">Pin runtime codeHash (optional)</button>
-        <div id="pqCodeHashBox" class="field" hidden>
-          <label for="pqCodeHashIn">Expected runtime codeHash (32-byte keccak256)</label>
-          <input id="pqCodeHashIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pqCodeHashErr" />
-          <p id="pqCodeHashErr" class="err" hidden></p>
+        <button type="button" class="quiet" data-fold aria-expanded="false" aria-controls="pqCodeHashBox">Advanced evidence: codeHash &amp; Beacon API (optional)</button>
+        <div id="pqCodeHashBox" class="pq-stack" hidden>
+          <div class="field">
+            <label for="pqCodeHashIn">Expected runtime codeHash (32-byte keccak256)</label>
+            <input id="pqCodeHashIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pqCodeHashErr" />
+            <p id="pqCodeHashErr" class="err" hidden></p>
+          </div>
+          <div class="field">
+            <label for="pqBeaconIn">Beacon API URL (auto-fetch finalized checkpoint)</label>
+            <input id="pqBeaconIn" type="text" placeholder="http://127.0.0.1:5052" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pqBeaconErr" />
+            <p id="pqBeaconErr" class="err" hidden></p>
+          </div>
         </div>
       </div>
       <p id="pqStateOut" class="muted pq-p">No vault inspected yet. Enter a deployed Ethereum L1 PQVault address above or deploy one below.</p>

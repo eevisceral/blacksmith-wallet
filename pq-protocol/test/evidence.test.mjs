@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import {
   EVIDENCE_STATE,
   ETHEREUM_L1_GENESIS_HASH,
   checkGasBounds,
   evaluateChainEvidence,
+  fetchFinalizedCheckpoint,
   inspectVaultAtPinnedBlock,
 } from '../evidence.mjs';
 import { OP_KIND } from '../constants.mjs';
@@ -256,4 +258,119 @@ test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalat
   });
   assert.equal(fetchedDisputed.evidence.state, EVIDENCE_STATE.DISPUTED);
   assert.equal(fetchedDisputed.evidence.checkpointVerified, false);
+});
+
+test('fetchFinalizedCheckpoint queries Beacon REST API, verifies matches, disputes mismatches, and fails closed on errors', async () => {
+  const now = 1_800_000_000;
+  const SR1 = '0x' + '44'.repeat(32);
+  const SR2 = '0x' + '55'.repeat(32);
+
+  let mode = 'valid';
+  const srv = http.createServer((req, res) => {
+    if (req.url !== '/eth/v2/beacon/blocks/finalized') {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    if (mode === 'valid') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: {
+            message: {
+              body: {
+                execution_payload: {
+                  block_number: '224',
+                  block_hash: '0x' + H2.slice(2).toUpperCase(),
+                  state_root: SR2,
+                },
+              },
+            },
+          },
+        })
+      );
+      return;
+    }
+    if (mode === 'mismatch') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: {
+            message: {
+              body: {
+                execution_payload: {
+                  block_number: '224',
+                  block_hash: H3,
+                  state_root: SR2,
+                },
+              },
+            },
+          },
+        })
+      );
+      return;
+    }
+    if (mode === 'malformed') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: { message: { body: { execution_payload: { block_number: '224' } } } } }));
+      return;
+    }
+    if (mode === 'bad_json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('not-json');
+      return;
+    }
+    res.writeHead(503);
+    res.end('service unavailable');
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const beaconUrl = `http://127.0.0.1:${port}/`;
+
+  try {
+    // 1. Valid finalized block
+    const cp = await fetchFinalizedCheckpoint(beaconUrl);
+    assert.deepEqual(cp, { blockNumber: 224, blockHash: H2, stateRoot: SR2 });
+
+    const latest = { number: '0x100', hash: H1, stateRoot: SR1, timestamp: '0x' + (now - 10).toString(16) };
+    const finalized = { number: '0xe0', hash: H2, stateRoot: SR2 };
+    const rpcCall = async (method, params) => {
+      if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber' && params[0] === 'latest') return latest;
+      if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') return finalized;
+      if (method === 'eth_getCode') return '0x';
+      if (method === 'eth_getBalance') return '0x0';
+      throw new Error('unexpected ' + method);
+    };
+
+    const verified = await inspectVaultAtPinnedBlock(rpcCall, VAULT, { nowSec: now, beaconUrl });
+    assert.equal(verified.evidence.state, EVIDENCE_STATE.VERIFIED);
+    assert.equal(verified.evidence.checkpointVerified, true);
+
+    // 2. Mismatched blockHash from Beacon -> Disputed
+    mode = 'mismatch';
+    const disputed = await inspectVaultAtPinnedBlock(rpcCall, VAULT, { nowSec: now, beaconUrl });
+    assert.equal(disputed.evidence.state, EVIDENCE_STATE.DISPUTED);
+    assert.equal(disputed.evidence.checkpointVerified, false);
+    assert.match(disputed.evidence.reasons.join(' '), /blockHash mismatch/i);
+
+    // 3. Malformed payload -> fail closed
+    mode = 'malformed';
+    await assert.rejects(() => fetchFinalizedCheckpoint(beaconUrl), /block_hash/i);
+
+    // 4. Invalid JSON -> fail closed
+    mode = 'bad_json';
+    await assert.rejects(() => fetchFinalizedCheckpoint(beaconUrl), /invalid JSON/i);
+
+    // 5. HTTP 503 -> fail closed
+    mode = 'error';
+    await assert.rejects(() => fetchFinalizedCheckpoint(beaconUrl), /HTTP 503/);
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+
+  // 6. Unreachable Beacon server -> fail closed
+  await assert.rejects(() => fetchFinalizedCheckpoint(`http://127.0.0.1:${port}`, { timeoutMs: 1000 }), /failed/i);
+  await assert.rejects(() => fetchFinalizedCheckpoint('ftp://127.0.0.1:5052'), /http:\/\/ or https:\/\//i);
 });

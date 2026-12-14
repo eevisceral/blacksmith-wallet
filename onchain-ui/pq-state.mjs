@@ -36,6 +36,7 @@ export function loadPqPrefs() {
     vault: '',
     factory: '',
     expectedCodeHash: '',
+    beaconUrl: '',
     signerUrl: 'http://127.0.0.1:47919',
     priorFinalized: null,
     ...readJson(LS_PQ_PREFS, {}),

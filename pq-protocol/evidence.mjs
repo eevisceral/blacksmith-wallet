@@ -38,6 +38,91 @@ function normHash(h) {
   return typeof h === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h) ? h.toLowerCase() : null;
 }
 
+function parseBlockNumberField(v) {
+  let bn = null;
+  if (typeof v === 'string') {
+    if (/^\d+$/.test(v)) bn = BigInt(v);
+    else if (/^0x[0-9a-fA-F]+$/.test(v)) bn = BigInt(v);
+  } else if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+    bn = BigInt(v);
+  } else if (typeof v === 'bigint' && v >= 0n) {
+    bn = v;
+  }
+  if (bn === null || bn > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(bn);
+}
+
+/**
+ * Fetch the finalized execution-layer checkpoint from a Beacon Node REST API
+ * (`GET <beaconUrl>/eth/v2/beacon/blocks/finalized`). Fails closed on any HTTP,
+ * timeout, JSON, or schema error.
+ */
+export async function fetchFinalizedCheckpoint(beaconUrl, { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
+  const raw = String(beaconUrl || '').trim();
+  if (!raw) throw new Error('Beacon API URL is required.');
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('Invalid Beacon API URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Beacon API URL must use http:// or https://.');
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('Fetch implementation unavailable for Beacon API request.');
+  }
+
+  const base = raw.replace(/\/+$/, '');
+  const endpoint = `${base}/eth/v2/beacon/blocks/finalized`;
+  const ac = new AbortController();
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 8000;
+  const timer = setTimeout(() => ac.abort(), ms);
+
+  let res;
+  try {
+    res = await fetchImpl(endpoint, {
+      headers: { accept: 'application/json' },
+      signal: ac.signal,
+    });
+  } catch (e) {
+    throw new Error(`Beacon API request failed (${endpoint}): ${e?.message || 'network error'}`);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!res || !res.ok) {
+    throw new Error(`Beacon API returned HTTP ${res?.status ?? 'error'} from ${endpoint}`);
+  }
+
+  let json;
+  try {
+    json = await res.json();
+  } catch {
+    throw new Error(`Beacon API returned invalid JSON from ${endpoint}`);
+  }
+
+  const payload = json?.data?.message?.body?.execution_payload;
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Beacon finalized block missing data.message.body.execution_payload.');
+  }
+
+  const blockNumber = parseBlockNumberField(payload.block_number);
+  if (blockNumber === null) {
+    throw new Error('Beacon finalized execution_payload missing valid block_number.');
+  }
+  const blockHash = normHash(payload.block_hash);
+  if (!blockHash) {
+    throw new Error('Beacon finalized execution_payload missing valid 32-byte block_hash.');
+  }
+  const stateRoot = normHash(payload.state_root);
+  if (!stateRoot) {
+    throw new Error('Beacon finalized execution_payload missing valid 32-byte state_root.');
+  }
+
+  return { blockNumber, blockHash, stateRoot };
+}
+
 export function gasCeilingForOp(opKind) {
   if (opKind === OP_KIND.PAY || opKind === OP_KIND.VOID || opKind === OP_KIND.CANCEL_RECOVERY) {
     return GAS_BOUNDS.BUDGET_ORDINARY_GAS;
@@ -284,9 +369,17 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
     );
   }
 
+  let consensusCheckpoint = opts.consensusCheckpoint || null;
+  if (!consensusCheckpoint && opts.beaconUrl) {
+    consensusCheckpoint = await fetchFinalizedCheckpoint(opts.beaconUrl, {
+      fetchImpl: opts.fetchImpl,
+      timeoutMs: opts.beaconTimeoutMs,
+    });
+  }
+
   let checkpointBlock = opts.checkpointBlock || null;
-  if (opts.consensusCheckpoint && !checkpointBlock) {
-    const cpNum = parseHexNum(opts.consensusCheckpoint.blockNumber);
+  if (consensusCheckpoint && !checkpointBlock) {
+    const cpNum = parseHexNum(consensusCheckpoint.blockNumber);
     const latNum = latestBlock ? parseHexNum(latestBlock.number) : null;
     const finNum = finalizedBlock ? parseHexNum(finalizedBlock.number) : null;
     if (cpNum !== null && cpNum !== latNum && cpNum !== finNum) {
@@ -302,7 +395,7 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
     expectedCodeHash: opts.expectedCodeHash || null,
     corroborationFinalized,
     priorFinalized: opts.priorFinalized || null,
-    consensusCheckpoint: opts.consensusCheckpoint || null,
+    consensusCheckpoint,
     checkpointBlock,
     reconciling: Boolean(opts.reconciling),
     exclusiveRpc: Boolean(opts.exclusiveRpc),

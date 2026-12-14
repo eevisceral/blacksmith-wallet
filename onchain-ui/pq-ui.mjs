@@ -46,6 +46,7 @@ import {
   EVIDENCE_STATE,
   checkGasBounds,
   evaluateChainEvidence,
+  fetchFinalizedCheckpoint,
   inspectVaultAtPinnedBlock,
 } from '../pq-protocol/evidence.mjs';
 import {
@@ -110,6 +111,20 @@ function validateCodeHashField() {
   if (!v) return setFieldErr('pqCodeHashIn', 'pqCodeHashErr', '');
   const ok = /^0x[0-9a-fA-F]{64}$/.test(v);
   return setFieldErr('pqCodeHashIn', 'pqCodeHashErr', ok ? '' : 'Expected 32-byte keccak256 hex (0x + 64 hex characters).');
+}
+
+function validateBeaconUrlField() {
+  const v = val('pqBeaconIn');
+  if (!v) return setFieldErr('pqBeaconIn', 'pqBeaconErr', '');
+  try {
+    const u = new URL(v);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return setFieldErr('pqBeaconIn', 'pqBeaconErr', 'Beacon API URL must start with http:// or https://.');
+    }
+    return setFieldErr('pqBeaconIn', 'pqBeaconErr', '');
+  } catch {
+    return setFieldErr('pqBeaconIn', 'pqBeaconErr', 'Enter a valid Beacon API URL (e.g. http://127.0.0.1:5052).');
+  }
 }
 
 function validateLegsField() {
@@ -308,7 +323,10 @@ function renderVaultInfo(info) {
     dl.hidden = false;
     dl.innerHTML = [
       item('Balance', `${fmtAmt(info.balanceWei, 18)} ETH`, 'mono pq-bal'),
-      item('L1 checkpoint', `block ${info.evidence.blockNumber ?? '-'} · finalized ${info.evidence.finalizedNumber ?? '-'}`),
+      item(
+        'L1 checkpoint',
+        `block ${info.evidence.blockNumber ?? '-'} · finalized ${info.evidence.finalizedNumber ?? '-'}${info.evidence.checkpointVerified ? ' · Beacon verified' : ''}`
+      ),
       item('Daily key', shortHex(info.state.dailyPkFingerprint, 12, 6), 'mono', info.state.dailyPkFingerprint),
       item('Recovery key', shortHex(info.state.recoveryPkFingerprint, 12, 6), 'mono', info.state.recoveryPkFingerprint),
       item(
@@ -356,6 +374,7 @@ async function inspectAndPersist(rawVault) {
   const info = await inspectVaultAtPinnedBlock(rpcCall, rawVault, {
     expectedCodeHash: prefs.expectedCodeHash || null,
     priorFinalized: prefs.priorFinalized || null,
+    beaconUrl: prefs.beaconUrl || null,
     exclusiveRpc: ctx.isExclusiveRpc(),
   });
   if (gen !== inspectGen || ctx.getChainId() !== 1) return info;
@@ -385,10 +404,15 @@ async function inspectVault() {
     ctx.setStatus('Expected runtime codeHash must be 32-byte hex (0x + 64 hex) or empty.', 'err');
     return;
   }
+  if (!validateBeaconUrlField()) {
+    ctx.setStatus('Beacon API URL must be a valid http:// or https:// URL or empty.', 'err');
+    return;
+  }
   setFieldErr('pqVaultIn', 'pqVaultErr', '');
   savePqPrefs({
     vault: rawVault,
     expectedCodeHash: val('pqCodeHashIn'),
+    beaconUrl: val('pqBeaconIn'),
   });
   ctx.setStatus('Inspecting PQVault at pinned L1 block…', 'wait');
   const gen = inspectGen + 1;
@@ -537,11 +561,21 @@ async function ensureVerifiedEvidence(vaultAddr) {
     rpcCall('eth_getBlockByNumber', ['latest', false]).catch(() => null),
     rpcCall('eth_getBlockByNumber', ['finalized', false]).catch(() => null),
   ]);
+  const consensusCheckpoint = prefs.beaconUrl ? await fetchFinalizedCheckpoint(prefs.beaconUrl) : null;
+  let checkpointBlock = null;
+  if (consensusCheckpoint) {
+    const cpHex = '0x' + BigInt(consensusCheckpoint.blockNumber).toString(16);
+    if (latestBlock?.number !== cpHex && finalizedBlock?.number !== cpHex) {
+      checkpointBlock = await rpcCall('eth_getBlockByNumber', [cpHex, false]).catch(() => null);
+    }
+  }
   const ev = evaluateChainEvidence({
     chainId: chainHex,
     latestBlock,
     finalizedBlock,
     priorFinalized: prefs.priorFinalized || null,
+    consensusCheckpoint,
+    checkpointBlock,
     exclusiveRpc: ctx.isExclusiveRpc(),
   });
   if (ev.state !== EVIDENCE_STATE.VERIFIED) {
@@ -795,6 +829,7 @@ export function initPqUi(api) {
   if ($('pqVaultIn')) $('pqVaultIn').value = prefs.vault || '';
   if ($('pqFactoryIn')) $('pqFactoryIn').value = prefs.factory || '';
   if ($('pqCodeHashIn')) $('pqCodeHashIn').value = prefs.expectedCodeHash || '';
+  if ($('pqBeaconIn')) $('pqBeaconIn').value = prefs.beaconUrl || '';
   if ($('pqSignerUrl')) $('pqSignerUrl').value = prefs.signerUrl || DEFAULT_SIGNER_URL;
 
   $('pqOpKind').onchange = () => {
@@ -839,6 +874,13 @@ export function initPqUi(api) {
       setFieldErr('pqCodeHashIn', 'pqCodeHashErr', '');
     }
   };
+  if ($('pqBeaconIn')) {
+    $('pqBeaconIn').onblur = validateBeaconUrlField;
+    $('pqBeaconIn').oninput = () => {
+      if (!val('pqBeaconIn')) setFieldErr('pqBeaconIn', 'pqBeaconErr', '');
+      else validateBeaconUrlField();
+    };
+  }
   $('pqLegsIn').onblur = validateLegsField;
   $('pqSignerUrl').onblur = validateSignerUrlField;
   $('pqSignerUrl').oninput = () => {

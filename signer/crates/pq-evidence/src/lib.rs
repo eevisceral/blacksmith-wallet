@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 use pq_core::constants::{ETHEREUM_L1_CHAIN_ID, ETHEREUM_L1_GENESIS_HASH, SIGNING_FRESHNESS_MAX_SEC};
 use serde::{Deserialize, Serialize};
 
+pub mod beacon;
+pub use beacon::{fetch_finalized_checkpoint, parse_beacon_finalized_response, EvidenceError};
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum NetworkState {
     Verified,

@@ -93,6 +93,7 @@ export function checkRecords() {
   const prose = [
     ['README', readme],
     ['AGENTS', readFileSync(join(root, 'AGENTS.md'), 'utf8')],
+    ['delivery register', readFileSync(join(root, 'docs/protected-account/delivery-register.md'), 'utf8')],
     ['verify skill', readFileSync(join(root, '.cursor/skills/verify-blacksmith/SKILL.md'), 'utf8')],
     ['pin feature', readFileSync(join(root, '.cursor/skills/verify-blacksmith/features/pin.md'), 'utf8')],
     ['verify features', readFileSync(join(root, '.cursor/skills/verify-blacksmith/features/README.md'), 'utf8')],
