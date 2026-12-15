@@ -322,4 +322,225 @@ contract PQVaultInvariantTest is StdInvariant, Test {
         vm.expectRevert();
         vault.pay(rawOp, rawSig);
     }
+
+    function _makeHeader(
+        uint8 opKind,
+        uint64 keyEpoch,
+        uint64 seq,
+        uint48 validFrom,
+        uint48 validUntil
+    ) internal view returns (bytes memory) {
+        return abi.encodePacked(
+            bytes8("BKVLT001"),
+            opKind,
+            uint64(block.chainid),
+            address(vault),
+            PROFILE_ID,
+            keyEpoch,
+            seq,
+            validFrom,
+            validUntil
+        );
+    }
+
+    function test_payEdgeCasesValidationOverflowAndGasHeadroom() public {
+        uint48 nowTs = uint48(block.timestamp);
+        bytes memory hdr = _makeHeader(1, 0, 0, nowTs, nowTs + 900);
+        bytes32 dPk = vault.dailyPk();
+
+        // 1. count == 0 -> InvalidOperation
+        bytes memory opZeroCount = abi.encodePacked(hdr, uint8(0));
+        bytes memory sigZeroCount = verifier.sign(dPk, opZeroCount);
+        vm.expectRevert(PQVault.InvalidOperation.selector);
+        vault.pay(opZeroCount, sigZeroCount);
+
+        // 2. count == 9 (> MAX_LEGS) -> InvalidOperation
+        bytes memory legs9;
+        for (uint8 i = 0; i < 9; i++) {
+            legs9 = abi.encodePacked(legs9, address(uint160(0x3000 + i)), uint256(1 wei));
+        }
+        bytes memory opNine = abi.encodePacked(hdr, uint8(9), legs9);
+        bytes memory sigNine = verifier.sign(dPk, opNine);
+        vm.expectRevert(PQVault.InvalidOperation.selector);
+        vault.pay(opNine, sigNine);
+
+        // 3. recipient == address(0) -> InvalidOperation
+        bytes memory opZeroAddr = abi.encodePacked(hdr, uint8(1), address(0), uint256(1 ether));
+        bytes memory sigZeroAddr = verifier.sign(dPk, opZeroAddr);
+        vm.expectRevert(PQVault.InvalidOperation.selector);
+        vault.pay(opZeroAddr, sigZeroAddr);
+
+        // 4. recipient == address(vault) (self-transfer) -> InvalidOperation
+        bytes memory opSelf = abi.encodePacked(hdr, uint8(1), address(vault), uint256(1 ether));
+        bytes memory sigSelf = verifier.sign(dPk, opSelf);
+        vm.expectRevert(PQVault.InvalidOperation.selector);
+        vault.pay(opSelf, sigSelf);
+
+        // 5. amount == 0 -> InvalidOperation
+        bytes memory opZeroAmt = abi.encodePacked(hdr, uint8(1), address(0x3001), uint256(0));
+        bytes memory sigZeroAmt = verifier.sign(dPk, opZeroAmt);
+        vm.expectRevert(PQVault.InvalidOperation.selector);
+        vault.pay(opZeroAmt, sigZeroAmt);
+
+        // 6. totalAmount > balance -> InsufficientBalance
+        bytes memory opTooMuch = abi.encodePacked(hdr, uint8(1), address(0x3001), uint256(11 ether));
+        bytes memory sigTooMuch = verifier.sign(dPk, opTooMuch);
+        vm.expectRevert(PQVault.InsufficientBalance.selector);
+        vault.pay(opTooMuch, sigTooMuch);
+
+        // 7. totalAmount uint256 overflow -> checked arithmetic panic revert
+        bytes memory opOverflow = abi.encodePacked(
+            hdr,
+            uint8(2),
+            address(0x3001),
+            type(uint256).max,
+            address(0x3002),
+            uint256(1)
+        );
+        bytes memory sigOverflow = verifier.sign(dPk, opOverflow);
+        vm.expectRevert();
+        vault.pay(opOverflow, sigOverflow);
+
+        // 8. Insufficient gas headroom for recipient -> reverts & ordinarySeq untouched
+        bytes memory opValid = abi.encodePacked(hdr, uint8(1), address(0x3001), uint256(1 ether));
+        bytes memory sigValid = verifier.sign(dPk, opValid);
+        (bool okLowGas, bytes memory retLowGas) =
+            address(vault).call{gas: 40_000}(abi.encodeCall(vault.pay, (opValid, sigValid)));
+        assertFalse(okLowGas, "gas-starved pay must revert");
+        assertEq(vault.ordinarySeq(), 0, "ordinarySeq must not advance on gas-starved pay");
+        // Either OOG (empty) or InsufficientGasForRecipient
+        if (retLowGas.length >= 4) {
+            assertEq(bytes4(retLowGas), PQVault.InsufficientGasForRecipient.selector);
+        }
+
+        // 9. Force-sent ETH (balance increased without receive()) is spendable cleanly
+        vm.deal(address(vault), address(vault).balance + 2 ether);
+        bytes memory opSpendAll = abi.encodePacked(hdr, uint8(1), address(0x3001), uint256(12 ether));
+        vault.pay(opSpendAll, verifier.sign(dPk, opSpendAll));
+        assertEq(address(vault).balance, 0);
+        assertEq(address(0x3001).balance, 12 ether);
+    }
+
+    function test_rotateSingleKeyAndPossessionRoleSeparation() public {
+        uint48 nowTs = uint48(block.timestamp);
+        bytes32 curDaily = vault.dailyPk();
+        bytes32 curRec = vault.recoveryPk();
+        bytes32 newDaily = keccak256("NEW_DAILY_ONLY");
+        bytes32 newRec = keccak256("NEW_RECOVERY_ONLY");
+
+        // Invalid changeMask (0 and 4) -> InvalidOperation
+        bytes[] memory oneProof = new bytes[](1);
+        for (uint8 badMask = 0; badMask <= 4; badMask += 4) {
+            bytes memory opBad = abi.encodePacked(_makeHeader(3, 0, 0, nowTs, nowTs + 1 days), badMask, newDaily, curRec);
+            bytes memory dBad = verifier.sign(curDaily, opBad);
+            bytes memory rBad = verifier.sign(curRec, opBad);
+            vm.expectRevert(PQVault.InvalidOperation.selector);
+            vault.rotate(opBad, dBad, rBad, oneProof);
+        }
+
+        // Swapped possession role (ROLE_RECOVERY proof submitted for ROLE_DAILY rotation) -> InvalidSignature
+        bytes memory opDaily = abi.encodePacked(_makeHeader(3, 0, 0, nowTs, nowTs + 1 days), uint8(1), newDaily, curRec);
+        bytes memory dSigDaily = verifier.sign(curDaily, opDaily);
+        bytes memory rSigDaily = verifier.sign(curRec, opDaily);
+        oneProof[0] = verifier.sign(newDaily, abi.encodePacked(bytes8("BKVPK001"), uint8(2), opDaily));
+        vm.expectRevert(PQVault.InvalidSignature.selector);
+        vault.rotate(opDaily, dSigDaily, rSigDaily, oneProof);
+
+        // Wrong possessionSigs.length (2 proofs for single-key rotation) -> InvalidOperation
+        bytes[] memory twoProofs = new bytes[](2);
+        twoProofs[0] = verifier.sign(newDaily, abi.encodePacked(bytes8("BKVPK001"), uint8(1), opDaily));
+        twoProofs[1] = twoProofs[0];
+        vm.expectRevert(PQVault.InvalidOperation.selector);
+        vault.rotate(opDaily, dSigDaily, rSigDaily, twoProofs);
+
+        // Valid MASK_DAILY rotation
+        oneProof[0] = verifier.sign(newDaily, abi.encodePacked(bytes8("BKVPK001"), uint8(1), opDaily));
+        vault.rotate(opDaily, dSigDaily, rSigDaily, oneProof);
+        assertEq(vault.dailyPk(), newDaily);
+        assertEq(vault.recoveryPk(), curRec);
+        assertEq(vault.epoch(), 1);
+        assertEq(vault.controlSeq(), 1);
+
+        // Valid MASK_RECOVERY rotation at epoch 1, controlSeq 1
+        bytes memory opRec = abi.encodePacked(_makeHeader(3, 1, 1, nowTs, nowTs + 1 days), uint8(2), newDaily, newRec);
+        oneProof[0] = verifier.sign(newRec, abi.encodePacked(bytes8("BKVPK001"), uint8(2), opRec));
+        vault.rotate(opRec, verifier.sign(newDaily, opRec), verifier.sign(curRec, opRec), oneProof);
+        assertEq(vault.dailyPk(), newDaily);
+        assertEq(vault.recoveryPk(), newRec);
+        assertEq(vault.epoch(), 2);
+        assertEq(vault.controlSeq(), 2);
+    }
+
+    function test_startRecoveryKeyReuseRoleSeparationAndErrorPaths() public {
+        uint48 nowTs = uint48(block.timestamp);
+        bytes32 curDaily = vault.dailyPk();
+        bytes32 curRec = vault.recoveryPk();
+        bytes32 freshD = keccak256("FRESH_D");
+        bytes32 freshR = keccak256("FRESH_R");
+
+        // Inactive recovery guards
+        vm.expectRevert(PQVault.NoPendingRecovery.selector);
+        vault.finalizeRecovery(bytes32(uint256(1)));
+        vm.expectRevert(PQVault.NoPendingRecovery.selector);
+        vault.expireRecovery(bytes32(uint256(1)));
+        bytes memory opCancelInactive = abi.encodePacked(_makeHeader(5, 0, 0, nowTs, nowTs + 1 days), bytes32(uint256(1)));
+        bytes memory sigCancelInactive = verifier.sign(curRec, opCancelInactive);
+        vm.expectRevert(PQVault.NoPendingRecovery.selector);
+        vault.cancelRecovery(opCancelInactive, sigCancelInactive);
+
+        // Key reuse rejections: newDaily == curDaily, newDaily == curRec, newRec == curDaily, newRec == curRec
+        bytes32[2][4] memory badPairs = [
+            [curDaily, freshR],
+            [curRec, freshR],
+            [freshD, curDaily],
+            [freshD, curRec]
+        ];
+        for (uint256 i = 0; i < 4; i++) {
+            bytes memory opBad = abi.encodePacked(_makeHeader(4, 0, 0, nowTs, nowTs + 1 days), badPairs[i][0], badPairs[i][1]);
+            bytes memory rBad = verifier.sign(curRec, opBad);
+            bytes memory dpBad = verifier.sign(badPairs[i][0], abi.encodePacked(bytes8("BKVPK001"), uint8(1), opBad));
+            bytes memory rpBad = verifier.sign(badPairs[i][1], abi.encodePacked(bytes8("BKVPK001"), uint8(2), opBad));
+            vm.expectRevert(PQVault.InvalidOperation.selector);
+            vault.startRecovery(opBad, rBad, dpBad, rpBad);
+        }
+
+        // Swapped possession proof roles -> InvalidSignature
+        bytes memory opGood = abi.encodePacked(_makeHeader(4, 0, 0, nowTs, nowTs + 1 days), freshD, freshR);
+        bytes memory rGood = verifier.sign(curRec, opGood);
+        bytes memory dpSwapped = verifier.sign(freshD, abi.encodePacked(bytes8("BKVPK001"), uint8(2), opGood));
+        bytes memory rpSwapped = verifier.sign(freshR, abi.encodePacked(bytes8("BKVPK001"), uint8(1), opGood));
+        vm.expectRevert(PQVault.InvalidSignature.selector);
+        vault.startRecovery(opGood, rGood, dpSwapped, rpSwapped);
+
+        // Valid startRecovery
+        vault.startRecovery(
+            opGood,
+            rGood,
+            verifier.sign(freshD, abi.encodePacked(bytes8("BKVPK001"), uint8(1), opGood)),
+            verifier.sign(freshR, abi.encodePacked(bytes8("BKVPK001"), uint8(2), opGood))
+        );
+        bytes32 pid = vault.pendingRecovery().pendingId;
+        bytes32 wrongPid = pid ^ bytes32(uint256(1));
+
+        // Wrong pendingId -> PendingIdMismatch on cancel, finalize, expire
+        bytes memory opWrongCancel = abi.encodePacked(_makeHeader(5, 1, 0, nowTs, nowTs + 1 days), wrongPid);
+        bytes memory sigWrongCancel = verifier.sign(curRec, opWrongCancel);
+        vm.expectRevert(PQVault.PendingIdMismatch.selector);
+        vault.cancelRecovery(opWrongCancel, sigWrongCancel);
+
+        vm.warp(nowTs + 48 hours);
+        vm.expectRevert(PQVault.PendingIdMismatch.selector);
+        vault.finalizeRecovery(wrongPid);
+
+        vm.warp(nowTs + 48 hours + 7 days);
+        vm.expectRevert(PQVault.PendingIdMismatch.selector);
+        vault.expireRecovery(wrongPid);
+
+        // cancelRecovery at or after expiresAt -> RecoveryExpiredError
+        uint48 expTs = uint48(block.timestamp);
+        bytes memory opLateCancel = abi.encodePacked(_makeHeader(5, 1, 0, expTs, expTs + 1 days), pid);
+        bytes memory sigLateCancel = verifier.sign(curRec, opLateCancel);
+        vm.expectRevert(PQVault.RecoveryExpiredError.selector);
+        vault.cancelRecovery(opLateCancel, sigLateCancel);
+    }
 }

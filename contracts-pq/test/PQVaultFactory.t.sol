@@ -81,6 +81,27 @@ contract PQVaultFactoryTest is Test {
         factory.createVault(DAILY_PK, RECOVERY_PK, salt);
     }
 
+    function test_failsClosedOnMismatchedVerifierOrProfileId() public {
+        SLHDSASHA2128sOpt otherVerifier = new SLHDSASHA2128sOpt();
+        bytes32 otherProfile = keccak256("OTHER_PROFILE");
+
+        // 1. Existing vault with mismatched verifier
+        bytes32 salt1 = bytes32(uint256(101));
+        address pred1 = factory.predictVault(DAILY_PK, RECOVERY_PK, salt1);
+        PQVault wrongVerVault = new PQVault(otherVerifier, PROFILE_ID, DAILY_PK, RECOVERY_PK);
+        vm.etch(pred1, address(wrongVerVault).code);
+        vm.expectRevert(abi.encodeWithSelector(PQVaultFactory.UnexpectedExistingCode.selector, pred1));
+        factory.createVault(DAILY_PK, RECOVERY_PK, salt1);
+
+        // 2. Existing vault with matching verifier but mismatched profileId
+        bytes32 salt2 = bytes32(uint256(102));
+        address pred2 = factory.predictVault(DAILY_PK, RECOVERY_PK, salt2);
+        PQVault wrongProfVault = new PQVault(verifier, otherProfile, DAILY_PK, RECOVERY_PK);
+        vm.etch(pred2, address(wrongProfVault).code);
+        vm.expectRevert(abi.encodeWithSelector(PQVaultFactory.UnexpectedExistingCode.selector, pred2));
+        factory.createVault(DAILY_PK, RECOVERY_PK, salt2);
+    }
+
     function test_deployScriptPredictionsDeterministic() public {
         DeployPQ script = new DeployPQ();
         address v = script.predictVerifier(bytes32(0));

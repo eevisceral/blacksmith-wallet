@@ -1,6 +1,6 @@
 # Protected account engineering handoff
 
-Use the [implementation plan](implementation-plan.md) as the delivery baseline. The initial protected profile is a native ETH vault on Ethereum L1 with pure external SLH-DSA-SHA2-128s authorization and an independent recovery signer. Follow the existing repository guidance in [AGENTS.md](../../AGENTS.md) for the V1 wallet and MCP.
+Use the [implementation plan](implementation-plan.md) as the delivery baseline and the [delivery register](delivery-register.md) for current W00–W17 status, locked decisions (`D1`–`D10`), measured gas receipts, and gate evidence. The initial protected profile is a native ETH vault on Ethereum L1 with pure external SLH-DSA-SHA2-128s authorization and an independent recovery signer. Follow the existing repository guidance in [AGENTS.md](../../AGENTS.md) for the V1 wallet and MCP.
 
 ## Start here
 

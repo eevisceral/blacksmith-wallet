@@ -57,7 +57,14 @@ node onchain-ui/dev/run.mjs        # or: npm run dev:fork
 node onchain-ui/dev/run.mjs base   # or: npm run dev:fork:base
 # http://127.0.0.1:8765/  (both: default :8545+:8765; ETH already up → FORK_PORT=8546 ONCHAIN_UI_PORT=8766)
 
-npm test                           # syntax + selfcheck + MCP tests + pin/deploy tests + forge test
+npm test                           # syntax + selfcheck + MCP tests + pin/deploy tests + V1 forge test
+node onchain-ui/dev/sync-pins.mjs --check  # verify all 8 freeze-pin references match dist/index.html
+
+# Post-Quantum Vault (contracts-pq, Rust signer, Lean 4 formal proofs, PQ protocol/UI/release)
+(cd contracts-pq && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge test -vv)
+(cd signer && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings)
+(cd formal && lake build && lake env lean Formal/AxiomAudit.lean)
+node --test pq-protocol/test/*.test.mjs onchain-ui/dev/pq-ui.test.mjs onchain-ui/dev/pq-browser-e2e.test.mjs release/test/*.test.mjs
 
 # Fork must already be up. smoke-ui wants Chrome (or CHROME).
 npm run test:fork
@@ -85,9 +92,11 @@ Connect an injected wallet (EIP-6963, else `window.ethereum`). After Connect, ER
 - `onchain-ui/index.html` + `wallet.css` + `app.mjs` + `kernel.mjs` + `account.mjs` + `gas.mjs` — source page (`kernel.mjs` encodes, `account.mjs` resolves, `gas.mjs` sets UserOp gas; the agent imports the same three; do not add `@zerodev/sdk`)
 - `onchain-ui/dest.mjs` — dest / 7702 checks
 - `onchain-ui/dist/index.html` — freeze (`SKILL.md` inlined; **9** EIP-170 chunks / **218891** B)
-- `contracts-pq/` — immutable Ethereum L1 `PQVault`, `PQVaultFactory`, and pure external FIPS 205 `SLHDSASHA2128sOpt` verifier
-- `pq-protocol/` — canonical `BKVLT001` / `BKVPK001` / `BKVSE001` codec, ABI encoders, and block-pinned L1 chain-evidence evaluator
+- `contracts-pq/` — immutable Ethereum L1 `PQVault`, `PQVaultFactory`, and pure external FIPS 205 `SLHDSASHA2128sOpt` verifier (`solc 0.8.30`, `prague`, `via_ir`)
+- `pq-protocol/` — canonical `BKVLT001` / `BKVPK001` / `BKVSE001` codec, ABI encoders, and block-pinned L1 chain-evidence evaluator (with Beacon finalized checkpoint verification)
 - `signer/` — independent Rust PQ keystore, offline CLI, and authenticated `127.0.0.1` loopback signer daemon (`blacksmith-signer`)
+- `formal/` — machine-checked Lean 4 (`v4.36.0`) formal specification and security proof suite for `PQVault` and `PQVaultFactory` (0 `sorry`s, 0 custom axioms)
+- `release/` — reproducible hash-anchored TUF PQ release manifest, offline SLH-DSA-SHA2-128s root ceremony CLI, and dual-mirror quorum verifier
 - `onchain-ui/contracts/` — `AccountFactory` (permissionless Kernel 0.2.4 CREATE2) + `VersionHost` (`html()` / `request()`)
 - `onchain-ui/dev/` — local fork playground (not in the freeze; serves repo-root `SKILL.md` at `/SKILL.md`)
 - `mcp/` — stdio MCP for agents (V1 Kernel tools + non-custodial PQ Vault inspect/draft/explain/simulate/deliver tools; no npm dependencies; Node 20+ and Foundry `cast` to sign; not in the freeze)
@@ -120,7 +129,7 @@ Ethereum  0xee74493a0e9e83ad497f21e1498c4f1f8c0e87ad54a8bfd4a30f39bbe2491b36
 Base      0xe8407df5815934db315d75e1e70aadac1a0d6316e99f67c79c75b9659fde879b
 ```
 
-VersionHost creation txs (Nick factory). The last transaction deploys the host; the earlier ones are its code chunks.
+Prior live V1 VersionHost creation txs (Nick factory, for `0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC`). The current PQ freeze host `0x8cFE5bE35360744f0344fF469229499688921891` is pending G4 mainnet broadcast.
 
 ```
 Ethereum  0x6823cb557d30ed1f14f8e818e8820655c69219688201f95c8e9b77ef9694e8a4
