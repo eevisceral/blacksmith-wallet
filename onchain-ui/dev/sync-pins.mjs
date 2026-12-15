@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 /**
- * One-command freeze-pin sync & check across all 8 pinned references:
+ * One-command freeze-pin sync & check across all 7 pinned references:
  *   1. onchain-ui/host-pin.mjs
  *   2. onchain-ui/contracts/script/Deploy.s.sol
  *   3. README.md
  *   4. AGENTS.md
- *   5. docs/protected-account/delivery-register.md
- *   6. .cursor/skills/verify-blacksmith/SKILL.md
- *   7. .cursor/skills/verify-blacksmith/features/README.md
- *   8. .cursor/skills/verify-blacksmith/features/pin.md
+ *   5. .cursor/skills/verify-blacksmith/SKILL.md
+ *   6. .cursor/skills/verify-blacksmith/features/README.md
+ *   7. .cursor/skills/verify-blacksmith/features/pin.md
  *
  * Usage:
  *   node onchain-ui/dev/sync-pins.mjs           # sync all pinned files from dist/index.html
@@ -141,18 +140,6 @@ function updateProseFile(relPath, text, pin, known) {
         /keccak256\(utf8\(onchain-ui\/dist\/index\.html\)\) = 0x[0-9a-fA-F]{64}/g,
         `keccak256(utf8(onchain-ui/dist/index.html)) = ${pin.keccak}`,
       );
-  } else if (relPath === 'docs/protected-account/delivery-register.md') {
-    out = out
-      .replace(
-        /`onchain-ui\/dist\/index\.html` = `[\d,]+ B`, \*\*\d+ chunks\*\*/g,
-        `\`onchain-ui/dist/index.html\` = \`${fmtBytes} B\`, **${pin.chunks} chunks**`,
-      )
-      .replace(/`PAGE_KECCAK` `0x[0-9a-fA-F]{64}`/g, `\`PAGE_KECCAK\` \`${pin.keccak}\``)
-      .replace(/`VERSION_HOST` `0x[0-9a-fA-F]{40}`/g, `\`VERSION_HOST\` \`${pin.host}\``)
-      .replace(
-        /freeze `\d+\/16` chunks \(`[\d,]+ B`/g,
-        `freeze \`${pin.chunks}/16\` chunks (\`${fmtBytes} B\``,
-      );
   } else if (relPath === '.cursor/skills/verify-blacksmith/features/pin.md') {
     out = out
       .replace(/html\(\)` keccak equals `0x[0-9a-fA-F]{64}`/g, `html()\` keccak equals \`${pin.keccak}\``)
@@ -165,7 +152,6 @@ function updateProseFile(relPath, text, pin, known) {
 const PROSE_TARGETS = [
   'README.md',
   'AGENTS.md',
-  'docs/protected-account/delivery-register.md',
   '.cursor/skills/verify-blacksmith/SKILL.md',
   '.cursor/skills/verify-blacksmith/features/README.md',
   '.cursor/skills/verify-blacksmith/features/pin.md',
