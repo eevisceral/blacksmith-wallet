@@ -65,39 +65,70 @@ import {
   saveMigrationJournal,
 } from './pq-migrate.mjs';
 
+const BADGE_LABEL = {
+  [EVIDENCE_STATE.VERIFIED]: 'Verified',
+  [EVIDENCE_STATE.DEGRADED]: 'Needs verification',
+  [EVIDENCE_STATE.DISPUTED]: 'Disputed',
+  [EVIDENCE_STATE.RECONCILING]: 'Reconciling',
+  Unchecked: 'Unchecked',
+};
+
 const EVIDENCE_COPY = {
-  [EVIDENCE_STATE.VERIFIED]:
-    'Block-pinned Ethereum L1 finality confirmed. Safe to receive native ETH and submit PQ operations.',
+  [EVIDENCE_STATE.VERIFIED]: 'Ethereum L1 finality confirmed. Protected by FIPS 205 SLH-DSA keys.',
   [EVIDENCE_STATE.DEGRADED]:
-    'Chain evidence is stale or uncorroborated. Set a Custom RPC or Alchemy key in the header, then Inspect again.',
+    'Chain evidence is stale or uncorroborated. Set a Custom RPC or Alchemy key in the header, then refresh.',
   [EVIDENCE_STATE.DISPUTED]:
-    'Chain evidence failed safety checks. Do not fund or sign until network, code hash, and finality match Ethereum L1.',
+    'Chain evidence failed safety checks. Do not fund or sign until network, codeHash, and finality match Ethereum L1.',
   [EVIDENCE_STATE.RECONCILING]:
-    'Chain state is reconciling after a recent change. Wait a moment and Inspect again.',
-  Unchecked:
-    'Enter an Ethereum L1 PQVault address and click Inspect to verify finality and key fingerprints.',
+    'Chain state is reconciling after a recent change. Wait a moment and refresh.',
+  Unchecked: 'Enter an Ethereum L1 vault address below to verify finality and balance.',
+};
+
+const SUBMIT_LABEL = {
+  PAY: 'Simulate & send ETH',
+  ROTATE: 'Simulate & submit key rotation',
+  START_RECOVERY: 'Simulate & start recovery',
+  CANCEL_RECOVERY: 'Simulate & cancel recovery',
+  VOID: 'Simulate & cancel pending op',
 };
 
 let ctx = null;
 let currentInfo = null;
 let lastDraft = null;
 let lastMigPlan = null;
+let batchMode = false;
 let inspectGen = 0;
 
-const val = (id) => ($((id))?.value || '').trim();
+const val = (id) => ($(id)?.value || '').trim();
 
-function setFieldErr(inputId, errId, msg) {
-  const input = $(inputId);
+function setFieldErr(inputIds, errId, msg) {
   const err = $(errId);
   if (err) {
     err.textContent = msg || '';
     err.hidden = !msg;
   }
-  if (input) {
+  const list = Array.isArray(inputIds) ? inputIds : [inputIds];
+  for (const id of list) {
+    const input = $(id);
+    if (!input) continue;
     if (msg) input.setAttribute('aria-invalid', 'true');
     else input.removeAttribute('aria-invalid');
   }
   return !msg;
+}
+
+function setSetupOpen(open) {
+  const box = $('pqSetupBox');
+  const btn = $('pqSetupToggle');
+  if (box) box.hidden = !open;
+  if (btn) btn.setAttribute('aria-expanded', String(Boolean(open)));
+}
+
+function setReceiveOpen(open) {
+  const box = $('pqReceiveBox');
+  const btn = $('pqReceiveToggle');
+  if (box) box.hidden = !open;
+  if (btn) btn.setAttribute('aria-expanded', String(Boolean(open)));
 }
 
 function validateVaultField() {
@@ -127,11 +158,30 @@ function validateBeaconUrlField() {
   }
 }
 
+function validateSinglePayFields() {
+  const to = val('pqToIn');
+  const amt = val('pqAmtIn');
+  if (!to && !amt) return setFieldErr(['pqToIn', 'pqAmtIn'], 'pqLegsErr', '');
+  if (to && !isAddress(to)) {
+    return setFieldErr('pqToIn', 'pqLegsErr', 'Enter a valid recipient address (0x + 40 hex characters).');
+  }
+  setFieldErr('pqToIn', 'pqLegsErr', '');
+  if (amt) {
+    try {
+      if (parseAmt(amt, 18) <= 0n) return setFieldErr('pqAmtIn', 'pqLegsErr', 'Amount must be greater than 0.');
+    } catch {
+      return setFieldErr('pqAmtIn', 'pqLegsErr', 'Enter a valid ETH amount.');
+    }
+  }
+  return setFieldErr(['pqToIn', 'pqAmtIn'], 'pqLegsErr', '');
+}
+
 function validateLegsField() {
+  if (!batchMode) return validateSinglePayFields();
   const raw = ($('pqLegsIn')?.value || '').trim();
   if (!raw) return setFieldErr('pqLegsIn', 'pqLegsErr', '');
   const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (lines.length > 8) return setFieldErr('pqLegsIn', 'pqLegsErr', 'Maximum 8 PAY legs per operation.');
+  if (lines.length > 8) return setFieldErr('pqLegsIn', 'pqLegsErr', 'Maximum 8 recipients per batch send.');
   for (let i = 0; i < lines.length; i++) {
     const parts = lines[i].split(/[,\s]+/).filter(Boolean);
     if (parts.length < 2) {
@@ -166,9 +216,14 @@ function syncStepButtons() {
   const hasSigned = Boolean(val('pqSignedIn'));
   if ($('pqExportBtn')) $('pqExportBtn').disabled = !hasDraft;
   if ($('pqHandoffBtn')) $('pqHandoffBtn').disabled = !hasDraft;
-  if ($('pqSubmitBtn')) $('pqSubmitBtn').disabled = !hasSigned;
-  if (hasSigned) setSignStep('Step 3 of 3 · SignedEnvelope ready to submit');
-  else if (hasDraft) setSignStep('Step 2 of 3 · Sign via daemon or offline file');
+  const sub = $('pqSubmitBtn');
+  if (sub) {
+    sub.disabled = !hasSigned;
+    const kind = lastDraft?.kind || 'PAY';
+    sub.textContent = SUBMIT_LABEL[kind] || 'Simulate & send ETH';
+  }
+  if (hasSigned) setSignStep('Step 3 of 3 · Signed — ready to send');
+  else if (hasDraft) setSignStep(`Step 2 of 3 · ${lastDraft.kind} drafted — sign to continue`);
   else setSignStep('Step 1 of 3 · Draft');
 }
 
@@ -190,8 +245,8 @@ function syncRecoveryButtons() {
 function invalidateEvidence(reason = '') {
   if (!currentInfo) return;
   currentInfo = null;
-  if ($('pqClaim')) $('pqClaim').hidden = true;
-  if ($('pqReceiveBox')) $('pqReceiveBox').hidden = true;
+  if ($('pqReceiveToggle')) $('pqReceiveToggle').hidden = true;
+  setReceiveOpen(false);
   if ($('pqRecBox')) $('pqRecBox').hidden = true;
   syncRecoveryButtons();
   if (ctx.getChainId() === 1) {
@@ -233,27 +288,22 @@ async function rpcCall(method, params) {
 }
 
 function setBadge(state, reasons = []) {
-  const label = state || 'Unchecked';
+  const canonical = state || 'Unchecked';
   const el = $('pqEvBadge');
   if (el) {
-    el.textContent = label;
-    el.dataset.state = label.toLowerCase();
+    el.textContent = BADGE_LABEL[canonical] || canonical;
+    el.dataset.state = canonical.toLowerCase();
   }
   const note = $('pqEvExplain');
   if (note) {
-    const base = EVIDENCE_COPY[label] || EVIDENCE_COPY.Unchecked;
+    const base = EVIDENCE_COPY[canonical] || EVIDENCE_COPY.Unchecked;
     note.textContent = reasons.length ? `${base} ${reasons.join(' ')}` : base;
   }
 }
 
 function serializeSignedEnvelope(env) {
   return JSON.stringify(
-    {
-      version: env.version,
-      operationId: env.operationId,
-      opHex: env.opHex,
-      signatures: env.signatures,
-    },
+    { version: env.version, operationId: env.operationId, opHex: env.opHex, signatures: env.signatures },
     null,
     2
   );
@@ -312,63 +362,71 @@ function renderJournal(vault) {
 function renderVaultInfo(info) {
   currentInfo = info;
   const chainId = ctx.getChainId();
-  $('pqBaseWarn').hidden = chainId === 1;
+  if ($('pqBaseWarn')) $('pqBaseWarn').hidden = chainId === 1;
   setBadge(
     info ? info.evidence.state : chainId === 1 ? 'Unchecked' : EVIDENCE_STATE.DISPUTED,
     info ? info.evidence.reasons : []
   );
 
+  const bal = $('pqBalance');
   const out = $('pqStateOut');
   const dl = $('pqStatusGrid');
-  const links = $('pqVaultLinks');
-  const recBox = $('pqReceiveBox');
-  const claim = $('pqClaim');
+  const bar = $('pqVaultBar');
+  const recToggle = $('pqReceiveToggle');
   const recWrap = $('pqRecBox');
 
   if (!info) {
-    out.hidden = false;
-    out.textContent =
-      chainId === 1
-        ? 'No vault inspected yet. Enter a deployed Ethereum L1 PQVault address above or deploy one below.'
-        : 'Switch the header network to Ethereum to inspect or use a PQVault.';
-    dl.hidden = true;
-    links.hidden = true;
-    recBox.hidden = true;
-    claim.hidden = true;
-    recWrap.hidden = true;
+    if (bal) bal.textContent = '—';
+    if (out) {
+      out.hidden = true;
+      out.textContent = '';
+    }
+    if (dl) dl.hidden = true;
+    if (bar) bar.hidden = true;
+    if (recToggle) recToggle.hidden = true;
+    setReceiveOpen(false);
+    if (recWrap) recWrap.hidden = true;
+    if (chainId === 1) setSetupOpen(true);
+    syncRecoveryButtons();
     return;
   }
 
-  links.hidden = false;
-  $('pqVaultShort').textContent = short(info.vault);
-  $('pqVaultShort').title = info.vault;
+  if (bar) bar.hidden = false;
+  if ($('pqVaultShort')) {
+    $('pqVaultShort').textContent = short(info.vault);
+    $('pqVaultShort').title = info.vault;
+  }
   const open = $('pqOpenVault');
-  open.href = `https://etherscan.io/address/${info.vault}`;
-  open.removeAttribute('aria-disabled');
-  open.tabIndex = 0;
+  if (open) {
+    open.href = `https://etherscan.io/address/${info.vault}`;
+    open.removeAttribute('aria-disabled');
+    open.tabIndex = 0;
+  }
 
   if (info.deployed && info.state) {
-    const item = (k, v, cls = 'mono', title = '') =>
-      `<div><dt>${k}</dt><dd class="${cls}"${title ? ` title="${esc(title)}"` : ''}>${esc(v)}</dd></div>`;
-    out.hidden = true;
-    dl.hidden = false;
-    dl.innerHTML = [
-      item('Balance', `${fmtAmt(info.balanceWei, 18)} ETH`, 'mono pq-bal'),
-      item(
-        'L1 checkpoint',
-        `block ${info.evidence.blockNumber ?? '-'} · finalized ${info.evidence.finalizedNumber ?? '-'}${info.evidence.checkpointVerified ? ' · Beacon verified' : ''}`
-      ),
-      item('Daily key', shortHex(info.state.dailyPkFingerprint, 12, 6), 'mono', info.state.dailyPkFingerprint),
-      item('Recovery key', shortHex(info.state.recoveryPkFingerprint, 12, 6), 'mono', info.state.recoveryPkFingerprint),
-      item(
-        'Epoch & sequences',
-        `epoch ${info.state.epoch} · ord ${info.state.ordinarySeq} · ctrl ${info.state.controlSeq} · rec ${info.state.recoverySeq}`
-      ),
-      item('Verifier & profile', `${short(info.verifier)} · ${shortHex(info.profileId, 10, 4)}`, 'mono', `${info.verifier} / ${info.profileId}`),
-    ].join('');
+    if (bal) bal.textContent = `${fmtAmt(info.balanceWei, 18)} ETH`;
+    if (out) out.hidden = true;
+    if (dl) {
+      const item = (k, v, cls = 'mono', title = '') =>
+        `<div><dt>${k}</dt><dd class="${cls}"${title ? ` title="${esc(title)}"` : ''}>${esc(v)}</dd></div>`;
+      dl.hidden = false;
+      dl.innerHTML = [
+        item(
+          'L1 checkpoint',
+          `block ${info.evidence.blockNumber ?? '-'} · finalized ${info.evidence.finalizedNumber ?? '-'}${info.evidence.checkpointVerified ? ' · Beacon verified' : ''}`
+        ),
+        item('Daily key', shortHex(info.state.dailyPkFingerprint, 12, 6), 'mono', info.state.dailyPkFingerprint),
+        item('Recovery key', shortHex(info.state.recoveryPkFingerprint, 12, 6), 'mono', info.state.recoveryPkFingerprint),
+        item(
+          'Epoch & sequences',
+          `epoch ${info.state.epoch} · ord ${info.state.ordinarySeq} · ctrl ${info.state.controlSeq} · rec ${info.state.recoverySeq}`
+        ),
+        item('Verifier & profile', `${short(info.verifier)} · ${shortHex(info.profileId, 10, 4)}`, 'mono', `${info.verifier} / ${info.profileId}`),
+      ].join('');
+    }
 
     if (info.state.recoveryActive && info.pending) {
-      recWrap.hidden = false;
+      if (recWrap) recWrap.hidden = false;
       const nowBlk = Number(info.evidence.blockTimestamp || Math.floor(Date.now() / 1000));
       const phase =
         nowBlk >= Number(info.pending.expiresAt)
@@ -376,25 +434,37 @@ function renderVaultInfo(info) {
           : nowBlk >= Number(info.pending.eligibleAt)
             ? 'Eligible to finalize now'
             : 'Waiting for 48h timelock';
-      $('pqRecMeta').textContent =
-        `${phase} · Pending ID ${shortHex(info.pending.pendingId)} · Eligible ${fmtUtc(info.pending.eligibleAt)} · Expires ${fmtUtc(info.pending.expiresAt)}`;
-      $('pqPendingIdIn').value = info.pending.pendingId;
-    } else {
+      if ($('pqRecMeta')) {
+        $('pqRecMeta').textContent =
+          `${phase} · Pending ID ${shortHex(info.pending.pendingId)} · Eligible ${fmtUtc(info.pending.eligibleAt)} · Expires ${fmtUtc(info.pending.expiresAt)}`;
+      }
+      if ($('pqPendingIdIn')) $('pqPendingIdIn').value = info.pending.pendingId;
+    } else if (recWrap) {
       recWrap.hidden = true;
     }
     syncRecoveryButtons();
 
     const verified = chainId === 1 && info.evidence.state === EVIDENCE_STATE.VERIFIED;
-    claim.hidden = !verified;
-    recBox.hidden = !verified;
-    if (verified) $('pqReceiveAddr').textContent = info.vault;
+    if (recToggle) recToggle.hidden = !verified;
+    if (verified) {
+      if ($('pqReceiveAddr')) $('pqReceiveAddr').textContent = info.vault;
+      setSetupOpen(false);
+    } else {
+      setReceiveOpen(false);
+      setSetupOpen(true);
+    }
   } else {
-    dl.hidden = true;
-    claim.hidden = true;
-    recBox.hidden = true;
-    recWrap.hidden = true;
-    out.hidden = false;
-    out.textContent = `Address ${short(info.vault)} has no deployed PQVault code on Ethereum L1. Do not send funds before deploying and verifying finality.`;
+    if (bal) bal.textContent = '0 ETH';
+    if (dl) dl.hidden = true;
+    if (recToggle) recToggle.hidden = true;
+    setReceiveOpen(false);
+    if (recWrap) recWrap.hidden = true;
+    if (out) {
+      out.hidden = false;
+      out.textContent = `Address ${short(info.vault)} has no deployed PQ Vault code on Ethereum L1. Do not send funds before deploying and verifying.`;
+    }
+    setSetupOpen(true);
+    syncRecoveryButtons();
   }
   renderJournal(info.vault);
 }
@@ -423,13 +493,14 @@ async function inspectVault() {
   if (ctx.getChainId() !== 1) {
     inspectGen++;
     renderVaultInfo(null);
-    ctx.setStatus('PQ Vaults live on Ethereum L1 (chain 1) only. Switch network to Ethereum.', 'err');
+    ctx.setStatus('PQ Vaults live on Ethereum L1 only. Switch network to Ethereum.', 'err');
     return;
   }
   const rawVault = val('pqVaultIn');
   if (!isAddress(rawVault)) {
+    setSetupOpen(true);
     setFieldErr('pqVaultIn', 'pqVaultErr', 'Enter a valid Ethereum address (0x + 40 hex characters).');
-    ctx.setStatus('Enter a valid PQVault address (0x + 40 hex).', 'err');
+    ctx.setStatus('Enter a valid vault address (0x + 40 hex).', 'err');
     return;
   }
   if (!validateCodeHashField()) {
@@ -446,7 +517,7 @@ async function inspectVault() {
     expectedCodeHash: val('pqCodeHashIn'),
     beaconUrl: val('pqBeaconIn'),
   });
-  ctx.setStatus('Inspecting PQVault at pinned L1 block…', 'wait');
+  ctx.setStatus('Verifying vault at pinned L1 block…', 'wait');
   const gen = inspectGen + 1;
   let info;
   try {
@@ -460,22 +531,62 @@ async function inspectVault() {
     throw e;
   }
   if (gen !== inspectGen || ctx.getChainId() !== 1) return;
-  ctx.setStatus(
-    `PQVault inspected (${info.evidence.state}).`,
-    info.evidence.state === EVIDENCE_STATE.VERIFIED ? 'ok' : 'err'
-  );
+  const label = BADGE_LABEL[info.evidence.state] || info.evidence.state;
+  ctx.setStatus(`PQ Vault inspected (${label}).`, info.evidence.state === EVIDENCE_STATE.VERIFIED ? 'ok' : 'err');
 }
 
-function toggleDraftFields() {
-  const kind = $('pqOpKind').value;
-  $('pqPayFields').hidden = kind !== 'PAY';
-  $('pqKeyFields').hidden = kind !== 'ROTATE' && kind !== 'START_RECOVERY';
-  $('pqMaskField').hidden = kind !== 'ROTATE';
-  $('pqCancelField').hidden = kind !== 'CANCEL_RECOVERY';
+function toggleSecurityFields() {
+  const kind = $('pqOpKind')?.value || 'ROTATE';
+  if ($('pqKeyFields')) $('pqKeyFields').hidden = kind !== 'ROTATE' && kind !== 'START_RECOVERY';
+  if ($('pqMaskField')) $('pqMaskField').hidden = kind !== 'ROTATE';
+  if ($('pqCancelField')) $('pqCancelField').hidden = kind !== 'CANCEL_RECOVERY';
 }
 
-function draftRequest() {
-  const kind = $('pqOpKind').value;
+function setBatchMode(next) {
+  batchMode = Boolean(next);
+  if ($('pqBatchToggle')) $('pqBatchToggle').setAttribute('aria-pressed', String(batchMode));
+  if ($('pqSinglePay')) $('pqSinglePay').hidden = batchMode;
+  if ($('pqBatchPay')) $('pqBatchPay').hidden = !batchMode;
+  if (batchMode && !val('pqLegsIn') && val('pqToIn') && val('pqAmtIn')) {
+    $('pqLegsIn').value = `${val('pqToIn')}, ${val('pqAmtIn')}`;
+  } else if (!batchMode && !val('pqToIn') && !val('pqAmtIn') && val('pqLegsIn')) {
+    const lines = val('pqLegsIn').split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 1) {
+      const parts = lines[0].split(/[,\s]+/).filter(Boolean);
+      if (parts.length >= 2) {
+        if ($('pqToIn')) $('pqToIn').value = parts[0];
+        if ($('pqAmtIn')) $('pqAmtIn').value = parts[1];
+      }
+    }
+  }
+  setFieldErr(['pqToIn', 'pqAmtIn', 'pqLegsIn'], 'pqLegsErr', '');
+}
+
+function readPayLegs() {
+  const useBatch = batchMode || (!val('pqToIn') && !val('pqAmtIn') && Boolean(val('pqLegsIn')));
+  if (useBatch) {
+    const rawLegs = ($('pqLegsIn')?.value || '').split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!rawLegs.length) throw new Error('Enter 1–8 recipients as "0xRecipient, amountETH" (one per line).');
+    if (rawLegs.length > 8) throw new Error('Maximum 8 recipients per batch send.');
+    return rawLegs.map((line, i) => {
+      const parts = line.split(/[,\s]+/).filter(Boolean);
+      if (parts.length < 2) throw new Error(`Leg ${i + 1}: expected "0xRecipient, amountETH".`);
+      const amount = parseAmt(parts[1], 18);
+      if (amount <= 0n) throw new Error(`Leg ${i + 1}: amount must be greater than 0.`);
+      return { recipient: normalizeAddress(parts[0]), amount };
+    });
+  }
+  const to = val('pqToIn');
+  const amt = val('pqAmtIn');
+  if (!to) throw new Error('Enter a recipient address.');
+  if (!amt) throw new Error('Enter an ETH amount.');
+  const amount = parseAmt(amt, 18);
+  if (amount <= 0n) throw new Error('Amount must be greater than 0.');
+  return [{ recipient: normalizeAddress(to), amount }];
+}
+
+function draftRequest(explicitKind) {
+  const kind = explicitKind || 'PAY';
   const vault = normalizeAddress(val('pqVaultIn'));
   const now = Math.floor(Date.now() / 1000);
 
@@ -515,16 +626,7 @@ function draftRequest() {
   };
 
   if (opKind === OP_KIND.PAY) {
-    const rawLegs = $('pqLegsIn')
-      .value.split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (!rawLegs.length) throw new Error('Enter 1–8 PAY legs as "0xRecipient, amountETH" (one per line).');
-    op.legs = rawLegs.map((line, i) => {
-      const parts = line.split(/[,\s]+/).filter(Boolean);
-      if (parts.length < 2) throw new Error(`Leg ${i + 1}: expected "0xRecipient, amountETH".`);
-      return { recipient: normalizeAddress(parts[0]), amount: parseAmt(parts[1], 18) };
-    });
+    op.legs = readPayLegs();
   } else if (opKind === OP_KIND.ROTATE) {
     op.changeMask = Number($('pqChangeMask').value);
     op.newDailyPk = normalizeBytes32(val('pqNewDailyIn'));
@@ -542,43 +644,49 @@ function draftRequest() {
   const intent = { version: PROTOCOL_VERSION, operationId, opHex, createdAt: now };
   const possession = buildPossessionMessages(op, opBytes);
 
-  lastDraft = { intent, possession };
-  $('pqDraftOut').value = JSON.stringify({ intent, possessionMessages: possession }, null, 2);
-  $('pqDraftBox').hidden = false;
+  lastDraft = { kind, intent, possession };
+  if ($('pqDraftOut')) $('pqDraftOut').value = JSON.stringify({ intent, possessionMessages: possession }, null, 2);
+  if ($('pqDraftBox')) $('pqDraftBox').hidden = false;
   if ($('pqSignedIn')) $('pqSignedIn').value = '';
-  setFieldErr('pqLegsIn', 'pqLegsErr', '');
+  setFieldErr(['pqToIn', 'pqAmtIn', 'pqLegsIn'], 'pqLegsErr', '');
   upsertPqJournalEntry(vault, { id: operationId, kind: OP_KIND_NAME[opKind], status: 'draft' });
   renderJournal(vault);
   syncStepButtons();
-  ctx.setStatus(`Drafted ${OP_KIND_NAME[opKind]} (${shortHex(operationId, 10, 4)}). Hand off to local signer.`, 'ok');
+  ctx.setStatus(`Drafted ${OP_KIND_NAME[opKind]} (${shortHex(operationId, 10, 4)}). Sign with desktop signer or offline file.`, 'ok');
 }
 
 async function sendToLocalSigner() {
-  if (!lastDraft) throw new Error('Draft a request first.');
-  if (!validateSignerUrlField()) throw new Error('Enter a valid localhost signer URL (e.g. http://127.0.0.1:47919).');
+  if (!lastDraft) throw new Error('Draft a transaction first.');
+  if (!validateSignerUrlField()) {
+    setSetupOpen(true);
+    throw new Error('Enter a valid localhost signer URL (e.g. http://127.0.0.1:47919).');
+  }
   const url = val('pqSignerUrl') || DEFAULT_SIGNER_URL;
   const bearerToken = val('pqSignerToken');
   if (!bearerToken) {
-    throw new Error('Enter the session Bearer token printed by blacksmith-signer daemon.');
+    setSetupOpen(true);
+    $('pqSignerToken')?.focus?.();
+    throw new Error('Enter the desktop signer token in Vault & signer settings.');
   }
   savePqPrefs({ signerUrl: url });
-  ctx.setStatus('Connecting to localhost signer daemon…', 'wait');
+  ctx.setStatus('Connecting to desktop signer…', 'wait');
   const health = await pingSignerDaemon(url, { bearerToken });
   if (!health.ok) {
     if (health.status === 401) {
-      throw new Error('Local signer rejected Bearer token (401 Unauthorized). Check the session token printed by blacksmith-signer daemon.');
+      setSetupOpen(true);
+      throw new Error('Desktop signer rejected token (401 Unauthorized). Check the session token printed by blacksmith-signer daemon.');
     }
     if (health.status === 403) {
-      throw new Error('Local signer rejected this browser origin (403 Forbidden). Start blacksmith-signer daemon with --origin matching this page.');
+      throw new Error('Desktop signer rejected this browser origin (403 Forbidden). Start blacksmith-signer daemon with --origin matching this page.');
     }
     if (health.reason === 'timeout') {
-      throw new Error(`Local signer daemon timed out at ${url}. Check that blacksmith-signer daemon is running or use Offline File export.`);
+      throw new Error(`Desktop signer timed out at ${url}. Check that blacksmith-signer daemon is running or use Offline file signing.`);
     }
-    throw new Error(`Local signer daemon not reachable at ${url} (${health.status || 'network'}). Start blacksmith-signer daemon or use Offline File export.`);
+    throw new Error(`Desktop signer not reachable at ${url} (${health.status || 'network'}). Start blacksmith-signer daemon or use Offline file signing.`);
   }
-  ctx.setStatus('Waiting for local signer approval…', 'wait');
+  ctx.setStatus('Waiting for desktop signer approval…', 'wait');
   const res = await handoffToSignerDaemon(url, lastDraft.intent, { bearerToken });
-  $('pqSignedIn').value = serializeSignedEnvelope(res);
+  if ($('pqSignedIn')) $('pqSignedIn').value = serializeSignedEnvelope(res);
   upsertPqJournalEntry(res.decoded.vault, {
     id: res.operationId,
     kind: OP_KIND_NAME[res.decoded.opKind],
@@ -586,7 +694,7 @@ async function sendToLocalSigner() {
   });
   renderJournal(res.decoded.vault);
   syncStepButtons();
-  ctx.setStatus('Received verified SignedEnvelope from local signer. Ready to submit.', 'ok');
+  ctx.setStatus('Signed envelope verified. Ready to simulate & send.', 'ok');
 }
 
 async function ensureVerifiedEvidence(vaultAddr) {
@@ -631,7 +739,7 @@ async function ensureVerifiedEvidence(vaultAddr) {
 }
 
 async function submitOuterTx(to, calldata, opKindForCap, journalMeta) {
-  if (ctx.getChainId() !== 1) throw new Error('Switch to Ethereum L1 (chain 1) before submitting.');
+  if (ctx.getChainId() !== 1) throw new Error('Switch to Ethereum L1 before submitting.');
   const eoa = ctx.getEoa();
   const provider = ctx.getProvider();
   if (!eoa || !provider) throw new Error('Connect an outer-payer wallet first.');
@@ -701,11 +809,7 @@ async function waitForReceiptAndRefresh(vault, txHash, journalMeta) {
 async function submitSignedEnvelope() {
   const env = parseSignedEnvelopeText($('pqSignedIn').value);
   const { method, calldata } = encodeEnvelopeCall(env);
-  const meta = {
-    vault: env.decoded.vault,
-    id: env.operationId,
-    kind: `PQVault.${method}`,
-  };
+  const meta = { vault: env.decoded.vault, id: env.operationId, kind: `PQVault.${method}` };
   const txHash = await submitOuterTx(env.decoded.vault, calldata, env.decoded.opKind, meta);
   lastDraft = null;
   if ($('pqDraftBox')) $('pqDraftBox').hidden = true;
@@ -741,12 +845,12 @@ async function deployNewVault() {
 }
 
 async function planMigration() {
-  if (ctx.getChainId() !== 1) throw new Error('Legacy V1 migration requires Ethereum L1 (chain 1).');
+  if (ctx.getChainId() !== 1) throw new Error('Legacy V1 migration requires Ethereum L1.');
   const eoa = ctx.getEoa();
   if (!eoa) throw new Error('Connect your V1 owner wallet first.');
-  if (!currentInfo || !currentInfo.deployed) throw new Error('Inspect a deployed Ethereum L1 PQVault first.');
+  if (!currentInfo || !currentInfo.deployed) throw new Error('Verify a deployed Ethereum L1 PQ Vault first.');
 
-  ctx.setStatus('Planning V1 Kernel → PQVault migration…', 'wait');
+  ctx.setStatus('Planning V1 Kernel → PQ Vault migration…', 'wait');
   await ensureExclusiveReady();
   const legacy = await readAccount(eoa);
   const block = await rpcCall('eth_getBlockByNumber', ['latest', false]);
@@ -760,11 +864,8 @@ async function planMigration() {
     for (const st of Object.values(existing.steps)) {
       if (st && st.status === 'submitted' && st.txHash) {
         const rcpt = await rpcCall('eth_getTransactionReceipt', [st.txHash]).catch(() => null);
-        if (rcpt && rcpt.status === '0x1') {
-          st.status = 'confirmed';
-          changed = true;
-        } else if (rcpt && rcpt.status === '0x0') {
-          st.status = 'reverted';
+        if (rcpt && (rcpt.status === '0x1' || rcpt.status === '0x0')) {
+          st.status = rcpt.status === '0x1' ? 'confirmed' : 'reverted';
           changed = true;
         }
       }
@@ -809,7 +910,7 @@ function renderMigrationPlan(plan) {
     : plan.nothingSpendable
       ? 'No spendable ETH or EntryPoint deposit remains after V1 prefund.'
       : waiting
-        ? `Awaiting L1 confirmation for "${plan.nextStep.label}". Click Plan V1 Migration after mining to reconcile receipt.`
+        ? `Awaiting L1 confirmation for "${plan.nextStep.label}". Click Plan migration after mining to reconcile.`
         : `Next step: ${plan.nextStep.label}`;
 
   const stepsHtml = plan.steps.length
@@ -894,7 +995,7 @@ async function executeNextMigrationStep() {
   const journal = loadMigrationJournal(1, lastMigPlan.legacyAa, lastMigPlan.destVault) || { steps: {} };
   journal.steps[step.id] = { status: 'submitted', txHash, updatedAt: Math.floor(Date.now() / 1000) };
   saveMigrationJournal(1, lastMigPlan.legacyAa, lastMigPlan.destVault, journal);
-  ctx.setStatus(`Migration step submitted (${shortHex(txHash, 10, 4)}). Click Plan V1 Migration after confirmation to reconcile.`, 'ok');
+  ctx.setStatus(`Migration step submitted (${shortHex(txHash, 10, 4)}). Click Plan migration after confirmation to reconcile.`, 'ok');
   await planMigration();
 }
 
@@ -907,11 +1008,14 @@ export function initPqUi(api) {
   if ($('pqBeaconIn')) $('pqBeaconIn').value = prefs.beaconUrl || '';
   if ($('pqSignerUrl')) $('pqSignerUrl').value = prefs.signerUrl || DEFAULT_SIGNER_URL;
 
-  $('pqOpKind').onchange = () => {
-    toggleDraftFields();
-    invalidateDraft();
-  };
-  toggleDraftFields();
+  if ($('pqOpKind')) {
+    $('pqOpKind').onchange = () => {
+      toggleSecurityFields();
+      invalidateDraft();
+    };
+  }
+  toggleSecurityFields();
+  setBatchMode(false);
   syncStepButtons();
 
   $('panel-pq').addEventListener('click', (e) => {
@@ -923,6 +1027,24 @@ export function initPqUi(api) {
     panel.hidden = !open;
     b.setAttribute('aria-expanded', String(open));
   });
+
+  if ($('pqReceiveToggle')) {
+    $('pqReceiveToggle').onclick = () => {
+      const verified = ctx.getChainId() === 1 && currentInfo?.deployed && currentInfo?.evidence?.state === EVIDENCE_STATE.VERIFIED;
+      if (!verified) {
+        setReceiveOpen(false);
+        return;
+      }
+      setReceiveOpen($('pqReceiveBox')?.hidden);
+    };
+  }
+
+  if ($('pqBatchToggle')) {
+    $('pqBatchToggle').onclick = () => {
+      setBatchMode(!batchMode);
+      invalidateDraft();
+    };
+  }
 
   $('pqVaultIn').onkeydown = (e) => {
     if (e.key === 'Enter') {
@@ -941,7 +1063,7 @@ export function initPqUi(api) {
       $('pqMigRun').textContent = 'Execute next step';
       if ($('pqMigReset')) $('pqMigReset').disabled = true;
       $('pqMigOut').innerHTML =
-        '<p class="muted pq-p">Inspect a Verified Ethereum L1 PQVault above, then click Plan V1 Migration.</p>';
+        '<p class="muted pq-p">Verify an Ethereum L1 PQ Vault above, then click Plan migration.</p>';
     }
   };
   $('pqCodeHashIn').onblur = validateCodeHashField;
@@ -959,7 +1081,9 @@ export function initPqUi(api) {
       invalidateEvidence();
     };
   }
-  $('pqLegsIn').onblur = validateLegsField;
+  if ($('pqToIn')) $('pqToIn').onblur = validateSinglePayFields;
+  if ($('pqAmtIn')) $('pqAmtIn').onblur = validateSinglePayFields;
+  if ($('pqLegsIn')) $('pqLegsIn').onblur = validateLegsField;
   $('pqSignerUrl').onblur = validateSignerUrlField;
   $('pqSignerUrl').oninput = () => {
     if (!val('pqSignerUrl')) setFieldErr('pqSignerUrl', 'pqSignerUrlErr', '');
@@ -970,37 +1094,43 @@ export function initPqUi(api) {
       } catch {}
     }
   };
-  for (const id of ['pqLegsIn', 'pqChangeMask', 'pqNewDailyIn', 'pqNewRecoveryIn', 'pqPendingIdIn', 'pqEpochIn', 'pqSeqIn']) {
+  for (const id of ['pqToIn', 'pqAmtIn', 'pqLegsIn', 'pqChangeMask', 'pqNewDailyIn', 'pqNewRecoveryIn', 'pqPendingIdIn', 'pqEpochIn', 'pqSeqIn']) {
     const el = $(id);
     if (el) el.addEventListener('input', invalidateDraft);
   }
   $('pqCopyVault').onclick = () => {
-    if (currentInfo && ctx.copyOut) {
-      ctx.copyOut(currentInfo.vault, $('pqVaultShort'), $('pqCopyVault'));
-    }
+    if (currentInfo && ctx.copyOut) ctx.copyOut(currentInfo.vault, $('pqVaultShort'), $('pqCopyVault'));
   };
   if ($('pqCopyReceive')) {
     $('pqCopyReceive').onclick = () => {
-      if (currentInfo && ctx.copyOut) {
-        ctx.copyOut(currentInfo.vault, $('pqReceiveAddr'), $('pqCopyReceive'));
-      }
+      if (currentInfo && ctx.copyOut) ctx.copyOut(currentInfo.vault, $('pqReceiveAddr'), $('pqCopyReceive'));
     };
   }
   $('pqSignedIn').oninput = syncStepButtons;
 
   bindAsync('pqInspectBtn', inspectVault, 'Inspect failed.');
+  bindAsync('pqRefreshBtn', inspectVault, 'Refresh failed.');
   $('pqDraftBtn').onclick = () => {
     try {
-      draftRequest();
+      draftRequest('PAY');
     } catch (e) {
-      if ($('pqOpKind').value === 'PAY') validateLegsField();
+      validateLegsField();
       ctx.setStatus((e && e.message) || 'Draft failed.', 'err');
     }
   };
+  if ($('pqSecDraftBtn')) {
+    $('pqSecDraftBtn').onclick = () => {
+      try {
+        draftRequest($('pqOpKind').value);
+      } catch (e) {
+        ctx.setStatus((e && e.message) || 'Draft failed.', 'err');
+      }
+    };
+  }
   bindAsync('pqHandoffBtn', sendToLocalSigner, 'Signer handoff failed.');
   $('pqExportBtn').onclick = () => {
     if (!lastDraft) {
-      ctx.setStatus('Draft a request before exporting.', 'err');
+      ctx.setStatus('Draft a transaction before exporting.', 'err');
       return;
     }
     downloadJsonFile(lastDraft.intent, 'blacksmith-bkvlt001.bkv-intent.json');
@@ -1038,7 +1168,7 @@ export function initPqUi(api) {
 
 export function onPqTabOpen() {
   if (!ctx) return;
-  $('pqBaseWarn').hidden = ctx.getChainId() === 1;
+  if ($('pqBaseWarn')) $('pqBaseWarn').hidden = ctx.getChainId() === 1;
   if (ctx.getChainId() !== 1) {
     inspectGen++;
     renderVaultInfo(null);

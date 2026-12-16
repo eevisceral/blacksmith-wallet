@@ -442,23 +442,38 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       })()`);
       await waitJs(`document.getElementById('pqEvBadge')?.dataset?.state === 'verified'`, 15000);
 
-      const inspected = await js(`({
-        badge: document.getElementById('pqEvBadge')?.textContent,
-        claimVisible: !document.getElementById('pqClaim')?.hidden,
-        copyReceiveVisible: !document.getElementById('pqReceiveBox')?.hidden && !!document.getElementById('pqCopyReceive'),
-        gridText: document.getElementById('pqStatusGrid')?.textContent || '',
-      })`);
+      const inspected = await js(`(() => {
+        const receiveToggle = document.getElementById('pqReceiveToggle');
+        const setupCollapsed = Boolean(document.getElementById('pqSetupBox')?.hidden);
+        const receiveBefore = Boolean(document.getElementById('pqReceiveBox')?.hidden);
+        receiveToggle.click();
+        const receiveAfter = Boolean(document.getElementById('pqReceiveBox')?.hidden);
+        return {
+          badge: document.getElementById('pqEvBadge')?.textContent,
+          balance: document.getElementById('pqBalance')?.textContent || '',
+          setupCollapsed,
+          receiveToggleVisible: !receiveToggle.hidden,
+          receiveBefore,
+          receiveAfter,
+          gridText: document.getElementById('pqStatusGrid')?.textContent || '',
+        };
+      })()`);
       assert.equal(inspected.badge, 'Verified');
-      assert.equal(inspected.claimVisible, true);
-      assert.equal(inspected.copyReceiveVisible, true);
-      assert.match(inspected.gridText, /2\s*ETH/);
+      assert.match(inspected.balance, /2\s*ETH/);
+      assert.equal(inspected.setupCollapsed, true, 'Vault & signer settings must auto-collapse when Verified');
+      assert.equal(inspected.receiveToggleVisible, true);
+      assert.equal(inspected.receiveBefore, true, 'Receive panel starts collapsed until clicked');
+      assert.equal(inspected.receiveAfter, false, 'Clicking Receive opens verified receive address');
       assert.match(inspected.gridText, /ord 0/);
 
-      // Draft a PAY intent (0.25 ETH to recipient)
+      // Draft a single-recipient PAY intent (0.25 ETH to recipient)
       await js(`(() => {
-        const legs = document.getElementById('pqLegsIn');
-        legs.value = ${JSON.stringify(`${recipient}, 0.25`)};
-        legs.dispatchEvent(new Event('input', { bubbles: true }));
+        const to = document.getElementById('pqToIn');
+        const amt = document.getElementById('pqAmtIn');
+        to.value = ${JSON.stringify(recipient)};
+        amt.value = '0.25';
+        to.dispatchEvent(new Event('input', { bubbles: true }));
+        amt.dispatchEvent(new Event('input', { bubbles: true }));
         document.getElementById('pqDraftBtn').click();
       })()`);
       await waitJs(`(document.getElementById('pqDraftOut')?.value || '').includes('BKVLT001')`);
@@ -505,6 +520,8 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
 
       // Failure path 2: Disputed chain evidence (wrong expected code hash) blocks submission
       await js(`(() => {
+        const setup = document.getElementById('pqSetupBox');
+        if (setup) setup.hidden = false;
         const box = document.getElementById('pqCodeHashBox');
         if (box) box.hidden = false;
         document.getElementById('pqCodeHashIn').value = '0x' + 'ff'.repeat(32);

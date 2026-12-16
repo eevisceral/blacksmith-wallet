@@ -299,25 +299,30 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
   }
 
   const ids = [
-    'panel-pq', 'pqEvBadge', 'pqBaseWarn', 'pqEvExplain', 'pqVaultLinks', 'pqVaultShort',
-    'pqCopyVault', 'pqOpenVault', 'pqVaultIn', 'pqInspectBtn', 'pqVaultErr',
+    'panel-pq', 'pqBalance', 'pqEvBadge', 'pqBaseWarn', 'pqEvExplain',
+    'pqVaultBar', 'pqVaultLinks', 'pqVaultShort', 'pqCopyVault', 'pqOpenVault',
+    'pqReceiveToggle', 'pqRefreshBtn', 'pqSetupToggle', 'pqSetupBox',
+    'pqVaultIn', 'pqInspectBtn', 'pqVaultErr',
     'pqCodeHashIn', 'pqCodeHashErr', 'pqBeaconIn', 'pqBeaconErr',
-    'pqStateOut', 'pqStatusGrid', 'pqClaim', 'pqReceiveBox', 'pqReceiveAddr', 'pqCopyReceive',
+    'pqStateOut', 'pqStatusGrid', 'pqReceiveBox', 'pqReceiveAddr', 'pqCopyReceive',
     'pqRecBox', 'pqRecMeta', 'pqFinalizeBtn', 'pqExpireBtn',
-    'pqSignStatus', 'pqOpKind', 'pqPayFields', 'pqLegsIn', 'pqLegsErr',
+    'pqBatchToggle', 'pqSinglePay', 'pqBatchPay', 'pqToIn', 'pqAmtIn',
+    'pqSignStatus', 'pqOpKind', 'pqLegsIn', 'pqLegsErr',
     'pqMaskField', 'pqChangeMask', 'pqKeyFields', 'pqNewDailyIn', 'pqNewRecoveryIn',
     'pqCancelField', 'pqPendingIdIn', 'pqEpochIn', 'pqSeqIn',
-    'pqDraftBtn', 'pqExportBtn', 'pqDraftBox', 'pqDraftOut',
+    'pqDraftBtn', 'pqSecDraftBtn', 'pqExportBtn', 'pqDraftBox', 'pqDraftOut',
     'pqSignerUrl', 'pqSignerUrlErr', 'pqHandoffBtn', 'pqSignerToken',
     'pqImportFile', 'pqSignedIn', 'pqSubmitBtn', 'pqJournal',
     'pqMigTest', 'pqMigPlanBtn', 'pqMigRun', 'pqMigReset', 'pqMigOut',
     'pqFactoryIn', 'pqDeployDailyIn', 'pqDeployRecoveryIn', 'pqDeploySaltIn', 'pqDeployBtn',
   ];
   const els = new Map(ids.map((id) => [id, new El(id)]));
-  els.get('pqOpKind').value = 'PAY';
+  els.get('pqOpKind').value = 'ROTATE';
+  els.get('pqChangeMask').value = '1';
+  els.get('pqReceiveToggle').hidden = true;
   els.get('pqReceiveBox').hidden = true;
-  els.get('pqClaim').hidden = true;
   els.get('pqRecBox').hidden = true;
+  els.get('pqBatchPay').hidden = true;
 
   const store = new Map();
   globalThis.localStorage = {
@@ -384,7 +389,13 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     els.get('pqBeaconIn').value = 'http://127.0.0.1:5052';
     await els.get('pqInspectBtn').click();
     assert.equal(els.get('pqEvBadge').dataset.state, 'verified');
-    assert.equal(els.get('pqReceiveBox').hidden, false);
+    assert.equal(els.get('pqEvBadge').textContent, 'Verified');
+    assert.equal(els.get('pqBalance').textContent, '1 ETH');
+    assert.equal(els.get('pqSetupBox').hidden, true, 'setup disclosure must collapse once Verified');
+    assert.equal(els.get('pqReceiveToggle').hidden, false, 'Receive toggle must appear when Verified');
+    assert.equal(els.get('pqReceiveBox').hidden, true, 'Receive details stay collapsed until toggled');
+    await els.get('pqReceiveToggle').click();
+    assert.equal(els.get('pqReceiveBox').hidden, false, 'clicking Receive opens verified receive details');
     // Waiting phase: both finalize and expire disabled
     assert.equal(els.get('pqFinalizeBtn').disabled, true);
     assert.equal(els.get('pqExpireBtn').disabled, true);
@@ -401,9 +412,10 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     assert.equal(els.get('pqFinalizeBtn').disabled, true);
     assert.equal(els.get('pqExpireBtn').disabled, false);
 
-    // Draft PAY: validFrom must be <= latest blockTs and stale pqSignedIn must be cleared
+    // Draft single-recipient PAY: validFrom must be <= latest blockTs and stale pqSignedIn must be cleared
     els.get('pqSignedIn').value = '{"stale":true}';
-    els.get('pqLegsIn').value = `${RECIP}, 0.1`;
+    els.get('pqToIn').value = RECIP;
+    els.get('pqAmtIn').value = '0.1';
     await els.get('pqDraftBtn').click();
     const drafted = JSON.parse(els.get('pqDraftOut').value);
     const decoded = decodeOperation(hexToBytes(drafted.intent.opHex));
@@ -411,11 +423,30 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     assert.equal(els.get('pqSignedIn').value, '', 'drafting must clear stale SignedEnvelope');
     assert.equal(els.get('pqSubmitBtn').disabled, true, 'submit must be disabled after new draft');
 
-    // Unreachable Beacon API must fail closed: clear Verified badge and hide receive box
+    // Batch toggle + multi-leg PAY
+    await els.get('pqBatchToggle').click();
+    assert.equal(els.get('pqBatchPay').hidden, false);
+    els.get('pqLegsIn').value = `${RECIP}, 0.1\n${LEGACY_AA}, 0.2`;
+    await els.get('pqDraftBtn').click();
+    const batchDecoded = decodeOperation(hexToBytes(JSON.parse(els.get('pqDraftOut').value).intent.opHex));
+    assert.equal(batchDecoded.legs.length, 2, 'batch send must encode 2 legs');
+
+    // Security & Recovery draft (ROTATE)
+    els.get('pqOpKind').value = 'ROTATE';
+    els.get('pqChangeMask').value = '1';
+    els.get('pqNewDailyIn').value = '0x' + 'aa'.repeat(32);
+    els.get('pqNewRecoveryIn').value = '0x' + 'bb'.repeat(32);
+    await els.get('pqSecDraftBtn').click();
+    assert.match(els.get('pqSubmitBtn').textContent, /key rotation/i);
+
+    // Unreachable Beacon API must fail closed: Needs verification, hide Receive, expand setup
     beaconFail = true;
     await els.get('pqInspectBtn').click();
     assert.equal(els.get('pqEvBadge').dataset.state, 'degraded');
+    assert.equal(els.get('pqEvBadge').textContent, 'Needs verification');
+    assert.equal(els.get('pqReceiveToggle').hidden, true);
     assert.equal(els.get('pqReceiveBox').hidden, true);
+    assert.equal(els.get('pqSetupBox').hidden, false);
 
     // Re-verify, then editing Beacon input must invalidate Verified state immediately
     beaconFail = false;
@@ -424,6 +455,7 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     els.get('pqBeaconIn').value = 'http://127.0.0.1:5053';
     els.get('pqBeaconIn').fire('input');
     assert.equal(els.get('pqEvBadge').dataset.state, 'unchecked');
+    assert.equal(els.get('pqReceiveToggle').hidden, true);
     assert.equal(els.get('pqReceiveBox').hidden, true);
   } finally {
     globalThis.fetch = realFetch;
