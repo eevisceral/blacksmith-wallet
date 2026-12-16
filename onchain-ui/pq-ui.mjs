@@ -172,6 +172,33 @@ function syncStepButtons() {
   else setSignStep('Step 1 of 3 · Draft');
 }
 
+function syncRecoveryButtons() {
+  const fin = $('pqFinalizeBtn');
+  const exp = $('pqExpireBtn');
+  if (!currentInfo?.deployed || !currentInfo?.state?.recoveryActive || !currentInfo?.pending) {
+    if (fin) fin.disabled = true;
+    if (exp) exp.disabled = true;
+    return;
+  }
+  const nowBlk = Number(currentInfo.evidence.blockTimestamp || Math.floor(Date.now() / 1000));
+  const eligible = Number(currentInfo.pending.eligibleAt);
+  const expires = Number(currentInfo.pending.expiresAt);
+  if (fin) fin.disabled = !(nowBlk >= eligible && nowBlk < expires);
+  if (exp) exp.disabled = !(nowBlk >= expires);
+}
+
+function invalidateEvidence(reason = '') {
+  if (!currentInfo) return;
+  currentInfo = null;
+  if ($('pqClaim')) $('pqClaim').hidden = true;
+  if ($('pqReceiveBox')) $('pqReceiveBox').hidden = true;
+  if ($('pqRecBox')) $('pqRecBox').hidden = true;
+  syncRecoveryButtons();
+  if (ctx.getChainId() === 1) {
+    setBadge(reason ? EVIDENCE_STATE.DEGRADED : 'Unchecked', reason ? [reason] : []);
+  }
+}
+
 function invalidateDraft() {
   if (!lastDraft) return;
   lastDraft = null;
@@ -252,8 +279,12 @@ function bindAsync(id, fn, fallbackErr) {
       btn.removeAttribute('aria-busy');
       if (id === 'pqMigRun') {
         btn.disabled = !(lastMigPlan && lastMigPlan.ok && lastMigPlan.nextStep && lastMigPlan.nextStep.status !== 'submitted');
-      } else if (id === 'pqHandoffBtn' || id === 'pqSubmitBtn') {
+      } else if (id === 'pqHandoffBtn') {
         syncStepButtons();
+      } else if (id === 'pqSubmitBtn') {
+        btn.disabled = !val('pqSignedIn');
+      } else if (id === 'pqFinalizeBtn' || id === 'pqExpireBtn') {
+        syncRecoveryButtons();
       } else {
         btn.disabled = false;
       }
@@ -351,6 +382,7 @@ function renderVaultInfo(info) {
     } else {
       recWrap.hidden = true;
     }
+    syncRecoveryButtons();
 
     const verified = chainId === 1 && info.evidence.state === EVIDENCE_STATE.VERIFIED;
     claim.hidden = !verified;
@@ -416,7 +448,17 @@ async function inspectVault() {
   });
   ctx.setStatus('Inspecting PQVault at pinned L1 block…', 'wait');
   const gen = inspectGen + 1;
-  const info = await inspectAndPersist(rawVault);
+  let info;
+  try {
+    info = await inspectAndPersist(rawVault);
+  } catch (e) {
+    if (gen === inspectGen && ctx.getChainId() === 1) {
+      const msg = (e && e.message) || 'Inspect failed.';
+      renderVaultInfo(null);
+      setBadge(EVIDENCE_STATE.DEGRADED, [msg]);
+    }
+    throw e;
+  }
   if (gen !== inspectGen || ctx.getChainId() !== 1) return;
   ctx.setStatus(
     `PQVault inspected (${info.evidence.state}).`,
@@ -458,6 +500,9 @@ function draftRequest() {
       ? BigInt(TIMING.ORDINARY_DEFAULT_WINDOW_SEC)
       : BigInt(TIMING.MGMT_DEFAULT_WINDOW_SEC);
 
+  const blockTs = currentInfo?.evidence?.blockTimestamp;
+  const baseTs = Number.isFinite(blockTs) && blockTs > 0 ? blockTs : Math.max(0, now - 30);
+
   const op = {
     opKind,
     chainId: ETHEREUM_L1_CHAIN_ID,
@@ -465,8 +510,8 @@ function draftRequest() {
     profileId: FIRST_RELEASE_PROFILE_ID,
     keyEpoch,
     sequence,
-    validFrom: BigInt(now),
-    validUntil: BigInt(now) + span,
+    validFrom: BigInt(baseTs),
+    validUntil: BigInt(baseTs) + span,
   };
 
   if (opKind === OP_KIND.PAY) {
@@ -500,6 +545,7 @@ function draftRequest() {
   lastDraft = { intent, possession };
   $('pqDraftOut').value = JSON.stringify({ intent, possessionMessages: possession }, null, 2);
   $('pqDraftBox').hidden = false;
+  if ($('pqSignedIn')) $('pqSignedIn').value = '';
   setFieldErr('pqLegsIn', 'pqLegsErr', '');
   upsertPqJournalEntry(vault, { id: operationId, kind: OP_KIND_NAME[opKind], status: 'draft' });
   renderJournal(vault);
@@ -631,27 +677,56 @@ async function submitOuterTx(to, calldata, opKindForCap, journalMeta) {
   return txHash;
 }
 
+async function waitForReceiptAndRefresh(vault, txHash, journalMeta) {
+  const start = Date.now();
+  while (Date.now() - start < 90_000) {
+    if (ctx.getChainId() !== 1) return;
+    const rcpt = await rpcCall('eth_getTransactionReceipt', [txHash]).catch(() => null);
+    if (rcpt) {
+      if (journalMeta && journalMeta.vault && journalMeta.id) {
+        upsertPqJournalEntry(journalMeta.vault, {
+          ...journalMeta,
+          status: rcpt.status === '0x1' ? 'confirmed' : 'reverted',
+          txHash,
+        });
+        renderJournal(journalMeta.vault);
+      }
+      await inspectAndPersist(vault).catch(() => {});
+      return;
+    }
+    await new Promise((r) => setTimeout(r, Date.now() - start < 5000 ? 300 : 2000));
+  }
+}
+
 async function submitSignedEnvelope() {
   const env = parseSignedEnvelopeText($('pqSignedIn').value);
   const { method, calldata } = encodeEnvelopeCall(env);
-  await submitOuterTx(env.decoded.vault, calldata, env.decoded.opKind, {
+  const meta = {
     vault: env.decoded.vault,
     id: env.operationId,
     kind: `PQVault.${method}`,
-  });
-  inspectAndPersist(env.decoded.vault).catch(() => {});
+  };
+  const txHash = await submitOuterTx(env.decoded.vault, calldata, env.decoded.opKind, meta);
+  lastDraft = null;
+  if ($('pqDraftBox')) $('pqDraftBox').hidden = true;
+  if ($('pqDraftOut')) $('pqDraftOut').value = '';
+  if ($('pqSignedIn')) $('pqSignedIn').value = '';
+  syncStepButtons();
+  setSignStep(`Submitted · ${shortHex(txHash, 10, 4)}`);
+  waitForReceiptAndRefresh(env.decoded.vault, txHash, meta).catch(() => {});
 }
 
 async function submitPermissionlessRecovery(mode) {
   const vault = normalizeAddress(val('pqVaultIn'));
   const pid = normalizeBytes32(val('pqPendingIdIn'));
   const calldata = mode === 'finalize' ? encodeFinalizeRecoveryCall(pid) : encodeExpireRecoveryCall(pid);
-  await submitOuterTx(vault, calldata, OP_KIND.PAY, {
+  const meta = {
     vault,
     id: `${mode}-${pid.slice(0, 14)}`,
     kind: mode === 'finalize' ? 'finalizeRecovery' : 'expireRecovery',
-  });
-  inspectAndPersist(vault).catch(() => {});
+  };
+  const txHash = await submitOuterTx(vault, calldata, OP_KIND.PAY, meta);
+  waitForReceiptAndRefresh(vault, txHash, meta).catch(() => {});
 }
 
 async function deployNewVault() {
@@ -858,6 +933,7 @@ export function initPqUi(api) {
   $('pqVaultIn').onblur = validateVaultField;
   $('pqVaultIn').oninput = () => {
     if (!val('pqVaultIn') || isAddress(val('pqVaultIn'))) setFieldErr('pqVaultIn', 'pqVaultErr', '');
+    invalidateEvidence();
     invalidateDraft();
     if (lastMigPlan && val('pqVaultIn').toLowerCase() !== lastMigPlan.destVault) {
       lastMigPlan = null;
@@ -873,12 +949,14 @@ export function initPqUi(api) {
     if (!val('pqCodeHashIn') || /^0x[0-9a-fA-F]{64}$/.test(val('pqCodeHashIn'))) {
       setFieldErr('pqCodeHashIn', 'pqCodeHashErr', '');
     }
+    invalidateEvidence();
   };
   if ($('pqBeaconIn')) {
     $('pqBeaconIn').onblur = validateBeaconUrlField;
     $('pqBeaconIn').oninput = () => {
       if (!val('pqBeaconIn')) setFieldErr('pqBeaconIn', 'pqBeaconErr', '');
       else validateBeaconUrlField();
+      invalidateEvidence();
     };
   }
   $('pqLegsIn').onblur = validateLegsField;

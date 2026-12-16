@@ -483,6 +483,7 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       })()`);
       await waitJs(`(document.getElementById('pqSignedIn')?.value || '').includes('"signatures"')`, 20000);
       assert.equal(daemon.getApprovals(), 1, 'daemon TerminalApprover must be invoked exactly once');
+      const signedEnvelopeText = await js(`document.getElementById('pqSignedIn').value`);
 
       // Submit outer tx via connected EOA wallet to Anvil
       await js(`document.getElementById('pqSubmitBtn').click()`);
@@ -511,7 +512,12 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       })()`);
       await waitJs(`document.getElementById('pqEvBadge')?.dataset?.state === 'disputed'`, 15000);
 
-      await js(`document.getElementById('pqSubmitBtn').click()`);
+      await js(`(() => {
+        const ta = document.getElementById('pqSignedIn');
+        ta.value = ${JSON.stringify(signedEnvelopeText)};
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('pqSubmitBtn').click();
+      })()`);
       await waitJs(
         `document.getElementById('note')?.className.includes('err') && /Refused: chain evidence is Disputed/i.test(document.getElementById('note')?.textContent || '')`,
         15000

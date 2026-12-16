@@ -4,7 +4,15 @@ import { KERNEL_IMPL, KERNEL_IMPL_V21 } from '../kernel.mjs';
 import { EVIDENCE_STATE } from '../../pq-protocol/evidence.mjs';
 import { PROTOCOL_VERSION, SIZES } from '../../pq-protocol/constants.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
-import { bytesToHex, computeOperationId, encodeOperation } from '../../pq-protocol/codec.mjs';
+import {
+  bytesToHex,
+  computeOperationId,
+  decodeOperation,
+  encodeOperation,
+  hexToBytes,
+} from '../../pq-protocol/codec.mjs';
+import { VAULT_SELECTORS } from '../../pq-protocol/abi.mjs';
+import { initPqUi } from '../pq-ui.mjs';
 import {
   normalizeLocalSignerUrl,
   parseSignedEnvelopeText,
@@ -258,4 +266,168 @@ test('planV1Migration enforces L1 + Verified gate, 0.2.1 single-leg vs 0.2.4 bat
   assert.equal(v24.steps.length, 2);
   assert.equal(v24.steps[0].id, 'test');
   assert.equal(v24.steps[1].id, 'batch');
+});
+
+test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon outage/input edits, clears stale SignedEnvelope, and gates recovery buttons', async () => {
+  const realFetch = globalThis.fetch;
+  const realDoc = globalThis.document;
+  const realLs = globalThis.localStorage;
+
+  class El {
+    constructor(id) {
+      this.id = id;
+      this.value = '';
+      this.textContent = '';
+      this.innerHTML = '';
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.dataset = {};
+      this.attrs = {};
+      this.listeners = {};
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    removeAttribute(k) { delete this.attrs[k]; }
+    getAttribute(k) { return this.attrs[k] ?? null; }
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    async click() { if (!this.disabled && this.onclick) await this.onclick({ target: this, preventDefault() {} }); }
+    fire(ev) {
+      if (ev === 'input' && this.oninput) this.oninput({ target: this });
+      if (ev === 'change' && this.onchange) this.onchange({ target: this });
+      for (const fn of this.listeners[ev] || []) fn({ target: this });
+    }
+  }
+
+  const ids = [
+    'panel-pq', 'pqEvBadge', 'pqBaseWarn', 'pqEvExplain', 'pqVaultLinks', 'pqVaultShort',
+    'pqCopyVault', 'pqOpenVault', 'pqVaultIn', 'pqInspectBtn', 'pqVaultErr',
+    'pqCodeHashIn', 'pqCodeHashErr', 'pqBeaconIn', 'pqBeaconErr',
+    'pqStateOut', 'pqStatusGrid', 'pqClaim', 'pqReceiveBox', 'pqReceiveAddr', 'pqCopyReceive',
+    'pqRecBox', 'pqRecMeta', 'pqFinalizeBtn', 'pqExpireBtn',
+    'pqSignStatus', 'pqOpKind', 'pqPayFields', 'pqLegsIn', 'pqLegsErr',
+    'pqMaskField', 'pqChangeMask', 'pqKeyFields', 'pqNewDailyIn', 'pqNewRecoveryIn',
+    'pqCancelField', 'pqPendingIdIn', 'pqEpochIn', 'pqSeqIn',
+    'pqDraftBtn', 'pqExportBtn', 'pqDraftBox', 'pqDraftOut',
+    'pqSignerUrl', 'pqSignerUrlErr', 'pqHandoffBtn', 'pqSignerToken',
+    'pqImportFile', 'pqSignedIn', 'pqSubmitBtn', 'pqJournal',
+    'pqMigTest', 'pqMigPlanBtn', 'pqMigRun', 'pqMigReset', 'pqMigOut',
+    'pqFactoryIn', 'pqDeployDailyIn', 'pqDeployRecoveryIn', 'pqDeploySaltIn', 'pqDeployBtn',
+  ];
+  const els = new Map(ids.map((id) => [id, new El(id)]));
+  els.get('pqOpKind').value = 'PAY';
+  els.get('pqReceiveBox').hidden = true;
+  els.get('pqClaim').hidden = true;
+  els.get('pqRecBox').hidden = true;
+
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.document = { getElementById: (id) => els.get(id) ?? null };
+
+  const pad32 = (h) => h.padStart(64, '0');
+  const blockTs = Math.floor(Date.now() / 1000) - 9;
+  let recoveryMode = 'waiting'; // 'waiting' | 'eligible' | 'expired'
+  let beaconFail = false;
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/eth/v2/beacon/blocks/finalized')) {
+      if (beaconFail) return { ok: false, status: 500, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: { message: { body: { execution_payload: { block_number: '90', block_hash: '0x' + 'aa'.repeat(32), state_root: '0x' + '12'.repeat(32) } } } },
+        }),
+      };
+    }
+    const req = JSON.parse(String(init?.body || '{}'));
+    let result = null;
+    if (req.method === 'eth_chainId') result = '0x1';
+    else if (req.method === 'eth_getBlockByNumber') {
+      const tag = req.params[0];
+      result = tag === 'latest'
+        ? { number: '0x64', hash: '0x' + 'bb'.repeat(32), timestamp: '0x' + blockTs.toString(16), stateRoot: '0x' + '12'.repeat(32) }
+        : { number: '0x5a', hash: '0x' + 'aa'.repeat(32), timestamp: '0x' + (blockTs - 20).toString(16), stateRoot: '0x' + '12'.repeat(32) };
+    } else if (req.method === 'eth_getCode') result = '0x60016001';
+    else if (req.method === 'eth_getBalance') result = '0xde0b6b3a7640000';
+    else if (req.method === 'eth_call') {
+      const data = req.params[0]?.data;
+      if (data === VAULT_SELECTORS.vaultState) {
+        result = '0x' + pad32('1'.repeat(64)) + pad32('2'.repeat(64)) + pad32('0') + pad32('0') + pad32('0') + pad32('0') + pad32('1');
+      } else if (data === VAULT_SELECTORS.pendingRecovery) {
+        const elig = recoveryMode === 'waiting' ? blockTs + 3600 : blockTs - 3600;
+        const exp = recoveryMode === 'expired' ? blockTs - 10 : blockTs + 7200;
+        result = '0x' + pad32('ab'.repeat(32)) + pad32('3'.repeat(64)) + pad32('4'.repeat(64)) + pad32('0') + pad32((blockTs - 100).toString(16)) + pad32(elig.toString(16)) + pad32(exp.toString(16)) + pad32('1');
+      } else if (data === VAULT_SELECTORS.verifier) result = '0x' + pad32(LEGACY_AA.slice(2));
+      else if (data === VAULT_SELECTORS.profileId) result = FIRST_RELEASE_PROFILE_ID;
+    }
+    const payload = JSON.stringify({ jsonrpc: '2.0', id: req.id, result });
+    return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
+  };
+
+  try {
+    initPqUi({
+      getChainId: () => 1,
+      getEoa: () => LEGACY_AA,
+      getProvider: () => ({ request: async () => '0x' + '99'.repeat(32) }),
+      getRpcUrl: () => 'http://127.0.0.1:8545',
+      ensureRpc: async () => {},
+      isExclusiveRpc: () => true,
+      setStatus: () => {},
+    });
+
+    els.get('pqVaultIn').value = DEST_VAULT;
+    els.get('pqBeaconIn').value = 'http://127.0.0.1:5052';
+    await els.get('pqInspectBtn').click();
+    assert.equal(els.get('pqEvBadge').dataset.state, 'verified');
+    assert.equal(els.get('pqReceiveBox').hidden, false);
+    // Waiting phase: both finalize and expire disabled
+    assert.equal(els.get('pqFinalizeBtn').disabled, true);
+    assert.equal(els.get('pqExpireBtn').disabled, true);
+
+    // Eligible phase: finalize enabled, expire disabled
+    recoveryMode = 'eligible';
+    await els.get('pqInspectBtn').click();
+    assert.equal(els.get('pqFinalizeBtn').disabled, false);
+    assert.equal(els.get('pqExpireBtn').disabled, true);
+
+    // Expired phase: finalize disabled, expire enabled
+    recoveryMode = 'expired';
+    await els.get('pqInspectBtn').click();
+    assert.equal(els.get('pqFinalizeBtn').disabled, true);
+    assert.equal(els.get('pqExpireBtn').disabled, false);
+
+    // Draft PAY: validFrom must be <= latest blockTs and stale pqSignedIn must be cleared
+    els.get('pqSignedIn').value = '{"stale":true}';
+    els.get('pqLegsIn').value = `${RECIP}, 0.1`;
+    await els.get('pqDraftBtn').click();
+    const drafted = JSON.parse(els.get('pqDraftOut').value);
+    const decoded = decodeOperation(hexToBytes(drafted.intent.opHex));
+    assert.ok(Number(decoded.validFrom) <= blockTs, 'validFrom must not exceed latest block.timestamp');
+    assert.equal(els.get('pqSignedIn').value, '', 'drafting must clear stale SignedEnvelope');
+    assert.equal(els.get('pqSubmitBtn').disabled, true, 'submit must be disabled after new draft');
+
+    // Unreachable Beacon API must fail closed: clear Verified badge and hide receive box
+    beaconFail = true;
+    await els.get('pqInspectBtn').click();
+    assert.equal(els.get('pqEvBadge').dataset.state, 'degraded');
+    assert.equal(els.get('pqReceiveBox').hidden, true);
+
+    // Re-verify, then editing Beacon input must invalidate Verified state immediately
+    beaconFail = false;
+    await els.get('pqInspectBtn').click();
+    assert.equal(els.get('pqEvBadge').dataset.state, 'verified');
+    els.get('pqBeaconIn').value = 'http://127.0.0.1:5053';
+    els.get('pqBeaconIn').fire('input');
+    assert.equal(els.get('pqEvBadge').dataset.state, 'unchecked');
+    assert.equal(els.get('pqReceiveBox').hidden, true);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDoc;
+    globalThis.localStorage = realLs;
+  }
 });

@@ -175,7 +175,7 @@ export function createPqHandlers(withChain) {
     const vault = normalizeAddress(a.vault);
     const profileId = a.profile_id ? normalizeBytes32(a.profile_id) : FIRST_RELEASE_PROFILE_ID;
     const now = Math.floor(Date.now() / 1000);
-    const validFrom = a.valid_from != null ? BigInt(a.valid_from) : BigInt(now);
+    const validFrom = a.valid_from != null ? BigInt(a.valid_from) : BigInt(Math.max(0, now - 30));
     const defaultSpan =
       opKind === OP_KIND.PAY || opKind === OP_KIND.VOID
         ? BigInt(TIMING.ORDINARY_DEFAULT_WINDOW_SEC)
