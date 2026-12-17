@@ -62,6 +62,15 @@ export function deriveProfileId(spec = FIRST_RELEASE_PROFILE_SPEC) {
 export const FIRST_RELEASE_PROFILE_ID = deriveProfileId(FIRST_RELEASE_PROFILE_SPEC);
 
 /**
+ * Deterministic CREATE2 first-release L1 contract pins (DeployPQ.s.sol, Nick's factory, salt = 0,
+ * solc 0.8.30, evm_version = prague, via_ir = true, optimizer_runs = 200, bytecode_hash = none).
+ */
+export const FIRST_RELEASE_VERIFIER_ADDRESS = '0x9f88421d5c60bd27ecc3f57d26bc5e3543e5816c';
+export const FIRST_RELEASE_FACTORY_ADDRESS = '0x725b30b24daf3ad845470f522199ccb4a25481dc';
+export const FIRST_RELEASE_VAULT_CODE_HASH =
+  '0x621152251be890c0bec66d736831f4cdd953ecc49cca7312a7d0b349e35c4f4c';
+
+/**
  * Validate a signed deployment manifest structure against a pre-deployment profile spec.
  */
 export function validateDeploymentManifest(manifest, expectedSpec = FIRST_RELEASE_PROFILE_SPEC) {

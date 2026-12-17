@@ -172,12 +172,17 @@ struct ErrorBody {
     code: String,
 }
 
+struct DaemonState {
+    config: DaemonConfig,
+    keys: SignerKeySet,
+    approver: Arc<dyn ApprovalBoundary>,
+    approval_lock: Mutex<()>,
+    used_correlations: Mutex<HashSet<String>>,
+}
+
 pub struct LoopbackDaemon {
     listener: TcpListener,
-    config: DaemonConfig,
-    keys: Arc<SignerKeySet>,
-    approver: Arc<dyn ApprovalBoundary>,
-    used_correlations: Arc<Mutex<HashSet<String>>>,
+    state: Arc<DaemonState>,
 }
 
 impl LoopbackDaemon {
@@ -191,10 +196,13 @@ impl LoopbackDaemon {
             .map_err(|e| format!("failed to bind {}: {e}", config.bind_addr))?;
         Ok(Self {
             listener,
-            config,
-            keys: Arc::new(keys),
-            approver,
-            used_correlations: Arc::new(Mutex::new(HashSet::new())),
+            state: Arc::new(DaemonState {
+                config,
+                keys,
+                approver,
+                approval_lock: Mutex::new(()),
+                used_correlations: Mutex::new(HashSet::new()),
+            }),
         })
     }
 
@@ -208,25 +216,32 @@ impl LoopbackDaemon {
             .accept()
             .map_err(|e| format!("accept failed: {e}"))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        self.handle_connection(stream);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
+        self.state.handle_connection(stream);
         Ok(())
     }
 
+    /// Non-blocking accept loop: handles each HTTP connection on a dedicated worker thread so
+    /// `/v1/health` and `/v1/inspect` never stall behind an interactive `/v1/sign` approval.
     pub fn serve_forever(&self) -> Result<(), String> {
         for incoming in self.listener.incoming() {
             match incoming {
                 Ok(stream) => {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                    self.handle_connection(stream);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
+                    let state = Arc::clone(&self.state);
+                    std::thread::spawn(move || {
+                        state.handle_connection(stream);
+                    });
                 }
                 Err(e) => return Err(format!("accept error: {e}")),
             }
         }
         Ok(())
     }
+}
 
+impl DaemonState {
     fn handle_connection(&self, mut stream: TcpStream) {
         let req = match read_http_request(&mut stream) {
             Ok(r) => r,
@@ -369,8 +384,12 @@ impl LoopbackDaemon {
             Err(e) => return write_error(stream, 400, origin, e.code, e.message),
         };
 
-        // Explicit human approval boundary
-        if let Err(reason) = self.approver.approve(&req.correlation_id, &summary) {
+        // Explicit human approval boundary (serialized so concurrent /v1/sign requests don't interleave TTY prompts)
+        let approval_result = {
+            let _guard = self.approval_lock.lock().unwrap();
+            self.approver.approve(&req.correlation_id, &summary)
+        };
+        if let Err(reason) = approval_result {
             return write_error(stream, 403, origin, "USER_REJECTED", reason);
         }
 
@@ -758,8 +777,9 @@ fn write_cors_preflight(stream: &mut TcpStream, origin: Option<&str>) {
     let mut resp = String::from("HTTP/1.1 204 No Content\r\n");
     if let Some(o) = origin {
         resp.push_str(&format!("Access-Control-Allow-Origin: {o}\r\n"));
-        resp.push_str("Vary: Origin\r\n");
+        resp.push_str("Vary: Origin, Access-Control-Request-Private-Network\r\n");
     }
+    resp.push_str("Access-Control-Allow-Private-Network: true\r\n");
     resp.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
     resp.push_str("Access-Control-Allow-Headers: Authorization, Content-Type\r\n");
     resp.push_str("Access-Control-Max-Age: 300\r\n");
@@ -799,6 +819,7 @@ fn write_json_response<T: Serialize>(
     );
     if let Some(o) = origin {
         head.push_str(&format!("Access-Control-Allow-Origin: {o}\r\n"));
+        head.push_str("Access-Control-Allow-Private-Network: true\r\n");
         head.push_str("Vary: Origin\r\n");
     }
     head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", payload.len()));
@@ -1114,6 +1135,131 @@ mod tests {
         assert_eq!(st, 200);
         let ver_resp: VerifyResponse = serde_json::from_str(&body).unwrap();
         assert!(ver_resp.valid);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn pna_cors_preflight_and_rotate_start_recovery_daemon_signing() {
+        let daily = keygen_from_seed(&[0x11u8; 48]);
+        let rec = keygen_from_seed(&[0x22u8; 48]);
+        let new_daily = keygen_from_seed(&[0x33u8; 48]);
+        let new_rec = keygen_from_seed(&[0x44u8; 48]);
+        let token = SessionToken::generate().unwrap();
+        let token_str = token.expose_for_session_setup().to_string();
+        let origin = "https://0x6d5aefb40ea3c0ed10895f0b861afeb72d6077dc.1.w3link.io";
+
+        let cfg = DaemonConfig::localhost(0, vec![origin.to_string()], token);
+        let keys = SignerKeySet {
+            daily: Some(daily.clone()),
+            recovery: Some(rec.clone()),
+            new_daily: Some(new_daily.clone()),
+            new_recovery: Some(new_rec.clone()),
+        };
+        let daemon = LoopbackDaemon::bind(
+            cfg,
+            keys,
+            Arc::new(TestApprover {
+                allow: true,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )
+        .unwrap();
+        let addr = daemon.local_addr();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                daemon.handle_one().unwrap();
+            }
+        });
+
+        // 1. OPTIONS preflight returns Access-Control-Allow-Private-Network: true for HTTPS gateways
+        let (st, headers, _) = send_raw_http(
+            addr,
+            &format!(
+                "OPTIONS /v1/sign HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAccess-Control-Request-Private-Network: true\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 204);
+        assert!(
+            headers.to_ascii_lowercase().contains("access-control-allow-private-network: true"),
+            "missing PNA header in preflight: {headers}"
+        );
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+
+        // 2. ROTATE (BOTH) produces 4 valid signatures (daily, recovery, new_daily possession, new_recovery possession)
+        let rot_op = Operation {
+            chain_id: 1,
+            vault: [0x55u8; 20],
+            profile_id: derive_first_release_profile_id(),
+            key_epoch: 0,
+            sequence: 0,
+            valid_from: now - 10,
+            valid_until: now + 3600,
+            body: OperationBody::Rotate {
+                change_mask: pq_core::codec::ChangeMask::Both,
+                new_daily_pk: *new_daily.pk.as_bytes(),
+                new_recovery_pk: *new_rec.pk.as_bytes(),
+            },
+        };
+        let rot_req = SignRequest {
+            correlation_id: "rot-1".to_string(),
+            expires_at: now + 60,
+            intent: UnsignedIntent {
+                version: PROTOCOL_VERSION.to_string(),
+                operation_id: None,
+                op_hex: bytes_to_hex(&encode_operation(&rot_op).unwrap()),
+                created_at: now,
+            },
+        };
+        let rot_json = serde_json::to_string(&rot_req).unwrap();
+        let (st, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/sign HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAuthorization: Bearer {token_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rot_json}",
+                rot_json.len()
+            ),
+        );
+        assert_eq!(st, 200, "ROTATE failed: {body}");
+        let rot_resp: SignResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(rot_resp.envelope.signatures.len(), 4);
+
+        // 3. START_RECOVERY produces 3 valid signatures (recovery, new_daily possession, new_recovery possession)
+        let sr_op = Operation {
+            chain_id: 1,
+            vault: [0x55u8; 20],
+            profile_id: derive_first_release_profile_id(),
+            key_epoch: 0,
+            sequence: 0,
+            valid_from: now - 10,
+            valid_until: now + 3600,
+            body: OperationBody::StartRecovery {
+                new_daily_pk: *new_daily.pk.as_bytes(),
+                new_recovery_pk: *new_rec.pk.as_bytes(),
+            },
+        };
+        let sr_req = SignRequest {
+            correlation_id: "sr-1".to_string(),
+            expires_at: now + 60,
+            intent: UnsignedIntent {
+                version: PROTOCOL_VERSION.to_string(),
+                operation_id: None,
+                op_hex: bytes_to_hex(&encode_operation(&sr_op).unwrap()),
+                created_at: now,
+            },
+        };
+        let sr_json = serde_json::to_string(&sr_req).unwrap();
+        let (st, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/sign HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAuthorization: Bearer {token_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sr_json}",
+                sr_json.len()
+            ),
+        );
+        assert_eq!(st, 200, "START_RECOVERY failed: {body}");
+        let sr_resp: SignResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(sr_resp.envelope.signatures.len(), 3);
 
         handle.join().unwrap();
     }

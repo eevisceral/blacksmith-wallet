@@ -16,7 +16,7 @@ import {
   requiredPrefund,
 } from './kernel.mjs';
 import { feesFromBlock, opGas, outerHandleOpsGas } from './gas.mjs';
-import { executionRevert, jrpc } from './rpc.mjs';
+import { executionRevert, getRpcAlts, jrpc } from './rpc.mjs';
 import { $, esc, fmtAmt, hex, short, word } from './util.mjs';
 import { readAccount } from './account.mjs';
 import {
@@ -36,12 +36,18 @@ import {
   normalizeBytes32,
 } from '../pq-protocol/codec.mjs';
 import {
+  decodeAddressReturn,
   encodeCreateVaultCall,
   encodeEnvelopeCall,
   encodeExpireRecoveryCall,
   encodeFinalizeRecoveryCall,
+  encodePredictVaultCall,
 } from '../pq-protocol/abi.mjs';
-import { FIRST_RELEASE_PROFILE_ID } from '../pq-protocol/manifest.mjs';
+import {
+  FIRST_RELEASE_FACTORY_ADDRESS,
+  FIRST_RELEASE_PROFILE_ID,
+  FIRST_RELEASE_VAULT_CODE_HASH,
+} from '../pq-protocol/manifest.mjs';
 import {
   EVIDENCE_STATE,
   checkGasBounds,
@@ -469,14 +475,22 @@ function renderVaultInfo(info) {
   renderJournal(info.vault);
 }
 
+function corroborationCallers() {
+  if (ctx.isExclusiveRpc()) return [];
+  return getRpcAlts()
+    .slice(0, 2)
+    .map((url) => (method, params) => jrpc(url, method, params));
+}
+
 async function inspectAndPersist(rawVault) {
   const gen = ++inspectGen;
   await ensureExclusiveReady();
   const prefs = loadPqPrefs();
   const info = await inspectVaultAtPinnedBlock(rpcCall, rawVault, {
-    expectedCodeHash: prefs.expectedCodeHash || null,
+    expectedCodeHash: prefs.expectedCodeHash || FIRST_RELEASE_VAULT_CODE_HASH,
     priorFinalized: prefs.priorFinalized || null,
     beaconUrl: prefs.beaconUrl || null,
+    corroborationRpcCalls: corroborationCallers(),
     exclusiveRpc: ctx.isExclusiveRpc(),
   });
   if (gen !== inspectGen || ctx.getChainId() !== 1) return info;
@@ -710,11 +724,29 @@ async function ensureVerifiedEvidence(vaultAddr) {
   }
   await ensureExclusiveReady();
   const prefs = loadPqPrefs();
-  const [chainHex, latestBlock, finalizedBlock] = await Promise.all([
+  const [chainHex, latestBlock, finalizedBlock, genesisBlock] = await Promise.all([
     rpcCall('eth_chainId', []),
     rpcCall('eth_getBlockByNumber', ['latest', false]).catch(() => null),
     rpcCall('eth_getBlockByNumber', ['finalized', false]).catch(() => null),
+    rpcCall('eth_getBlockByNumber', ['0x0', false]).catch(() => null),
   ]);
+  const corrobCallers = corroborationCallers();
+  const corroborationFinalized = corrobCallers.length
+    ? await Promise.all(
+        corrobCallers.map(async (fn) => {
+          try {
+            const [fin, gen] = await Promise.all([
+              fn('eth_getBlockByNumber', ['finalized', false]),
+              fn('eth_getBlockByNumber', ['0x0', false]).catch(() => null),
+            ]);
+            if (!fin || typeof fin !== 'object') return { error: 'finalized block unavailable' };
+            return { number: fin.number, hash: fin.hash, genesisHash: gen?.hash || null };
+          } catch (e) {
+            return { error: e?.message || 'rpc failed' };
+          }
+        })
+      )
+    : [];
   const consensusCheckpoint = prefs.beaconUrl ? await fetchFinalizedCheckpoint(prefs.beaconUrl) : null;
   let checkpointBlock = null;
   if (consensusCheckpoint) {
@@ -727,6 +759,9 @@ async function ensureVerifiedEvidence(vaultAddr) {
     chainId: chainHex,
     latestBlock,
     finalizedBlock,
+    genesisHash: genesisBlock?.hash || null,
+    expectedCodeHash: prefs.expectedCodeHash || FIRST_RELEASE_VAULT_CODE_HASH,
+    corroborationFinalized,
     priorFinalized: prefs.priorFinalized || null,
     consensusCheckpoint,
     checkpointBlock,
@@ -833,15 +868,39 @@ async function submitPermissionlessRecovery(mode) {
   waitForReceiptAndRefresh(vault, txHash, meta).catch(() => {});
 }
 
+async function predictNewVault() {
+  if (ctx.getChainId() !== 1) throw new Error('PQ Vault deployment requires Ethereum L1.');
+  const factory = normalizeAddress(val('pqFactoryIn'));
+  const dailyPk = normalizeBytes32(val('pqDeployDailyIn'));
+  const recoveryPk = normalizeBytes32(val('pqDeployRecoveryIn'));
+  const salt = normalizeBytes32(val('pqDeploySaltIn'));
+  if (dailyPk === recoveryPk) throw new Error('Initial daily and recovery public keys must differ.');
+  await ensureExclusiveReady();
+  const data = encodePredictVaultCall(dailyPk, recoveryPk, salt);
+  const raw = await rpcCall('eth_call', [{ to: factory, data }, 'latest']);
+  const predicted = decodeAddressReturn(raw);
+  const out = $('pqDeployPredict');
+  if (out) {
+    out.hidden = false;
+    out.textContent = `Predicted CREATE2 vault address: ${predicted}`;
+  }
+  return predicted;
+}
+
 async function deployNewVault() {
   const factory = normalizeAddress(val('pqFactoryIn'));
   savePqPrefs({ factory });
-  const calldata = encodeCreateVaultCall(
-    normalizeBytes32(val('pqDeployDailyIn')),
-    normalizeBytes32(val('pqDeployRecoveryIn')),
-    normalizeBytes32(val('pqDeploySaltIn'))
-  );
-  await submitOuterTx(factory, calldata, null, null);
+  const dailyPk = normalizeBytes32(val('pqDeployDailyIn'));
+  const recoveryPk = normalizeBytes32(val('pqDeployRecoveryIn'));
+  const salt = normalizeBytes32(val('pqDeploySaltIn'));
+  const predicted = await predictNewVault().catch(() => null);
+  const calldata = encodeCreateVaultCall(dailyPk, recoveryPk, salt);
+  const txHash = await submitOuterTx(factory, calldata, null, null);
+  if (predicted && $('pqVaultIn')) {
+    $('pqVaultIn').value = predicted;
+    savePqPrefs({ vault: predicted });
+    waitForReceiptAndRefresh(predicted, txHash, null).catch(() => {});
+  }
 }
 
 async function planMigration() {
@@ -1003,7 +1062,7 @@ export function initPqUi(api) {
   ctx = api;
   const prefs = loadPqPrefs();
   if ($('pqVaultIn')) $('pqVaultIn').value = prefs.vault || '';
-  if ($('pqFactoryIn')) $('pqFactoryIn').value = prefs.factory || '';
+  if ($('pqFactoryIn')) $('pqFactoryIn').value = prefs.factory || FIRST_RELEASE_FACTORY_ADDRESS;
   if ($('pqCodeHashIn')) $('pqCodeHashIn').value = prefs.expectedCodeHash || '';
   if ($('pqBeaconIn')) $('pqBeaconIn').value = prefs.beaconUrl || '';
   if ($('pqSignerUrl')) $('pqSignerUrl').value = prefs.signerUrl || DEFAULT_SIGNER_URL;
@@ -1154,6 +1213,22 @@ export function initPqUi(api) {
   bindAsync('pqSubmitBtn', submitSignedEnvelope, 'Submit failed.');
   bindAsync('pqFinalizeBtn', () => submitPermissionlessRecovery('finalize'), 'Finalize failed.');
   bindAsync('pqExpireBtn', () => submitPermissionlessRecovery('expire'), 'Expire failed.');
+  if ($('pqPredictBtn')) bindAsync('pqPredictBtn', predictNewVault, 'Address prediction failed.');
+  for (const id of ['pqFactoryIn', 'pqDeployDailyIn', 'pqDeployRecoveryIn', 'pqDeploySaltIn']) {
+    const el = $(id);
+    if (el) {
+      el.addEventListener('change', () => {
+        if (
+          isAddress(val('pqFactoryIn')) &&
+          /^0x[0-9a-fA-F]{64}$/.test(val('pqDeployDailyIn')) &&
+          /^0x[0-9a-fA-F]{64}$/.test(val('pqDeployRecoveryIn')) &&
+          /^0x[0-9a-fA-F]{64}$/.test(val('pqDeploySaltIn'))
+        ) {
+          predictNewVault().catch(() => {});
+        }
+      });
+    }
+  }
   bindAsync('pqDeployBtn', deployNewVault, 'Deploy failed.');
   bindAsync('pqMigPlanBtn', planMigration, 'Migration plan failed.');
   bindAsync('pqMigRun', executeNextMigrationStep, 'Migration step failed.');

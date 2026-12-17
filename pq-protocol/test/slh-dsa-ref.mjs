@@ -396,24 +396,18 @@ export function slhVerifyExternal(msg, sig, pk, ctx = new Uint8Array(0)) {
 }
 
 /**
- * Pure external FIPS 205 deterministic sign (empty context by default).
+ * Internal FIPS 205 sign (Algorithm 19: slh_sign_internal).
+ * Deterministic when optRand is null (uses pkSeed); hedged when 16-byte optRand is provided.
  */
-export function slhSignExternal(msg, sk, ctx = new Uint8Array(0)) {
+export function slhSignInternal(msgPrime, sk, optRand = null) {
   if (sk.length !== 64) throw new Error('sk must be 64 bytes');
-  if (ctx.length > 255) throw new Error('ctx too long');
+  if (optRand !== null && optRand.length !== N) throw new Error('optRand must be 16 bytes');
   const skSeed = sk.subarray(0, 16);
   const skPrf = sk.subarray(16, 32);
   const pkSeed = sk.subarray(32, 48);
   const pkRoot = sk.subarray(48, 64);
 
-  const msgPrime = new Uint8Array(2 + ctx.length + msg.length);
-  msgPrime[0] = 0x00;
-  msgPrime[1] = ctx.length;
-  msgPrime.set(ctx, 2);
-  msgPrime.set(msg, 2 + ctx.length);
-
-  // Deterministic mode: optRand = pkSeed
-  const r = prfMsg(skPrf, pkSeed, msgPrime);
+  const r = prfMsg(skPrf, optRand ?? pkSeed, msgPrime);
   const digest = hMsg(r, pkSeed, pkRoot, msgPrime);
   const md = digest.subarray(0, 21);
   let idxTree = 0n;
@@ -438,4 +432,17 @@ export function slhSignExternal(msg, sk, ctx = new Uint8Array(0)) {
     idxTree >>= 9n;
   }
   return sig;
+}
+
+/**
+ * Pure external FIPS 205 sign (empty context by default; deterministic unless optRand is provided).
+ */
+export function slhSignExternal(msg, sk, ctx = new Uint8Array(0), optRand = null) {
+  if (ctx.length > 255) throw new Error('ctx too long');
+  const msgPrime = new Uint8Array(2 + ctx.length + msg.length);
+  msgPrime[0] = 0x00;
+  msgPrime[1] = ctx.length;
+  msgPrime.set(ctx, 2);
+  msgPrime.set(msg, 2 + ctx.length);
+  return slhSignInternal(msgPrime, sk, optRand);
 }

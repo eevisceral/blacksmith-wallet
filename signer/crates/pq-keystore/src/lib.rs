@@ -17,6 +17,7 @@ use pq_core::codec::{bytes_to_hex, compute_key_fingerprint, hex_to_bytes, hex_to
 use pq_core::constants::{PK_LEN, PROTOCOL_VERSION, SEED_LEN, SK_LEN};
 use pq_core::slh_dsa::{keygen_from_seed, Keypair, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const KEYSTORE_FORMAT_VERSION: u32 = 1;
@@ -167,6 +168,152 @@ pub struct VaultKeyBundle {
 
 fn fill_random(buf: &mut [u8]) -> Result<(), KeystoreError> {
     getrandom::getrandom(buf).map_err(|e| KeystoreError::EntropyFailure(e.to_string()))
+}
+
+/// Zeroizing wrapper for a deterministic paper-backupable recovery string (redacted in Debug).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PaperSeedBackup(String);
+
+impl std::fmt::Debug for PaperSeedBackup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PaperSeedBackup([REDACTED])")
+    }
+}
+
+impl PaperSeedBackup {
+    pub fn expose_for_paper_backup(&self) -> &str {
+        &self.0
+    }
+}
+
+fn format_grouped_hex(prefix: &str, bytes: &[u8]) -> String {
+    let hex_str = hex::encode(bytes);
+    let mut out = String::with_capacity(prefix.len() + 1 + hex_str.len() + hex_str.len() / 4);
+    out.push_str(prefix);
+    for (i, chunk) in hex_str.as_bytes().chunks(4).enumerate() {
+        out.push('-');
+        let _ = i;
+        out.push_str(std::str::from_utf8(chunk).expect("ascii hex"));
+    }
+    out
+}
+
+fn parse_grouped_hex(input: &str, expected_prefix: &str, expected_len: usize) -> Result<Vec<u8>, KeystoreError> {
+    let trimmed = input.trim().to_ascii_lowercase();
+    let body = trimmed
+        .strip_prefix(expected_prefix)
+        .unwrap_or(&trimmed);
+    let cleaned: String = body
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
+        .collect();
+    if cleaned.len() != expected_len * 2 {
+        return Err(KeystoreError::InvalidFormat(format!(
+            "backup string must decode to {expected_len} bytes ({} hex chars), got {} chars",
+            expected_len * 2,
+            cleaned.len()
+        )));
+    }
+    hex::decode(&cleaned).map_err(|e| KeystoreError::InvalidFormat(format!("invalid hex in backup: {e}")))
+}
+
+fn checksum2(domain: &[u8], payload: &[u8]) -> [u8; 2] {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(payload);
+    let d = h.finalize();
+    [d[0], d[1]]
+}
+
+/// Export a deterministic, checksummed paper backup string for any SLH-DSA-SHA2-128s keypair.
+/// Format: `bkv1-<25 groups of 4 hex chars>` encoding the 48-byte seed + 2-byte SHA-256 checksum.
+pub fn export_seed_backup(keypair: &Keypair) -> PaperSeedBackup {
+    let mut buf = [0u8; SEED_LEN + 2];
+    buf[..SEED_LEN].copy_from_slice(&keypair.sk.as_bytes()[..SEED_LEN]);
+    let csum = checksum2(b"BKVLT001:SEED", &buf[..SEED_LEN]);
+    buf[SEED_LEN..].copy_from_slice(&csum);
+    let formatted = format_grouped_hex("bkv1", &buf);
+    buf.zeroize();
+    PaperSeedBackup(formatted)
+}
+
+/// Restore the exact SLH-DSA-SHA2-128s keypair from a `bkv1-...` paper backup string.
+/// Rejects any single-character typo via the 16-bit SHA-256 checksum.
+pub fn restore_keypair_from_seed_backup(backup: &str) -> Result<Keypair, KeystoreError> {
+    let mut raw = parse_grouped_hex(backup, "bkv1", SEED_LEN + 2)?;
+    let expected = checksum2(b"BKVLT001:SEED", &raw[..SEED_LEN]);
+    if raw[SEED_LEN..] != expected {
+        raw.zeroize();
+        return Err(KeystoreError::InvalidFormat(
+            "paper seed backup checksum mismatch (check for typos)".into(),
+        ));
+    }
+    let mut seed = [0u8; SEED_LEN];
+    seed.copy_from_slice(&raw[..SEED_LEN]);
+    raw.zeroize();
+    let kp = keygen_from_seed(&seed);
+    seed.zeroize();
+    Ok(kp)
+}
+
+/// Generate a 256-bit checksummed master vault backup phrase (`bkv1m-...`) that deterministically
+/// derives independent Daily and Recovery SLH-DSA-SHA2-128s keys.
+pub fn generate_master_recovery_phrase() -> Result<PaperSeedBackup, KeystoreError> {
+    let mut buf = [0u8; 34];
+    fill_random(&mut buf[..32])?;
+    let csum = checksum2(b"BKVLT001:MASTER", &buf[..32]);
+    buf[32..].copy_from_slice(&csum);
+    let formatted = format_grouped_hex("bkv1m", &buf);
+    buf.zeroize();
+    Ok(PaperSeedBackup(formatted))
+}
+
+fn expand_master_seed(master32: &[u8; 32], role_tag: &[u8]) -> [u8; SEED_LEN] {
+    let mut out = [0u8; SEED_LEN];
+    for block in 0u8..2u8 {
+        let mut h = Sha256::new();
+        h.update(b"BKVLT001:DERIVE:");
+        h.update(role_tag);
+        h.update([block]);
+        h.update(master32);
+        let d = h.finalize();
+        if block == 0 {
+            out[0..32].copy_from_slice(&d);
+        } else {
+            out[32..48].copy_from_slice(&d[0..16]);
+        }
+    }
+    out
+}
+
+/// Deterministically derive an independent Daily + Recovery vault key bundle from a `bkv1m-...`
+/// master recovery phrase.
+pub fn derive_vault_bundle_from_master_phrase(phrase: &str) -> Result<VaultKeyBundle, KeystoreError> {
+    let mut raw = parse_grouped_hex(phrase, "bkv1m", 34)?;
+    let expected = checksum2(b"BKVLT001:MASTER", &raw[..32]);
+    if raw[32..] != expected {
+        raw.zeroize();
+        return Err(KeystoreError::InvalidFormat(
+            "master recovery phrase checksum mismatch (check for typos)".into(),
+        ));
+    }
+    let mut master = [0u8; 32];
+    master.copy_from_slice(&raw[..32]);
+    raw.zeroize();
+
+    let mut daily_seed = expand_master_seed(&master, b"DAILY");
+    let mut recovery_seed = expand_master_seed(&master, b"RECOVERY");
+    master.zeroize();
+
+    let daily = keygen_from_seed(&daily_seed);
+    let recovery = keygen_from_seed(&recovery_seed);
+    daily_seed.zeroize();
+    recovery_seed.zeroize();
+
+    if daily.pk == recovery.pk {
+        return Err(KeystoreError::DuplicateVaultKeys);
+    }
+    Ok(VaultKeyBundle { daily, recovery })
 }
 
 /// Generate a single SLH-DSA-SHA2-128s keypair from OS CSPRNG.
@@ -513,5 +660,51 @@ mod tests {
             Err(KeystoreError::InsecurePermissions(_))
         ));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn paper_seed_backup_round_trip_and_checksum_rejection() {
+        let kp = generate_keypair().unwrap();
+        let backup = export_seed_backup(&kp);
+        let text = backup.expose_for_paper_backup();
+        assert!(text.starts_with("bkv1-"));
+        assert!(format!("{backup:?}").contains("REDACTED"));
+
+        // Exact round-trip with whitespace and uppercase variations
+        let restored = restore_keypair_from_seed_backup(&text.to_ascii_uppercase().replace('-', " ")).unwrap();
+        assert_eq!(restored.pk, kp.pk);
+        assert_eq!(restored.sk.as_bytes(), kp.sk.as_bytes());
+
+        // Single-character typo must fail SHA-256 checksum
+        let mut chars: Vec<char> = text.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == '0' { '1' } else { '0' };
+        let bad: String = chars.into_iter().collect();
+        assert!(matches!(
+            restore_keypair_from_seed_backup(&bad),
+            Err(KeystoreError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn master_recovery_phrase_deterministically_derives_distinct_vault_keys() {
+        let phrase = generate_master_recovery_phrase().unwrap();
+        let text = phrase.expose_for_paper_backup();
+        assert!(text.starts_with("bkv1m-"));
+
+        let b1 = derive_vault_bundle_from_master_phrase(text).unwrap();
+        let b2 = derive_vault_bundle_from_master_phrase(text).unwrap();
+        assert_ne!(b1.daily.pk, b1.recovery.pk);
+        assert_eq!(b1.daily.pk, b2.daily.pk);
+        assert_eq!(b1.recovery.pk, b2.recovery.pk);
+        assert_eq!(b1.daily.sk.as_bytes(), b2.daily.sk.as_bytes());
+        assert_eq!(b1.recovery.sk.as_bytes(), b2.recovery.sk.as_bytes());
+
+        // Checksum tamper rejection
+        let mut chars: Vec<char> = text.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'a' { 'b' } else { 'a' };
+        let bad: String = chars.into_iter().collect();
+        assert!(derive_vault_bundle_from_master_phrase(&bad).is_err());
     }
 }

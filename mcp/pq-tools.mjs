@@ -5,7 +5,7 @@
  * selects, or signs with PQ daily or recovery keys.
  */
 
-import { parseAmt } from '../onchain-ui/kernel.mjs';
+import { CHAINS, parseAmt } from '../onchain-ui/kernel.mjs';
 import { fmtAmt } from '../onchain-ui/util.mjs';
 import { jrpc } from '../onchain-ui/rpc.mjs';
 import { feesFromBlock } from '../onchain-ui/gas.mjs';
@@ -31,7 +31,7 @@ import {
   computeEip7623Floor,
   encodeEnvelopeCall,
 } from '../pq-protocol/abi.mjs';
-import { FIRST_RELEASE_PROFILE_ID } from '../pq-protocol/manifest.mjs';
+import { FIRST_RELEASE_PROFILE_ID, FIRST_RELEASE_VAULT_CODE_HASH } from '../pq-protocol/manifest.mjs';
 import { validateSignedEnvelope, validateUnsignedIntent } from '../pq-protocol/journal.mjs';
 import {
   EVIDENCE_STATE,
@@ -116,6 +116,18 @@ function requiredAuthorityLabel(decoded) {
   }
 }
 
+function buildCorroborationCallers(s, explicitRpcs) {
+  if (Array.isArray(explicitRpcs) && explicitRpcs.length > 0) {
+    return explicitRpcs
+      .map((u) => String(u || '').trim())
+      .filter((u) => u && u !== s.url)
+      .map((u) => (method, params) => jrpc(u, method, params));
+  }
+  if (s.custom) return [];
+  const publicAlts = (CHAINS[1]?.rpcs || []).filter((u) => u && u !== s.url).slice(0, 2);
+  return publicAlts.map((u) => (method, params) => jrpc(u, method, params));
+}
+
 export function createPqHandlers(withChain) {
   async function pqInspectVault(a) {
     rejectPqSecrets(a);
@@ -123,7 +135,10 @@ export function createPqHandlers(withChain) {
     return withChain(1, a, async (s) => {
       const rpcCall = (method, params) => jrpc(s.url, method, params);
       const info = await inspectVaultAtPinnedBlock(rpcCall, vault, {
-        expectedCodeHash: a.expected_code_hash || null,
+        expectedCodeHash:
+          a.expected_code_hash !== undefined ? a.expected_code_hash : FIRST_RELEASE_VAULT_CODE_HASH,
+        beaconUrl: a.beacon_url || null,
+        corroborationRpcCalls: buildCorroborationCallers(s, a.corroboration_rpcs),
         allowCustomProfile: a.allow_custom_profile === true,
         exclusiveRpc: s.custom,
       });
@@ -322,7 +337,10 @@ export function createPqHandlers(withChain) {
     const env = validateSignedEnvelope(parseJsonOrObj(rawEnvelope, 'envelope'));
     const rpcCall = (method, params) => jrpc(s.url, method, params);
     const info = await inspectVaultAtPinnedBlock(rpcCall, env.decoded.vault, {
-      expectedCodeHash: opts.expectedCodeHash || null,
+      expectedCodeHash:
+        opts.expectedCodeHash !== undefined ? opts.expectedCodeHash : FIRST_RELEASE_VAULT_CODE_HASH,
+      beaconUrl: opts.beaconUrl || null,
+      corroborationRpcCalls: buildCorroborationCallers(s, opts.corroborationRpcs),
       allowCustomProfile: opts.allowCustomProfile === true,
       exclusiveRpc: s.custom,
     });
@@ -363,7 +381,9 @@ export function createPqHandlers(withChain) {
     return withChain(1, a, async (s) => {
       const sim = await simulateChecked(s, a.envelope, {
         from: a.from || null,
-        expectedCodeHash: a.expected_code_hash || null,
+        expectedCodeHash: a.expected_code_hash,
+        beaconUrl: a.beacon_url || null,
+        corroborationRpcs: a.corroboration_rpcs,
         allowCustomProfile: a.allow_custom_profile === true,
       });
       markDryRun(sim.env.operationId);
@@ -385,7 +405,9 @@ export function createPqHandlers(withChain) {
     const live = a.live === true;
     return withChain(1, a, async (s) => {
       const sim = await simulateChecked(s, a.envelope, {
-        expectedCodeHash: a.expected_code_hash || null,
+        expectedCodeHash: a.expected_code_hash,
+        beaconUrl: a.beacon_url || null,
+        corroborationRpcs: a.corroboration_rpcs,
         allowCustomProfile: a.allow_custom_profile === true,
       });
 

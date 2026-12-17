@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { KERNEL_IMPL, KERNEL_IMPL_V21 } from '../kernel.mjs';
-import { EVIDENCE_STATE } from '../../pq-protocol/evidence.mjs';
+import { ETHEREUM_L1_GENESIS_HASH, EVIDENCE_STATE } from '../../pq-protocol/evidence.mjs';
+import { keccak256 } from '../keccak.mjs';
 import { PROTOCOL_VERSION, SIZES } from '../../pq-protocol/constants.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
 import {
@@ -314,7 +315,7 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     'pqSignerUrl', 'pqSignerUrlErr', 'pqHandoffBtn', 'pqSignerToken',
     'pqImportFile', 'pqSignedIn', 'pqSubmitBtn', 'pqJournal',
     'pqMigTest', 'pqMigPlanBtn', 'pqMigRun', 'pqMigReset', 'pqMigOut',
-    'pqFactoryIn', 'pqDeployDailyIn', 'pqDeployRecoveryIn', 'pqDeploySaltIn', 'pqDeployBtn',
+    'pqFactoryIn', 'pqDeployDailyIn', 'pqDeployRecoveryIn', 'pqDeploySaltIn', 'pqDeployPredict', 'pqPredictBtn', 'pqDeployBtn',
   ];
   const els = new Map(ids.map((id) => [id, new El(id)]));
   els.get('pqOpKind').value = 'ROTATE';
@@ -354,7 +355,9 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     if (req.method === 'eth_chainId') result = '0x1';
     else if (req.method === 'eth_getBlockByNumber') {
       const tag = req.params[0];
-      result = tag === 'latest'
+      result = tag === '0x0'
+        ? { number: '0x0', hash: ETHEREUM_L1_GENESIS_HASH }
+        : tag === 'latest'
         ? { number: '0x64', hash: '0x' + 'bb'.repeat(32), timestamp: '0x' + blockTs.toString(16), stateRoot: '0x' + '12'.repeat(32) }
         : { number: '0x5a', hash: '0x' + 'aa'.repeat(32), timestamp: '0x' + (blockTs - 20).toString(16), stateRoot: '0x' + '12'.repeat(32) };
     } else if (req.method === 'eth_getCode') result = '0x60016001';
@@ -369,6 +372,7 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
         result = '0x' + pad32('ab'.repeat(32)) + pad32('3'.repeat(64)) + pad32('4'.repeat(64)) + pad32('0') + pad32((blockTs - 100).toString(16)) + pad32(elig.toString(16)) + pad32(exp.toString(16)) + pad32('1');
       } else if (data === VAULT_SELECTORS.verifier) result = '0x' + pad32(LEGACY_AA.slice(2));
       else if (data === VAULT_SELECTORS.profileId) result = FIRST_RELEASE_PROFILE_ID;
+      else if (data && data.startsWith('0x')) result = '0x' + pad32(DEST_VAULT.slice(2));
     }
     const payload = JSON.stringify({ jsonrpc: '2.0', id: req.id, result });
     return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
@@ -387,6 +391,12 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
 
     els.get('pqVaultIn').value = DEST_VAULT;
     els.get('pqBeaconIn').value = 'http://127.0.0.1:5052';
+    // With default pinned FIRST_RELEASE_VAULT_CODE_HASH, mock 0x60016001 bytecode must fail closed as Disputed
+    await els.get('pqInspectBtn').click();
+    assert.equal(els.get('pqEvBadge').dataset.state, 'disputed');
+
+    // Setting expectedCodeHash to the mock bytecode hash yields Verified
+    els.get('pqCodeHashIn').value = keccak256(hexToBytes('0x60016001'));
     await els.get('pqInspectBtn').click();
     assert.equal(els.get('pqEvBadge').dataset.state, 'verified');
     assert.equal(els.get('pqEvBadge').textContent, 'Verified');
@@ -396,6 +406,14 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     assert.equal(els.get('pqReceiveBox').hidden, true, 'Receive details stay collapsed until toggled');
     await els.get('pqReceiveToggle').click();
     assert.equal(els.get('pqReceiveBox').hidden, false, 'clicking Receive opens verified receive details');
+    // CREATE2 vault address prediction displays predicted address before deploying
+    els.get('pqDeployDailyIn').value = '0x' + '11'.repeat(32);
+    els.get('pqDeployRecoveryIn').value = '0x' + '22'.repeat(32);
+    els.get('pqDeploySaltIn').value = '0x' + '00'.repeat(32);
+    await els.get('pqPredictBtn').click();
+    assert.equal(els.get('pqDeployPredict').hidden, false);
+    assert.match(els.get('pqDeployPredict').textContent, new RegExp(DEST_VAULT, 'i'));
+
     // Waiting phase: both finalize and expire disabled
     assert.equal(els.get('pqFinalizeBtn').disabled, true);
     assert.equal(els.get('pqExpireBtn').disabled, true);

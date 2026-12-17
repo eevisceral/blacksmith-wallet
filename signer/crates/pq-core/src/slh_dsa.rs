@@ -98,6 +98,7 @@ impl std::fmt::Debug for Keypair {
 pub enum CryptoError {
     InvalidContextLength,
     SelfVerificationFailed,
+    RngFailed,
 }
 
 impl std::fmt::Display for CryptoError {
@@ -107,6 +108,7 @@ impl std::fmt::Display for CryptoError {
             Self::SelfVerificationFailed => {
                 f.write_str("verify-before-export failed: generated signature did not verify")
             }
+            Self::RngFailed => f.write_str("OS CSPRNG failed while generating hedged opt_rand"),
         }
     }
 }
@@ -210,9 +212,10 @@ fn wots_pk_gen(sk_seed: &[u8; N], pk_seed: &[u8; N], layer: u8, tree: u64, key_p
     let mut tmp = [0u8; LEN * N];
     for i in 0..LEN {
         set_u32(&mut sk_adrs, 14, i as u32);
-        let sk = prf(pk_seed, sk_seed, &sk_adrs);
+        let mut sk = prf(pk_seed, sk_seed, &sk_adrs);
         set_u32(&mut hash_adrs, 14, i as u32);
         let pk_part = chain(&sk, 0, W - 1, pk_seed, &mut hash_adrs);
+        sk.zeroize();
         tmp[i * N..(i + 1) * N].copy_from_slice(&pk_part);
     }
     let pk_adrs = make_adrs(layer, tree, ADRS_WOTS_PK, key_pair, 0, 0);
@@ -233,9 +236,10 @@ fn wots_sign(
     let mut sig = [0u8; LEN * N];
     for i in 0..LEN {
         set_u32(&mut sk_adrs, 14, i as u32);
-        let sk = prf(pk_seed, sk_seed, &sk_adrs);
+        let mut sk = prf(pk_seed, sk_seed, &sk_adrs);
         set_u32(&mut hash_adrs, 14, i as u32);
         let part = chain(&sk, 0, digits[i] as usize, pk_seed, &mut hash_adrs);
+        sk.zeroize();
         sig[i * N..(i + 1) * N].copy_from_slice(&part);
     }
     sig
@@ -389,16 +393,19 @@ fn fors_sign_and_pk(
         let mut target_sk = [0u8; N];
         for l in 0..tree_leaves {
             set_u32(&mut prf_adrs, 18, offset_base + l as u32);
-            let sk = prf(pk_seed, sk_seed, &prf_adrs);
+            let mut sk = prf(pk_seed, sk_seed, &prf_adrs);
             if l == target {
                 target_sk = sk;
             }
             set_u32(&mut leaf_adrs, 18, offset_base + l as u32);
-            level.push(f_hash(pk_seed, &leaf_adrs, &sk));
+            let leaf = f_hash(pk_seed, &leaf_adrs, &sk);
+            sk.zeroize();
+            level.push(leaf);
         }
 
         let base_off = i * (1 + A) * N;
         sig_fors[base_off..base_off + N].copy_from_slice(&target_sk);
+        target_sk.zeroize();
 
         let mut cur_idx = target;
         let mut pair = [0u8; 2 * N];
@@ -470,8 +477,8 @@ fn fors_pk_from_sig(
 
 /// Deterministic FIPS 205 keygen from 48-byte seed = skSeed(16) || skPrf(16) || pkSeed(16).
 pub fn keygen_from_seed(seed48: &[u8; SEED_LEN]) -> Keypair {
-    let sk_seed: [u8; N] = seed48[0..16].try_into().unwrap();
-    let sk_prf: [u8; N] = seed48[16..32].try_into().unwrap();
+    let mut sk_seed: [u8; N] = seed48[0..16].try_into().unwrap();
+    let mut sk_prf: [u8; N] = seed48[16..32].try_into().unwrap();
     let pk_seed: [u8; N] = seed48[32..48].try_into().unwrap();
 
     let pk_root = xmss_node(&sk_seed, 0, HP as u32, &pk_seed, (D - 1) as u8, 0);
@@ -484,6 +491,9 @@ pub fn keygen_from_seed(seed48: &[u8; SEED_LEN]) -> Keypair {
     sk[16..32].copy_from_slice(&sk_prf);
     sk[32..48].copy_from_slice(&pk_seed);
     sk[48..64].copy_from_slice(&pk_root);
+
+    sk_seed.zeroize();
+    sk_prf.zeroize();
 
     Keypair {
         pk: PublicKey(pk),
@@ -542,8 +552,19 @@ pub fn verify_external_with_context(msg: &[u8], sig: &[u8], pk: &[u8], ctx: &[u8
     verify_internal(&msg_prime, sig, pk)
 }
 
-/// Pure external FIPS 205 deterministic signing (empty context) with mandatory verify-before-export.
+/// Pure external FIPS 205 hedged signing (empty context, OS CSPRNG `opt_rand`) with mandatory
+/// verify-before-export. Hedged mode is the FIPS 205 Section 10.2.1 default.
 pub fn sign_external(msg: &[u8], sk: &SecretKey) -> Result<Vec<u8>, CryptoError> {
+    let mut opt_rand = [0u8; N];
+    getrandom::getrandom(&mut opt_rand).map_err(|_| CryptoError::RngFailed)?;
+    let res = sign_external_with_opt_rand(msg, sk, Some(opt_rand));
+    opt_rand.zeroize();
+    res
+}
+
+/// Pure external FIPS 205 deterministic signing (empty context, `opt_rand = pkSeed`).
+/// Retained for reproducible KAT and golden-vector verification.
+pub fn sign_external_deterministic(msg: &[u8], sk: &SecretKey) -> Result<Vec<u8>, CryptoError> {
     sign_external_with_opt_rand(msg, sk, None)
 }
 
@@ -553,20 +574,46 @@ pub fn sign_external_with_opt_rand(
     sk: &SecretKey,
     opt_rand: Option<[u8; N]>,
 ) -> Result<Vec<u8>, CryptoError> {
+    sign_external_with_context_and_opt_rand(msg, sk, &[], opt_rand)
+}
+
+/// Pure external FIPS 205 signing with explicit context and optional hedged randomness.
+pub fn sign_external_with_context_and_opt_rand(
+    msg: &[u8],
+    sk: &SecretKey,
+    ctx: &[u8],
+    opt_rand: Option<[u8; N]>,
+) -> Result<Vec<u8>, CryptoError> {
+    if ctx.len() > 255 {
+        return Err(CryptoError::InvalidContextLength);
+    }
+    let mut msg_prime = Vec::with_capacity(2 + ctx.len() + msg.len());
+    msg_prime.push(0x00);
+    msg_prime.push(ctx.len() as u8);
+    msg_prime.extend_from_slice(ctx);
+    msg_prime.extend_from_slice(msg);
+    sign_internal_with_opt_rand(&msg_prime, sk, opt_rand)
+}
+
+/// FIPS 205 Algorithm 19: `slh_sign_internal` with optional hedged randomness and mandatory
+/// verify-before-export. Zeroizes all local secret key and randomness buffers before returning.
+pub fn sign_internal_with_opt_rand(
+    msg_prime: &[u8],
+    sk: &SecretKey,
+    opt_rand: Option<[u8; N]>,
+) -> Result<Vec<u8>, CryptoError> {
     let sk_bytes = sk.as_bytes();
-    let sk_seed: [u8; N] = sk_bytes[0..16].try_into().unwrap();
-    let sk_prf: [u8; N] = sk_bytes[16..32].try_into().unwrap();
+    let mut sk_seed: [u8; N] = sk_bytes[0..16].try_into().unwrap();
+    let mut sk_prf: [u8; N] = sk_bytes[16..32].try_into().unwrap();
     let pk_seed: [u8; N] = sk_bytes[32..48].try_into().unwrap();
     let pk_root: [u8; N] = sk_bytes[48..64].try_into().unwrap();
 
-    let mut msg_prime = Vec::with_capacity(2 + msg.len());
-    msg_prime.push(0x00);
-    msg_prime.push(0x00);
-    msg_prime.extend_from_slice(msg);
+    let mut rand_val = opt_rand.unwrap_or(pk_seed);
+    let r = prf_msg(&sk_prf, &rand_val, msg_prime);
+    sk_prf.zeroize();
+    rand_val.zeroize();
 
-    let rand_val = opt_rand.unwrap_or(pk_seed);
-    let r = prf_msg(&sk_prf, &rand_val, &msg_prime);
-    let digest = h_msg(&r, &pk_seed, &pk_root, &msg_prime);
+    let digest = h_msg(&r, &pk_seed, &pk_root, msg_prime);
     let md = &digest[0..21];
     let mut idx_tree: u64 = 0;
     for &b in &digest[21..28] {
@@ -592,10 +639,11 @@ pub fn sign_external_with_opt_rand(
         idx_leaf = (idx_tree & 0x1ff) as u32;
         idx_tree >>= 9;
     }
+    sk_seed.zeroize();
 
     // Mandatory verify-before-export fault check (W03 / W06).
     let pk = sk.public_key();
-    if !verify_external(msg, &sig, pk.as_bytes()) {
+    if !verify_internal(msg_prime, &sig, pk.as_bytes()) {
         sig.zeroize();
         return Err(CryptoError::SelfVerificationFailed);
     }

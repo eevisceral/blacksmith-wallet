@@ -8,7 +8,9 @@ import { loadPolicy, pqDeliveryPolicyCheck } from '../policy.mjs';
 import { VAULT_SELECTORS } from '../../pq-protocol/abi.mjs';
 import { PROTOCOL_VERSION, SIZES } from '../../pq-protocol/constants.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
-import { bytesToHex, computeOperationId, encodeOperation } from '../../pq-protocol/codec.mjs';
+import { ETHEREUM_L1_GENESIS_HASH } from '../../pq-protocol/evidence.mjs';
+import { bytesToHex, computeOperationId, encodeOperation, hexToBytes } from '../../pq-protocol/codec.mjs';
+import { keccak256 } from '../../onchain-ui/keccak.mjs';
 
 const VAULT = '0x1111111111111111111111111111111111111111';
 const VERIFIER = '0x2222222222222222222222222222222222222222';
@@ -21,6 +23,8 @@ const PK_R2 = '0x' + 'dd'.repeat(32);
 const DUMMY_SIG = '0x' + '42'.repeat(SIZES.SIG_LEN);
 const H_LATEST = '0x' + '11'.repeat(32);
 const H_FIN = '0x' + '22'.repeat(32);
+const MOCK_CODE = '0x60806040';
+const MOCK_CODE_HASH = keccak256(hexToBytes(MOCK_CODE));
 
 const word32 = (v) => BigInt(v).toString(16).padStart(64, '0');
 const addr32 = (a) => a.replace(/^0x/i, '').toLowerCase().padStart(64, '0');
@@ -55,7 +59,9 @@ function makeRpcStub({ stale = false, chainId = '0x1', deployed = true, callReve
     let result;
     let error;
     if (method === 'eth_chainId') result = chainId;
-    else if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
+    else if (method === 'eth_getBlockByNumber' && params[0] === '0x0') {
+      result = { number: '0x0', hash: ETHEREUM_L1_GENESIS_HASH };
+    } else if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
       result = {
         number: '0x100',
         hash: H_LATEST,
@@ -65,7 +71,7 @@ function makeRpcStub({ stale = false, chainId = '0x1', deployed = true, callReve
     } else if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') {
       result = { number: '0xe0', hash: H_FIN, timestamp: '0x' + (ts - 384).toString(16) };
     } else if (method === 'eth_getCode') {
-      result = deployed ? '0x60806040' : '0x';
+      result = deployed ? MOCK_CODE : '0x';
     } else if (method === 'eth_getBalance') {
       result = '0x' + (5n * 10n ** 18n).toString(16);
     } else if (method === 'eth_call') {
@@ -146,9 +152,19 @@ test('pq_inspect_vault, pq_simulate_envelope, and pq_deliver_envelope dry-run on
   const realFetch = globalThis.fetch;
   globalThis.fetch = makeRpcStub();
   try {
+    // Default pinned expectedCodeHash mismatches mock bytecode -> Disputed (fail-closed)
+    const disputedDefault = await callTool('pq_inspect_vault', {
+      vault: VAULT,
+      rpc: 'http://127.0.0.1:18545',
+    });
+    assert.match(disputedDefault, /chain evidence: \*\*Disputed\*\*/);
+    assert.match(disputedDefault, /claim withheld/);
+
+    // Explicit matching expected_code_hash + exclusive RPC + L1 genesis -> Verified
     const inspected = await callTool('pq_inspect_vault', {
       vault: VAULT,
       rpc: 'http://127.0.0.1:18545',
+      expected_code_hash: MOCK_CODE_HASH,
     });
     assert.match(inspected, /chain evidence: \*\*Verified\*\*/);
     assert.match(inspected, /balance: 5 ETH/);
@@ -163,6 +179,7 @@ test('pq_inspect_vault, pq_simulate_envelope, and pq_deliver_envelope dry-run on
     const sim = await callTool('pq_simulate_envelope', {
       envelope: env,
       rpc: 'http://127.0.0.1:18545',
+      expected_code_hash: MOCK_CODE_HASH,
     });
     assert.match(sim, /Simulation OK for PAY/);
     assert.match(sim, /dry-run recorded/);
@@ -170,6 +187,7 @@ test('pq_inspect_vault, pq_simulate_envelope, and pq_deliver_envelope dry-run on
     const dryDeliver = await callTool('pq_deliver_envelope', {
       envelope: env,
       rpc: 'http://127.0.0.1:18545',
+      expected_code_hash: MOCK_CODE_HASH,
     });
     assert.match(dryDeliver, /Dry-run delivery OK \(not broadcast/);
   } finally {
@@ -216,6 +234,7 @@ test('PQ MCP tools reject secrets in tool args, unsigned envelopes, stale/degrad
         callTool('pq_simulate_envelope', {
           envelope: env,
           rpc: 'http://127.0.0.1:18545',
+          expected_code_hash: MOCK_CODE_HASH,
         }),
       /chain evidence is Degraded/i
     );
@@ -224,6 +243,7 @@ test('PQ MCP tools reject secrets in tool args, unsigned envelopes, stale/degrad
         callTool('pq_deliver_envelope', {
           envelope: env,
           rpc: 'http://127.0.0.1:18545',
+          expected_code_hash: MOCK_CODE_HASH,
           live: false,
         }),
       /chain evidence is Degraded/i
@@ -289,6 +309,7 @@ test('PQ MCP tools reject secrets in tool args, unsigned envelopes, stale/degrad
         callTool('pq_deliver_envelope', {
           envelope: makeSignedPayEnvelope(),
           rpc: 'http://127.0.0.1:18545',
+          expected_code_hash: MOCK_CODE_HASH,
           live: true,
         }),
       /exceeds pq_delivery\.max_outer_gas_wei/

@@ -10,8 +10,8 @@ use pq_core::codec::{
 use pq_core::constants::{PROTOCOL_VERSION, SIG_LEN};
 use pq_core::envelope::{summarize_operation, SignedEnvelope, UnsignedIntent};
 use pq_core::slh_dsa::{
-    keygen_from_seed, sign_external, verify_before_export, verify_external,
-    verify_external_with_context,
+    keygen_from_seed, sign_external, sign_external_deterministic, verify_before_export,
+    verify_external, verify_external_with_context,
 };
 use serde_json::Value;
 
@@ -180,10 +180,17 @@ fn vault_signed_v1_keygen_sign_and_verify_match_byte_for_byte() {
     // Deterministic Rust signing matches JS reference golden signature byte-for-byte
     let pay_op = hex_to_bytes(vecs["paySingle"]["op"].as_str().unwrap(), None).unwrap();
     let expected_pay_sig = vecs["paySingle"]["sig"].as_str().unwrap();
-    let rust_pay_sig = sign_external(&pay_op, &daily1.sk).unwrap();
+    let rust_pay_sig = sign_external_deterministic(&pay_op, &daily1.sk).unwrap();
     assert_eq!(rust_pay_sig.len(), SIG_LEN);
     assert_eq!(bytes_to_hex(&rust_pay_sig), expected_pay_sig);
     verify_before_export(&pay_op, &rust_pay_sig, &daily1.pk).unwrap();
+
+    // Default sign_external uses hedged mode (OS CSPRNG opt_rand): distinct valid signatures
+    let hedged_a = sign_external(&pay_op, &daily1.sk).unwrap();
+    let hedged_b = sign_external(&pay_op, &daily1.sk).unwrap();
+    assert_ne!(hedged_a, hedged_b, "hedged signing must use fresh opt_rand");
+    verify_before_export(&pay_op, &hedged_a, &daily1.pk).unwrap();
+    verify_before_export(&pay_op, &hedged_b, &daily1.pk).unwrap();
 
     // Fault-injection check on verify_before_export
     let mut corrupted = rust_pay_sig.clone();

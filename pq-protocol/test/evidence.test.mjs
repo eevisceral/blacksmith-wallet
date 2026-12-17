@@ -11,7 +11,9 @@ import {
 } from '../evidence.mjs';
 import { OP_KIND } from '../constants.mjs';
 import { VAULT_SELECTORS } from '../abi.mjs';
-import { FIRST_RELEASE_PROFILE_ID } from '../manifest.mjs';
+import { FIRST_RELEASE_PROFILE_ID, FIRST_RELEASE_VAULT_CODE_HASH } from '../manifest.mjs';
+import { keccak256 } from '../../onchain-ui/keccak.mjs';
+import { hexToBytes } from '../codec.mjs';
 
 const H1 = '0x' + '11'.repeat(32);
 const H2 = '0x' + '22'.repeat(32);
@@ -20,34 +22,128 @@ const VAULT = '0x1111111111111111111111111111111111111111';
 const VERIFIER = '0x2222222222222222222222222222222222222222';
 const PK_D = '0x' + 'aa'.repeat(32);
 const PK_R = '0x' + 'bb'.repeat(32);
+const MOCK_CODE = '0x60806040';
+const MOCK_CODE_HASH = keccak256(hexToBytes(MOCK_CODE));
 
 const word32 = (v) => BigInt(v).toString(16).padStart(64, '0');
 const addr32 = (a) => a.replace(/^0x/i, '').toLowerCase().padStart(64, '0');
 
-test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconciling', () => {
+test('evaluateChainEvidence fails closed without corroboration/exclusiveRpc, expectedCodeHash, or genesisHash', () => {
   const now = 1_800_000_000;
   const latest = { number: '0x100', hash: H1, timestamp: '0x' + (now - 12).toString(16) };
   const finalized = { number: '0xe0', hash: H2 };
 
-  const ok = evaluateChainEvidence({
+  // 1. Single uncorroborated public RPC -> NEVER Verified (Degraded / Needs verification)
+  const uncorroborated = evaluateChainEvidence({
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
     genesisHash: ETHEREUM_L1_GENESIS_HASH,
     codeHash: H3,
     expectedCodeHash: H3,
-    corroborationFinalized: [{ number: '0xe0', hash: H2 }],
+    corroborationFinalized: [],
+    exclusiveRpc: false,
     nowSec: now,
   });
-  assert.equal(ok.state, EVIDENCE_STATE.VERIFIED);
-  assert.equal(ok.codeVerified, true);
-  assert.equal(ok.corroborated, true);
+  assert.equal(uncorroborated.state, EVIDENCE_STATE.DEGRADED);
+  assert.match(uncorroborated.reasons.join(' '), /uncorroborated/i);
+
+  // 2. Blank expectedCodeHash -> NEVER Verified
+  const noCodeHash = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    codeHash: H3,
+    expectedCodeHash: null,
+    exclusiveRpc: true,
+    nowSec: now,
+  });
+  assert.equal(noCodeHash.state, EVIDENCE_STATE.DEGRADED);
+  assert.match(noCodeHash.reasons.join(' '), /expectedCodeHash/i);
+
+  // 3. Missing genesisHash -> NEVER Verified
+  const noGenesis = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    genesisHash: null,
+    codeHash: H3,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
+    nowSec: now,
+  });
+  assert.equal(noGenesis.state, EVIDENCE_STATE.DEGRADED);
+  assert.match(noGenesis.reasons.join(' '), /genesis/i);
+
+  // 4. Wrong genesisHash -> Disputed
+  const badGenesis = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    genesisHash: H1,
+    codeHash: H3,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
+    nowSec: now,
+  });
+  assert.equal(badGenesis.state, EVIDENCE_STATE.DISPUTED);
+  assert.match(badGenesis.reasons.join(' '), /genesis/i);
+
+  // 5. Verified pass via 2+ independent corroborating RPCs + genesis + expectedCodeHash
+  const okCorrob = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    codeHash: H3,
+    expectedCodeHash: H3,
+    stateHash: H1,
+    corroborationFinalized: [{ number: '0xe0', hash: H2, genesisHash: ETHEREUM_L1_GENESIS_HASH, stateHash: H1 }],
+    nowSec: now,
+  });
+  assert.equal(okCorrob.state, EVIDENCE_STATE.VERIFIED);
+  assert.equal(okCorrob.codeVerified, true);
+  assert.equal(okCorrob.corroborated, true);
+  assert.equal(okCorrob.genesisVerified, true);
+
+  // 6. Verified pass via exclusiveRpc + genesis + expectedCodeHash
+  const okExclusive = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    codeHash: H3,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
+    nowSec: now,
+  });
+  assert.equal(okExclusive.state, EVIDENCE_STATE.VERIFIED);
+  assert.equal(okExclusive.exclusiveRpc, true);
+
+  // 7. Corroborating RPC disagrees on vault state -> Disputed
+  const badState = evaluateChainEvidence({
+    chainId: '0x1',
+    latestBlock: latest,
+    finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    codeHash: H3,
+    expectedCodeHash: H3,
+    stateHash: H1,
+    corroborationFinalized: [{ number: '0xe0', hash: H2, genesisHash: ETHEREUM_L1_GENESIS_HASH, stateHash: H3 }],
+    nowSec: now,
+  });
+  assert.equal(badState.state, EVIDENCE_STATE.DISPUTED);
+  assert.match(badState.reasons.join(' '), /PQVault state/i);
 
   // Stale latest block (>120s) -> Degraded
   const stale = evaluateChainEvidence({
     chainId: '0x1',
     latestBlock: { number: '0x100', hash: H1, timestamp: '0x' + (now - 300).toString(16) },
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
     nowSec: now,
   });
   assert.equal(stale.state, EVIDENCE_STATE.DEGRADED);
@@ -58,6 +154,9 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: null,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
     nowSec: now,
   });
   assert.equal(noFin.state, EVIDENCE_STATE.DEGRADED);
@@ -67,7 +166,9 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
-    corroborationFinalized: [{ number: '0xe0', hash: H3 }],
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: H3,
+    corroborationFinalized: [{ number: '0xe0', hash: H3, genesisHash: ETHEREUM_L1_GENESIS_HASH }],
     nowSec: now,
   });
   assert.equal(conflict.state, EVIDENCE_STATE.DISPUTED);
@@ -78,8 +179,10 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
     codeHash: H1,
     expectedCodeHash: H3,
+    exclusiveRpc: true,
     nowSec: now,
   });
   assert.equal(badCode.state, EVIDENCE_STATE.DISPUTED);
@@ -90,6 +193,9 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     chainId: '0x2105',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
     nowSec: now,
   });
   assert.equal(baseChain.state, EVIDENCE_STATE.DISPUTED);
@@ -99,6 +205,9 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: H3,
+    exclusiveRpc: true,
     reconciling: true,
     nowSec: now,
   });
@@ -109,17 +218,23 @@ test('evaluateChainEvidence classifies Verified, Degraded, Disputed, and Reconci
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
-    corroborationFinalized: [{ number: '0xdf', hash: H3 }],
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: H3,
+    corroborationFinalized: [{ number: '0xdf', hash: H3, genesisHash: ETHEREUM_L1_GENESIS_HASH }],
     nowSec: now,
   });
   assert.equal(diffHeight.corroborated, false);
+  assert.equal(diffHeight.state, EVIDENCE_STATE.DEGRADED);
 });
 
-test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash', async () => {
+test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash and enforces fail-closed corroboration', async () => {
   const now = 1_800_000_000;
   const tags = [];
-  const rpcCall = async (method, params) => {
+  const makeMockRpc = () => async (method, params) => {
     if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber' && params[0] === '0x0') {
+      return { number: '0x0', hash: ETHEREUM_L1_GENESIS_HASH };
+    }
     if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
       return { number: '0x100', hash: H1, timestamp: '0x' + (now - 6).toString(16) };
     }
@@ -128,14 +243,14 @@ test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash',
     }
     if (method === 'eth_getCode') {
       tags.push(params[1]);
-      return '0x60806040';
+      return MOCK_CODE;
     }
     if (method === 'eth_getBalance') {
       tags.push(params[1]);
       return '0x' + (2n * 10n ** 18n).toString(16);
     }
     if (method === 'eth_call') {
-      tags.push(params[1]);
+      if (params[1] === H1) tags.push(params[1]);
       const sel = params[0].data.slice(0, 10);
       if (sel === VAULT_SELECTORS.vaultState) {
         return (
@@ -158,7 +273,31 @@ test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash',
     throw new Error('unexpected ' + method);
   };
 
-  const res = await inspectVaultAtPinnedBlock(rpcCall, VAULT, { nowSec: now });
+  const rpcCall = makeMockRpc();
+
+  // Single uncorroborated public RPC -> Degraded (never Verified)
+  const uncorrob = await inspectVaultAtPinnedBlock(rpcCall, VAULT, {
+    nowSec: now,
+    expectedCodeHash: MOCK_CODE_HASH,
+    exclusiveRpc: false,
+  });
+  assert.equal(uncorrob.evidence.state, EVIDENCE_STATE.DEGRADED);
+
+  // Exclusive RPC with default FIRST_RELEASE_VAULT_CODE_HASH mismatch against mock bytecode -> Disputed
+  const mismatchedDefault = await inspectVaultAtPinnedBlock(rpcCall, VAULT, {
+    nowSec: now,
+    exclusiveRpc: true,
+  });
+  assert.equal(mismatchedDefault.evidence.state, EVIDENCE_STATE.DISPUTED);
+  assert.equal(mismatchedDefault.evidence.codeVerified, false);
+
+  // Multi-RPC corroboration + matching expectedCodeHash -> Verified
+  tags.length = 0;
+  const res = await inspectVaultAtPinnedBlock(rpcCall, VAULT, {
+    nowSec: now,
+    expectedCodeHash: MOCK_CODE_HASH,
+    corroborationRpcCalls: [makeMockRpc()],
+  });
   assert.equal(res.deployed, true);
   assert.equal(res.balanceWei, 2n * 10n ** 18n);
   assert.equal(res.verifier, VERIFIER);
@@ -168,6 +307,7 @@ test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash',
   assert.equal(res.state.controlSeq, 1n);
   assert.equal(res.state.recoveryActive, false);
   assert.equal(res.evidence.state, EVIDENCE_STATE.VERIFIED);
+  assert.equal(res.evidence.corroborated, true);
   assert.ok(tags.length >= 6 && tags.every((t) => t === H1));
 });
 
@@ -187,11 +327,13 @@ test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalat
   const latest = { number: '0x100', hash: H1, stateRoot: SR1, timestamp: '0x' + (now - 10).toString(16) };
   const finalized = { number: '0xe0', hash: H2, stateRoot: SR2 };
 
-  // Matching finalized blockHash + stateRoot -> Verified + checkpointVerified
+  // Matching finalized blockHash + stateRoot + genesis + pinned codeHash -> Verified + checkpointVerified
   const ok = evaluateChainEvidence({
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: FIRST_RELEASE_VAULT_CODE_HASH,
     consensusCheckpoint: { blockNumber: '0xe0', blockHash: H2, stateRoot: SR2 },
     nowSec: now,
   });
@@ -203,6 +345,8 @@ test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalat
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: FIRST_RELEASE_VAULT_CODE_HASH,
     consensusCheckpoint: { blockNumber: 0xe0, blockHash: H3 },
     nowSec: now,
   });
@@ -215,6 +359,8 @@ test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalat
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: FIRST_RELEASE_VAULT_CODE_HASH,
     consensusCheckpoint: { blockNumber: 0xe0, blockHash: H2, stateRoot: H3 },
     nowSec: now,
   });
@@ -227,6 +373,8 @@ test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalat
     chainId: '0x1',
     latestBlock: latest,
     finalizedBlock: finalized,
+    genesisHash: ETHEREUM_L1_GENESIS_HASH,
+    expectedCodeHash: FIRST_RELEASE_VAULT_CODE_HASH,
     consensusCheckpoint: { blockNumber: 0xd0, blockHash: H3 },
     nowSec: now,
   });
@@ -236,6 +384,9 @@ test('consensusCheckpoint hook verifies matching blockHash/stateRoot and escalat
   // inspectVaultAtPinnedBlock auto-fetches historical checkpoint block when height differs from latest/finalized
   const rpcCall = async (method, params) => {
     if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber' && params[0] === '0x0') {
+      return { number: '0x0', hash: ETHEREUM_L1_GENESIS_HASH };
+    }
     if (method === 'eth_getBlockByNumber' && params[0] === 'latest') return latest;
     if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') return finalized;
     if (method === 'eth_getBlockByNumber' && params[0] === '0xd0') {
@@ -337,6 +488,9 @@ test('fetchFinalizedCheckpoint queries Beacon REST API, verifies matches, disput
     const finalized = { number: '0xe0', hash: H2, stateRoot: SR2 };
     const rpcCall = async (method, params) => {
       if (method === 'eth_chainId') return '0x1';
+      if (method === 'eth_getBlockByNumber' && params[0] === '0x0') {
+        return { number: '0x0', hash: ETHEREUM_L1_GENESIS_HASH };
+      }
       if (method === 'eth_getBlockByNumber' && params[0] === 'latest') return latest;
       if (method === 'eth_getBlockByNumber' && params[0] === 'finalized') return finalized;
       if (method === 'eth_getCode') return '0x';

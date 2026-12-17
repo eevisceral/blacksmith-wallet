@@ -272,6 +272,7 @@ test('Cross-component E2E: Rust blacksmith-signer -> pq-protocol + MCP pq-tools 
           dailyKs,
           '--pass-file',
           passFile,
+          '--yes',
         ],
         { encoding: 'utf8' }
       )

@@ -14,12 +14,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { ETHEREUM_L1_GENESIS_HASH } from '../../pq-protocol/evidence.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
+import { hexToBytes } from '../../pq-protocol/codec.mjs';
+import { keccak256 } from '../keccak.mjs';
 import { launchChrome } from './chrome.mjs';
 import { serveHtml } from './serve.mjs';
 
@@ -271,6 +275,7 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
 
   const tmp = mkdtempSync(join(tmpdir(), 'blacksmith-pq-browser-'));
   let anvilProc = null;
+  let rpcProxy = null;
   let daemon = null;
   let uiServer = null;
 
@@ -383,9 +388,64 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
     const fundReceipt = await waitReceipt(rpcUrl, fundTx);
     assert.equal(fundReceipt.status, '0x1', 'vault funding failed');
 
-    // 3. Serve built onchain-ui/dist/index.html with injected EIP-1193 wallet pointing to Anvil
-    const forkCfg = { rpc: rpcUrl, rpcEth: rpcUrl, eoa: deployer, tokens: [], fromBlock: 9e15 };
-    const bootScript = `<script>window.__V1_FORK__=${JSON.stringify(forkCfg)};try{localStorage.setItem('v1w-rpc-1',${JSON.stringify(rpcUrl)});}catch{}</script><script>${walletJs}</script>`;
+    const deployedCode = await rpc(rpcUrl, 'eth_getCode', [predictedVault, 'latest']);
+    const deployedCodeHash = keccak256(hexToBytes(deployedCode));
+
+    // Tiny local RPC proxy over Anvil so block 0x0 reports Ethereum L1 genesis hash (matching a mainnet fork)
+    rpcProxy = createHttpServer((req, res) => {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'POST, OPTIONS',
+          'access-control-allow-headers': 'content-type',
+        });
+        res.end();
+        return;
+      }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const parsed = JSON.parse(raw);
+          if (parsed.method === 'eth_getBlockByNumber' && parsed.params?.[0] === '0x0') {
+            const payload = JSON.stringify({
+              jsonrpc: '2.0',
+              id: parsed.id,
+              result: { number: '0x0', hash: ETHEREUM_L1_GENESIS_HASH },
+            });
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              'access-control-allow-origin': '*',
+              'access-control-allow-headers': 'content-type',
+            });
+            res.end(payload);
+            return;
+          }
+          const upstream = await fetch(rpcUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: raw,
+          });
+          const text = await upstream.text();
+          res.writeHead(upstream.status, {
+            'content-type': 'application/json',
+            'access-control-allow-origin': '*',
+            'access-control-allow-headers': 'content-type',
+          });
+          res.end(text);
+        } catch (err) {
+          res.writeHead(500);
+          res.end(String(err));
+        }
+      });
+    });
+    await new Promise((r) => rpcProxy.listen(0, '127.0.0.1', r));
+    const proxyRpcUrl = `http://127.0.0.1:${rpcProxy.address().port}`;
+
+    // 3. Serve built onchain-ui/dist/index.html with injected EIP-1193 wallet pointing to Anvil proxy
+    const forkCfg = { rpc: proxyRpcUrl, rpcEth: proxyRpcUrl, eoa: deployer, tokens: [], fromBlock: 9e15 };
+    const bootScript = `<script>window.__V1_FORK__=${JSON.stringify(forkCfg)};try{localStorage.setItem('v1w-rpc-1',${JSON.stringify(proxyRpcUrl)});}catch{}</script><script>${walletJs}</script>`;
     const patchedDist = distHtml.includes('</head>')
       ? distHtml.replace('</head>', `${bootScript}</head>`)
       : bootScript + distHtml;
@@ -433,11 +493,14 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       assert.equal(initState.vaultErrHidden, false, 'Invalid PQVault address must show inline error on blur');
       assert.equal(initState.vaultInvalid, 'true', 'Invalid PQVault address must set aria-invalid');
 
-      // Inspect deployed PQVault -> must classify as Verified
+      // Inspect deployed PQVault with matching expected runtime codeHash -> must classify as Verified
       await js(`(() => {
         const v = document.getElementById('pqVaultIn');
         v.value = ${JSON.stringify(predictedVault)};
         v.dispatchEvent(new Event('input', { bubbles: true }));
+        const ch = document.getElementById('pqCodeHashIn');
+        ch.value = ${JSON.stringify(deployedCodeHash)};
+        ch.dispatchEvent(new Event('input', { bubbles: true }));
         document.getElementById('pqInspectBtn').click();
       })()`);
       await waitJs(`document.getElementById('pqEvBadge')?.dataset?.state === 'verified'`, 15000);
@@ -547,6 +610,7 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
   } finally {
     if (daemon?.proc) daemon.proc.kill('SIGTERM');
     if (uiServer?.server) uiServer.server.close();
+    if (rpcProxy) rpcProxy.close();
     if (anvilProc) anvilProc.kill('SIGTERM');
     rmSync(tmp, { recursive: true, force: true });
   }

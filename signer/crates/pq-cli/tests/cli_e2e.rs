@@ -126,6 +126,28 @@ fn cli_full_offline_lifecycle_all_five_operations() {
     assert_eq!(pay_summary["totalEth"], "0.25");
 
     let pay_signed = dir.join("pay.signed.json");
+    // Without --yes and without APPROVE on stdin, sign must refuse (no blind signing)
+    let declined = Command::new(bin())
+        .args([
+            "sign",
+            "--intent-file",
+            pay_intent.to_str().unwrap(),
+            "--out-file",
+            pay_signed.to_str().unwrap(),
+            "--daily-keystore",
+            daily1.to_str().unwrap(),
+            "--pass-file",
+            pass.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!declined.status.success(), "sign must refuse without APPROVE or --yes");
+    assert!(
+        String::from_utf8_lossy(&declined.stderr).contains("BLACKSMITH PQ SIGNER APPROVAL REQUEST"),
+        "sign must display HumanSummary before refusing"
+    );
+
     run_cli(&[
         "sign",
         "--intent-file",
@@ -136,6 +158,7 @@ fn cli_full_offline_lifecycle_all_five_operations() {
         daily1.to_str().unwrap(),
         "--pass-file",
         pass.to_str().unwrap(),
+        "--yes",
     ]);
     let pay_ver = run_cli(&[
         "verify",
@@ -169,6 +192,7 @@ fn cli_full_offline_lifecycle_all_five_operations() {
         daily1.to_str().unwrap(),
         "--pass-file",
         pass.to_str().unwrap(),
+        "--yes",
     ]);
     let void_ver = run_cli(&[
         "verify",
@@ -211,6 +235,7 @@ fn cli_full_offline_lifecycle_all_five_operations() {
         rec2.to_str().unwrap(),
         "--pass-file",
         pass.to_str().unwrap(),
+        "--yes",
     ]);
     assert_eq!(start_sign_out["signatureCount"], 3);
     let start_ver = run_cli(&[
@@ -245,6 +270,7 @@ fn cli_full_offline_lifecycle_all_five_operations() {
         rec1.to_str().unwrap(),
         "--pass-file",
         pass.to_str().unwrap(),
+        "--yes",
     ]);
     let cancel_ver = run_cli(&[
         "verify",
@@ -288,6 +314,7 @@ fn cli_full_offline_lifecycle_all_five_operations() {
         rec2.to_str().unwrap(),
         "--pass-file",
         pass.to_str().unwrap(),
+        "--yes",
     ]);
     assert_eq!(rotate_sign_out["signatureCount"], 4);
     let rotate_ver = run_cli(&[
@@ -300,6 +327,33 @@ fn cli_full_offline_lifecycle_all_five_operations() {
         rec1.to_str().unwrap(),
     ]);
     assert_eq!(rotate_ver["valid"], true);
+
+    // 7. Paper seed backup export + deterministic restore round-trip
+    let exported = run_cli(&[
+        "export-seed",
+        "--keystore",
+        daily1.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    let seed = exported["paperBackupSeed"].as_str().unwrap();
+    assert!(seed.starts_with("bkv1-"));
+
+    let restored_path = dir.join("daily1.restored.json");
+    let restored = run_cli(&[
+        "restore",
+        "--role",
+        "daily",
+        "--out",
+        restored_path.to_str().unwrap(),
+        "--seed",
+        seed,
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+    assert_eq!(restored["publicKey"], kg1["daily"]["publicKey"]);
+    assert_eq!(restored["fingerprint"], kg1["daily"]["fingerprint"]);
 
     let _ = fs::remove_dir_all(&dir);
 }

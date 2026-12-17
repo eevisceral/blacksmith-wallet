@@ -174,7 +174,7 @@ function signIntent(signerBin, tmp, name, intent, extraFlags, passFile) {
   writeFileSync(intentPath, JSON.stringify(intent, null, 2));
   execFileSync(
     signerBin,
-    ['sign', '--intent-file', intentPath, '--out-file', signedPath, '--pass-file', passFile, ...extraFlags],
+    ['sign', '--intent-file', intentPath, '--out-file', signedPath, '--pass-file', passFile, '--yes', ...extraFlags],
     { encoding: 'utf8' }
   );
   return JSON.parse(readFileSync(signedPath, 'utf8'));

@@ -15,7 +15,7 @@ import {
   decodeVaultState,
 } from './abi.mjs';
 import { computeKeyFingerprint, hexToBytes, normalizeAddress, normalizeBytes32 } from './codec.mjs';
-import { FIRST_RELEASE_PROFILE_ID } from './manifest.mjs';
+import { FIRST_RELEASE_PROFILE_ID, FIRST_RELEASE_VAULT_CODE_HASH } from './manifest.mjs';
 
 export const ETHEREUM_L1_GENESIS_HASH =
   '0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3';
@@ -140,6 +140,7 @@ export function evaluateChainEvidence({
   genesisHash = null,
   codeHash = null,
   expectedCodeHash = null,
+  stateHash = null,
   corroborationFinalized = [],
   priorFinalized = null,
   consensusCheckpoint = null,
@@ -166,16 +167,25 @@ export function evaluateChainEvidence({
     reasons.push(`Chain ID ${cid ?? 'unknown'} is not Ethereum L1 (1).`);
   }
 
-  if (genesisHash) {
+  let genesisVerified = false;
+  if (!genesisHash) {
+    degraded = true;
+    reasons.push('Ethereum L1 genesis block hash was not verified.');
+  } else {
     const g = normHash(genesisHash);
     if (!g || g !== ETHEREUM_L1_GENESIS_HASH) {
       disputed = true;
       reasons.push('Genesis block hash does not match Ethereum L1.');
+    } else {
+      genesisVerified = true;
     }
   }
 
   let codeVerified = null;
-  if (expectedCodeHash && codeHash) {
+  if (!expectedCodeHash) {
+    degraded = true;
+    reasons.push('Pinned PQVault expectedCodeHash is missing; cannot verify runtime bytecode.');
+  } else if (codeHash) {
     const exp = normalizeBytes32(expectedCodeHash);
     const got = normalizeBytes32(codeHash);
     if (got !== exp) {
@@ -202,15 +212,24 @@ export function evaluateChainEvidence({
     }
   }
 
-  // Corroborate finalized head across independent RPC sources when supplied
+  // Corroborate finalized head, genesis hash, and optional vault state across independent RPC sources
   let corroborated = false;
   if (Array.isArray(corroborationFinalized) && corroborationFinalized.length > 0) {
     let agreed = 0;
+    const expectedState = stateHash ? normHash(stateHash) : null;
     for (const alt of corroborationFinalized) {
       if (!alt || alt.error) {
         degraded = true;
         reasons.push('Corroboration RPC unavailable.');
         continue;
+      }
+      if (alt.genesisHash) {
+        const altGen = normHash(alt.genesisHash);
+        if (!altGen || altGen !== ETHEREUM_L1_GENESIS_HASH) {
+          disputed = true;
+          reasons.push('Independent RPC disagrees on Ethereum L1 genesis block hash.');
+          continue;
+        }
       }
       const aNum = parseHexNum(alt.number);
       const aHash = normHash(alt.hash);
@@ -219,7 +238,17 @@ export function evaluateChainEvidence({
           disputed = true;
           reasons.push(`Independent RPC disagrees on finalized hash at height ${finNum}.`);
         } else if (aNum === finNum && aHash === finHash) {
-          agreed++;
+          if (expectedState && alt.stateHash) {
+            const altState = normHash(alt.stateHash);
+            if (!altState || altState !== expectedState) {
+              disputed = true;
+              reasons.push(`Independent RPC disagrees on PQVault state at finalized height ${finNum}.`);
+              continue;
+            }
+          }
+          if (!alt.genesisHash || normHash(alt.genesisHash) === ETHEREUM_L1_GENESIS_HASH) {
+            agreed++;
+          }
         }
       }
     }
@@ -281,6 +310,14 @@ export function evaluateChainEvidence({
     }
   }
 
+  // Fail-closed: a single uncorroborated public RPC can never yield Verified
+  if (!exclusiveRpc && !corroborated && !checkpointVerified) {
+    degraded = true;
+    reasons.push(
+      'Single uncorroborated public RPC cannot confirm Ethereum L1 finality. Configure a Custom RPC / Alchemy key, a Beacon API URL, or >=2 independent corroborating RPCs.'
+    );
+  }
+
   if (!latestBlock || latestNum === null || !latestHash || latestTs === null) {
     degraded = true;
     reasons.push('Latest block header unavailable.');
@@ -308,6 +345,7 @@ export function evaluateChainEvidence({
     blockTimestamp: latestTs !== null ? Number(latestTs) : null,
     finalizedNumber: finNum !== null ? Number(finNum) : null,
     finalizedHash: finHash,
+    genesisVerified,
     ageSec,
     codeHash: codeHash || null,
     codeVerified,
@@ -322,10 +360,11 @@ export function evaluateChainEvidence({
  */
 export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}) {
   const vault = normalizeAddress(vaultAddress);
-  const [chainHex, latestBlock, finalizedBlock] = await Promise.all([
+  const [chainHex, latestBlock, finalizedBlock, genesisBlock] = await Promise.all([
     rpcCall('eth_chainId', []),
     rpcCall('eth_getBlockByNumber', ['latest', false]).catch(() => null),
     rpcCall('eth_getBlockByNumber', ['finalized', false]).catch(() => null),
+    rpcCall('eth_getBlockByNumber', ['0x0', false]).catch(() => null),
   ]);
 
   const pinTag =
@@ -346,6 +385,7 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
   let pending = null;
   let verifier = null;
   let profileId = null;
+  let finalizedStateHash = null;
 
   if (deployed) {
     const [vsHex, prHex, verHex, pidHex] = await Promise.all([
@@ -358,14 +398,53 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
     pending = decodePendingRecovery(prHex);
     verifier = decodeAddressReturn(verHex);
     profileId = decodeBytes32Return(pidHex);
+
+    if (
+      Array.isArray(opts.corroborationRpcCalls) &&
+      opts.corroborationRpcCalls.length > 0 &&
+      finalizedBlock &&
+      normHash(finalizedBlock.hash)
+    ) {
+      const finTag = normHash(finalizedBlock.hash);
+      const finVs = await rpcCall('eth_call', [{ to: vault, data: VAULT_SELECTORS.vaultState }, finTag]).catch(
+        () => null
+      );
+      if (typeof finVs === 'string' && finVs.startsWith('0x') && finVs.length > 2) {
+        finalizedStateHash = keccak256(hexToBytes(finVs));
+      }
+    }
   }
 
   let corroborationFinalized = [];
   if (Array.isArray(opts.corroborationRpcCalls) && opts.corroborationRpcCalls.length > 0) {
     corroborationFinalized = await Promise.all(
-      opts.corroborationRpcCalls.map((fn) =>
-        fn('eth_getBlockByNumber', ['finalized', false]).catch((e) => ({ error: e?.message || 'rpc failed' }))
-      )
+      opts.corroborationRpcCalls.map(async (fn) => {
+        try {
+          const [fin, gen] = await Promise.all([
+            fn('eth_getBlockByNumber', ['finalized', false]),
+            fn('eth_getBlockByNumber', ['0x0', false]).catch(() => null),
+          ]);
+          if (!fin || typeof fin !== 'object') return { error: 'finalized block unavailable' };
+          let stateHash = null;
+          if (deployed && fin.hash && normHash(fin.hash)) {
+            const altVs = await fn('eth_call', [
+              { to: vault, data: VAULT_SELECTORS.vaultState },
+              normHash(fin.hash),
+            ]).catch(() => null);
+            if (typeof altVs === 'string' && altVs.startsWith('0x') && altVs.length > 2) {
+              stateHash = keccak256(hexToBytes(altVs));
+            }
+          }
+          return {
+            number: fin.number,
+            hash: fin.hash,
+            genesisHash: gen?.hash || null,
+            stateHash,
+          };
+        } catch (e) {
+          return { error: e?.message || 'rpc failed' };
+        }
+      })
     );
   }
 
@@ -387,12 +466,21 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
     }
   }
 
+  const expectedCodeHash =
+    opts.expectedCodeHash !== undefined && opts.expectedCodeHash !== null && opts.expectedCodeHash !== ''
+      ? opts.expectedCodeHash
+      : opts.expectedCodeHash === ''
+        ? null
+        : FIRST_RELEASE_VAULT_CODE_HASH;
+
   const evidence = evaluateChainEvidence({
     chainId: chainHex,
     latestBlock,
     finalizedBlock,
+    genesisHash: opts.genesisHash !== undefined ? opts.genesisHash : genesisBlock?.hash || null,
     codeHash: deployed ? codeHash : null,
-    expectedCodeHash: opts.expectedCodeHash || null,
+    expectedCodeHash,
+    stateHash: finalizedStateHash,
     corroborationFinalized,
     priorFinalized: opts.priorFinalized || null,
     consensusCheckpoint,
