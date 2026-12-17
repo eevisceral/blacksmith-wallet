@@ -58,13 +58,17 @@ node onchain-ui/dev/run.mjs base   # or: npm run dev:fork:base
 # http://127.0.0.1:8765/  (both: default :8545+:8765; ETH already up → FORK_PORT=8546 ONCHAIN_UI_PORT=8766)
 
 npm test                           # syntax + selfcheck + MCP tests + pin/deploy tests + V1 forge test
-node onchain-ui/dev/sync-pins.mjs --check  # verify all 8 freeze-pin references match dist/index.html
+node onchain-ui/dev/sync-pins.mjs --check  # verify all 7 freeze-pin references match dist/index.html
 
 # Post-Quantum Vault (contracts-pq, Rust signer, Lean 4 formal proofs, PQ protocol/UI/release)
 (cd contracts-pq && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge test -vv)
 (cd signer && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings)
 (cd formal && lake build && lake env lean Formal/AxiomAudit.lean)
 node --test pq-protocol/test/*.test.mjs onchain-ui/dev/pq-ui.test.mjs onchain-ui/dev/pq-browser-e2e.test.mjs release/test/*.test.mjs
+
+# Offline PQ signer CLI (`blacksmith-signer --help` / `<subcmd> --help` for flags & examples)
+# Headless mode accepts --pass-file, --yes, --seed-file (mode 0600); TTY mode prompts without echo.
+# Subcommands: keygen, export-seed, restore, inspect, sign (--new-daily-keystore / --new-recovery-keystore), verify, daemon, evidence
 
 # Fork must already be up. smoke-ui wants Chrome (or CHROME).
 npm run test:fork

@@ -94,7 +94,7 @@ node .cursor/skills/verify-blacksmith/drive-send.mjs /tmp/blacksmith-verify-evid
 
 That script writes `send.json` and `send.png`. It only talks to `FORK_RPC`. Do not mark a feature verified because a different feature passed.
 
-MCP checks are not a substitute for the page. When the change is only in `mcp/`, run `node --test mcp/test/*.test.mjs` and keep the stdout. That command does not open the page.
+MCP checks are not a substitute for the page. When the change is only in `mcp/`, run `node --test mcp/test/*.test.mjs` and keep the stdout. That command does not open the page. When the change touches the PQ Protected tab (`onchain-ui/pq-*.mjs`), also run `node --test onchain-ui/dev/pq-ui.test.mjs onchain-ui/dev/pq-browser-e2e.test.mjs`.
 
 Live pin and freeze landing (no wallet):
 

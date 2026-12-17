@@ -357,3 +357,205 @@ fn cli_full_offline_lifecycle_all_five_operations() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_help_version_and_subcommand_examples() {
+    for flag in ["--help", "-h", "help"] {
+        let out = Command::new(bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} must exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "{flag} missing Usage");
+        assert!(stdout.contains("Subcommands:"), "{flag} missing Subcommands");
+    }
+
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} must exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with("blacksmith-signer "), "{flag} output: {stdout}");
+    }
+
+    for sub in [
+        "keygen",
+        "export-seed",
+        "restore",
+        "inspect",
+        "sign",
+        "verify",
+        "daemon",
+        "evidence",
+    ] {
+        for args in [vec![sub, "--help"], vec![sub, "-h"], vec!["help", sub]] {
+            let out = Command::new(bin()).args(&args).output().unwrap();
+            assert!(out.status.success(), "{args:?} must exit 0");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("Usage:"), "{args:?} missing Usage");
+            assert!(stdout.contains("Examples:"), "{args:?} missing Examples");
+        }
+    }
+}
+
+#[test]
+fn cli_non_interactive_fail_fast_idempotency_and_flag_validation() {
+    let dir = temp_dir("ergonomics");
+    let pass = dir.join("pass.txt");
+    write_pass_file(&pass, "ergonomics-passphrase-2026");
+
+    let daily = dir.join("daily.json");
+    let recovery = dir.join("recovery.json");
+
+    // 1. Unknown flag must fail fast with actionable --help pointer
+    let bad_flag = Command::new(bin())
+        .args(["keygen", "--passfile", pass.to_str().unwrap()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!bad_flag.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_flag.stderr);
+    assert!(bad_err.contains("unknown argument '--passfile'"), "stderr: {bad_err}");
+    assert!(bad_err.contains("blacksmith-signer keygen --help"), "stderr: {bad_err}");
+
+    // 2. Non-interactive keygen without --pass-file must fail fast with actionable example
+    let no_pass = Command::new(bin())
+        .args([
+            "keygen",
+            "--daily-out",
+            daily.to_str().unwrap(),
+            "--recovery-out",
+            recovery.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!no_pass.status.success());
+    let no_pass_err = String::from_utf8_lossy(&no_pass.stderr);
+    assert!(no_pass_err.contains("non-interactive"), "stderr: {no_pass_err}");
+    assert!(no_pass_err.contains("--pass-file"), "stderr: {no_pass_err}");
+
+    // 3. Keygen with --flag=value syntax succeeds and emits status: generated
+    let kg = run_cli(&[
+        "keygen",
+        &format!("--daily-out={}", daily.display()),
+        &format!("--recovery-out={}", recovery.display()),
+        &format!("--pass-file={}", pass.display()),
+        "--fast-kdf",
+    ]);
+    assert_eq!(kg["status"], "generated");
+
+    // 4. Keygen refuses to overwrite existing keystores unless --force is passed
+    let overwrite_refused = Command::new(bin())
+        .args([
+            "keygen",
+            "--daily-out",
+            daily.to_str().unwrap(),
+            "--recovery-out",
+            recovery.to_str().unwrap(),
+            "--pass-file",
+            pass.to_str().unwrap(),
+            "--fast-kdf",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!overwrite_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite_refused.stderr).contains("--force"),
+        "overwrite refusal must mention --force"
+    );
+
+    // 5. Export seed to mode-0600 file and test restore --seed-file + safe idempotency
+    let exported = run_cli(&[
+        "export-seed",
+        "--keystore",
+        daily.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    let seed_file = dir.join("daily.seed");
+    write_pass_file(&seed_file, exported["paperBackupSeed"].as_str().unwrap());
+
+    // Non-interactive restore without --seed / --seed-file fails fast
+    let restore_no_seed = Command::new(bin())
+        .args([
+            "restore",
+            "--role",
+            "daily",
+            "--out",
+            dir.join("restored.json").to_str().unwrap(),
+            "--pass-file",
+            pass.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!restore_no_seed.status.success());
+    assert!(
+        String::from_utf8_lossy(&restore_no_seed.stderr).contains("--seed-file"),
+        "restore missing seed error must mention --seed-file"
+    );
+
+    // First restore creates the file
+    let restored_path = dir.join("restored.json");
+    let r1 = run_cli(&[
+        "restore",
+        "--role",
+        "daily",
+        "--out",
+        restored_path.to_str().unwrap(),
+        "--seed-file",
+        seed_file.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+    assert_eq!(r1["status"], "restored");
+    assert_eq!(r1["publicKey"], kg["daily"]["publicKey"]);
+
+    // Second restore with the same seed and path is safely idempotent
+    let r2 = run_cli(&[
+        "restore",
+        "--role",
+        "daily",
+        "--out",
+        restored_path.to_str().unwrap(),
+        "--seed-file",
+        seed_file.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+    assert_eq!(r2["status"], "already_restored");
+    assert_eq!(r2["publicKey"], kg["daily"]["publicKey"]);
+
+    // Restore of a different key (recovery) to the same path refuses without --force
+    let rec_exported = run_cli(&[
+        "export-seed",
+        "--keystore",
+        recovery.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+    ]);
+    let mismatch = Command::new(bin())
+        .args([
+            "restore",
+            "--role",
+            "daily",
+            "--out",
+            restored_path.to_str().unwrap(),
+            "--seed",
+            rec_exported["paperBackupSeed"].as_str().unwrap(),
+            "--pass-file",
+            pass.to_str().unwrap(),
+            "--fast-kdf",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("--force"),
+        "restore mismatch must suggest --force"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

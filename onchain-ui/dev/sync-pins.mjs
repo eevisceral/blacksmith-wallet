@@ -194,7 +194,7 @@ export function syncPins({ repoRoot = defaultRoot, check = false, build = false 
     .replace(/PUBLISHED_KECCAK = 0x[0-9a-fA-F]{64}/, `PUBLISHED_KECCAK = ${pin.keccak}`);
   apply(deployRel, deployNext);
 
-  // 3..8. Prose & skill references
+  // 3..7. Prose & skill references
   for (const rel of PROSE_TARGETS) {
     const prev = readFileSync(join(repoRoot, rel), 'utf8');
     const next = updateProseFile(rel, prev, pin, known);

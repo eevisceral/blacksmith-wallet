@@ -1,26 +1,13 @@
 //! Offline CLI (`blacksmith-signer`) for Blacksmith PQ Protected Accounts (W06–W08).
 //!
-//! Subcommands:
-//! - `keygen`      --daily-out <file> --recovery-out <file> [--pass-file <file>] [--recovery-pass-file <file>]
-//!                 [--from-master-phrase <bkv1m-...>] [--print-backup] [--fast-kdf]
-//! - `export-seed` --keystore <file> [--pass-file <file>]
-//! - `restore`     --role <daily|recovery> --out <file> [--seed <bkv1-...>] [--pass-file <file>] [--fast-kdf]
-//! - `inspect`     --file <intent-or-envelope.json> | --op-hex <0x...>
-//! - `sign`        --intent-file <intent.json> --out-file <signed.json> [--pass-file <file>] [--yes]
-//!                 [--daily-keystore <file>] [--recovery-keystore <file>]
-//!                 [--new-daily-keystore <file>] [--new-recovery-keystore <file>]
-//!                 [--recovery-pass-file <file>] [--new-daily-pass-file <file>] [--new-recovery-pass-file <file>]
-//! - `verify`      --envelope-file <signed.json> [--daily-pk <0x...> | --daily-keystore <file>]
-//!                 [--recovery-pk <0x...> | --recovery-keystore <file>]
-//! - `daemon`      --port <u16> --origin <origin> [--pass-file <file>]
-//!                 [--daily-keystore <file>] [--recovery-keystore <file>]
-//!                 [--new-daily-keystore <file>] [--new-recovery-keystore <file>]
-//!                 [--recovery-pass-file <file>] [--new-daily-pass-file <file>] [--new-recovery-pass-file <file>]
-//! - `evidence`    --profile <profile.json> --observations <obs.json> [--now <unix_sec>] [--beacon-url <url>]
+//! Run `blacksmith-signer --help` or `blacksmith-signer <subcommand> --help` for full usage.
 
+mod help;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -86,19 +73,26 @@ impl ApprovalBoundary for TerminalApprover {
         eprint!("Type APPROVE to sign: ");
         let _ = io::stderr().flush();
         let mut line = String::new();
-        io::stdin()
+        let bytes = io::stdin()
             .read_line(&mut line)
             .map_err(|e| format!("failed to read approval: {e}"))?;
         if line.trim() == "APPROVE" {
             Ok(())
+        } else if bytes == 0 && !io::stdin().is_terminal() {
+            Err(
+                "non-interactive stdin without --yes; inspect the summary above and re-run with --yes \
+                 (e.g. blacksmith-signer sign --intent-file intent.json --out-file signed.json \
+                 --daily-keystore daily.json --pass-file pass.txt --yes)"
+                    .to_string(),
+            )
         } else {
             Err("operator did not approve".to_string())
         }
     }
 }
 
-/// Read a secret line from the controlling TTY with echo disabled on Unix (falls back to stdin
-/// when no controlling TTY is attached, e.g. piped tests).
+/// Read a secret line from the controlling TTY with echo disabled on Unix.
+/// Callers must check `io::stdin().is_terminal()` before invoking this so headless runs fail fast.
 fn read_secret_line(prompt: &str) -> Result<String, String> {
     eprint!("{prompt}");
     let _ = io::stderr().flush();
@@ -137,6 +131,29 @@ fn read_secret_line(prompt: &str) -> Result<String, String> {
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
 }
 
+fn read_secret_file(path: &Path, label: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{label} {} has insecure permissions {:04o} (expected 0600; run `chmod 600 {}`)",
+                path.display(),
+                mode,
+                path.display()
+            ));
+        }
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if trimmed.is_empty() {
+        return Err(format!("{label} {} is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
 fn prompt_passphrase(label: &str, confirm: bool) -> Result<Passphrase, String> {
     let first = read_secret_line(&format!("Enter passphrase for {label}: "))?;
     if confirm {
@@ -152,56 +169,153 @@ fn resolve_passphrase(
     pass_file: Option<&Path>,
     label: &str,
     confirm: bool,
+    example: &str,
 ) -> Result<Passphrase, String> {
     if let Some(p) = pass_file {
         read_passphrase_file(p).map_err(|e| e.to_string())
+    } else if !io::stdin().is_terminal() {
+        Err(format!(
+            "missing --pass-file for {label} in non-interactive mode (no TTY attached); \
+             pass --pass-file <mode-0600-file> (e.g. {example})"
+        ))
     } else {
         prompt_passphrase(label, confirm)
     }
 }
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == name && i + 1 < args.len() {
-            return Some(args[i + 1].clone());
+struct ParsedFlags {
+    values: BTreeMap<String, String>,
+    bools: BTreeSet<String>,
+}
+
+impl ParsedFlags {
+    fn parse(
+        subcmd: &str,
+        args: &[String],
+        value_flags: &[&str],
+        bool_flags: &[&str],
+    ) -> Result<Self, String> {
+        let mut values = BTreeMap::new();
+        let mut bools = BTreeSet::new();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if let Some((flag, val)) = arg.split_once('=') {
+                if value_flags.contains(&flag) {
+                    values.insert(flag.to_string(), val.to_string());
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "unknown flag '{flag}' for '{subcmd}' (run `blacksmith-signer {subcmd} --help`)"
+                ));
+            }
+            if bool_flags.contains(&arg.as_str()) {
+                bools.insert(arg.clone());
+                i += 1;
+                continue;
+            }
+            if value_flags.contains(&arg.as_str()) {
+                if i + 1 >= args.len() {
+                    return Err(format!(
+                        "flag '{arg}' requires a value (run `blacksmith-signer {subcmd} --help`)"
+                    ));
+                }
+                values.insert(arg.clone(), args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            return Err(format!(
+                "unknown argument '{arg}' for '{subcmd}' (run `blacksmith-signer {subcmd} --help`)"
+            ));
         }
-        i += 1;
+        Ok(Self { values, bools })
     }
-    None
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(|s| s.as_str())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.bools.contains(name)
+    }
+
+    fn require(&self, subcmd: &str, name: &str, example: &str) -> Result<String, String> {
+        self.get(name).map(str::to_string).ok_or_else(|| {
+            format!(
+                "missing required flag {name} for '{subcmd}' (e.g. {example}; run `blacksmith-signer {subcmd} --help`)"
+            )
+        })
+    }
 }
 
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
-}
-
-fn require_flag(args: &[String], name: &str) -> Result<String, String> {
-    flag_value(args, name).ok_or_else(|| format!("missing required flag {name}"))
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
 }
 
 fn cmd_keygen(args: &[String]) -> Result<(), String> {
-    let daily_out = PathBuf::from(require_flag(args, "--daily-out")?);
-    let recovery_out = PathBuf::from(require_flag(args, "--recovery-out")?);
-    let pass_file = flag_value(args, "--pass-file").map(PathBuf::from);
-    let rec_pass_file = flag_value(args, "--recovery-pass-file")
+    if wants_help(args) {
+        print!("{}", help::KEYGEN_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str =
+        "blacksmith-signer keygen --daily-out daily.json --recovery-out recovery.json --pass-file pass.txt";
+    let flags = ParsedFlags::parse(
+        "keygen",
+        args,
+        &[
+            "--daily-out",
+            "--recovery-out",
+            "--pass-file",
+            "--recovery-pass-file",
+            "--from-master-phrase",
+        ],
+        &["--print-backup", "--fast-kdf", "--force"],
+    )?;
+
+    let daily_out = PathBuf::from(flags.require("keygen", "--daily-out", EXAMPLE)?);
+    let recovery_out = PathBuf::from(flags.require("keygen", "--recovery-out", EXAMPLE)?);
+    if daily_out == recovery_out {
+        return Err(format!(
+            "--daily-out and --recovery-out must be distinct paths (both were '{}')",
+            daily_out.display()
+        ));
+    }
+
+    let force = flags.has("--force");
+    if !force {
+        for p in [&daily_out, &recovery_out] {
+            if p.exists() {
+                return Err(format!(
+                    "refusing to overwrite existing keystore '{}' (pass --force to overwrite)",
+                    p.display()
+                ));
+            }
+        }
+    }
+
+    let pass_file = flags.get("--pass-file").map(PathBuf::from);
+    let rec_pass_file = flags
+        .get("--recovery-pass-file")
         .map(PathBuf::from)
         .or_else(|| pass_file.clone());
 
-    let daily_pass = resolve_passphrase(pass_file.as_deref(), "Daily keystore", true)?;
-    let rec_pass = if rec_pass_file.is_some() {
-        resolve_passphrase(rec_pass_file.as_deref(), "Recovery keystore", true)?
-    } else {
-        prompt_passphrase("Recovery keystore", true)?
-    };
+    let daily_pass = resolve_passphrase(pass_file.as_deref(), "Daily keystore", true, EXAMPLE)?;
+    let rec_pass = resolve_passphrase(
+        rec_pass_file.as_deref(),
+        "Recovery keystore",
+        true,
+        EXAMPLE,
+    )?;
 
-    let kdf = if has_flag(args, "--fast-kdf") {
+    let kdf = if flags.has("--fast-kdf") {
         KdfParams::fast_for_test()
     } else {
         KdfParams::default()
     };
 
-    let bundle = if let Some(phrase) = flag_value(args, "--from-master-phrase") {
-        derive_vault_bundle_from_master_phrase(&phrase).map_err(|e| e.to_string())?
+    let bundle = if let Some(phrase) = flags.get("--from-master-phrase") {
+        derive_vault_bundle_from_master_phrase(phrase).map_err(|e| e.to_string())?
     } else {
         generate_vault_key_bundle().map_err(|e| e.to_string())?
     };
@@ -214,7 +328,7 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
     write_keystore_file(&daily_out, &daily_ks).map_err(|e| e.to_string())?;
     write_keystore_file(&recovery_out, &rec_ks).map_err(|e| e.to_string())?;
 
-    if has_flag(args, "--print-backup") {
+    if flags.has("--print-backup") {
         let d_bak = export_seed_backup(&bundle.daily);
         let r_bak = export_seed_backup(&bundle.recovery);
         eprintln!("\n=== PAPER BACKUP SEEDS (WRITE OFFLINE, NEVER SHARE) ===");
@@ -223,6 +337,7 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
     }
 
     let output = json!({
+        "status": "generated",
         "protocol": PROTOCOL_VERSION,
         "daily": {
             "path": daily_out,
@@ -240,10 +355,22 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_export_seed(args: &[String]) -> Result<(), String> {
-    let ks_path = PathBuf::from(require_flag(args, "--keystore")?);
-    let pass_file = flag_value(args, "--pass-file").map(PathBuf::from);
+    if wants_help(args) {
+        print!("{}", help::EXPORT_SEED_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str = "blacksmith-signer export-seed --keystore daily.json --pass-file pass.txt";
+    let flags = ParsedFlags::parse("export-seed", args, &["--keystore", "--pass-file"], &[])?;
+
+    let ks_path = PathBuf::from(flags.require("export-seed", "--keystore", EXAMPLE)?);
+    let pass_file = flags.get("--pass-file").map(PathBuf::from);
     let ks = read_keystore_file(&ks_path).map_err(|e| e.to_string())?;
-    let pass = resolve_passphrase(pass_file.as_deref(), &ks_path.display().to_string(), false)?;
+    let pass = resolve_passphrase(
+        pass_file.as_deref(),
+        &ks_path.display().to_string(),
+        false,
+        EXAMPLE,
+    )?;
     let kp = decrypt_keystore(&ks, &pass).map_err(|e| e.to_string())?;
     let backup = export_seed_backup(&kp);
 
@@ -259,22 +386,79 @@ fn cmd_export_seed(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_restore(args: &[String]) -> Result<(), String> {
-    let role_str = require_flag(args, "--role")?.to_ascii_lowercase();
+    if wants_help(args) {
+        print!("{}", help::RESTORE_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str =
+        "blacksmith-signer restore --role daily --out daily.json --seed-file daily.seed --pass-file pass.txt";
+    let flags = ParsedFlags::parse(
+        "restore",
+        args,
+        &["--role", "--out", "--seed", "--seed-file", "--pass-file"],
+        &["--fast-kdf", "--force"],
+    )?;
+
+    let role_str = flags
+        .require("restore", "--role", EXAMPLE)?
+        .to_ascii_lowercase();
     let role = match role_str.as_str() {
         "daily" => KeyRole::Daily,
         "recovery" => KeyRole::Recovery,
         other => return Err(format!("invalid --role '{other}' (expected 'daily' or 'recovery')")),
     };
-    let out_path = PathBuf::from(require_flag(args, "--out")?);
-    let pass_file = flag_value(args, "--pass-file").map(PathBuf::from);
-    let seed_str = match flag_value(args, "--seed") {
-        Some(s) => s,
-        None => read_secret_line("Enter paper backup seed (bkv1-...): ")?,
+    let out_path = PathBuf::from(flags.require("restore", "--out", EXAMPLE)?);
+    let pass_file = flags.get("--pass-file").map(PathBuf::from);
+    let force = flags.has("--force");
+
+    let seed_str = match (flags.get("--seed"), flags.get("--seed-file")) {
+        (Some(_), Some(_)) => {
+            return Err("pass either --seed or --seed-file, not both".into());
+        }
+        (Some(s), None) => s.to_string(),
+        (None, Some(path)) => read_secret_file(Path::new(path), "seed file")?,
+        (None, None) => {
+            if !io::stdin().is_terminal() {
+                return Err(format!(
+                    "missing --seed or --seed-file in non-interactive mode (no TTY attached); \
+                     pass --seed-file <mode-0600-file> (e.g. {EXAMPLE})"
+                ));
+            }
+            read_secret_line("Enter paper backup seed (bkv1-...): ")?
+        }
     };
 
     let kp = restore_keypair_from_seed_backup(&seed_str).map_err(|e| e.to_string())?;
-    let pass = resolve_passphrase(pass_file.as_deref(), &out_path.display().to_string(), true)?;
-    let kdf = if has_flag(args, "--fast-kdf") {
+    let expected_pk_hex = bytes_to_hex(&kp.pk.0);
+
+    if out_path.exists() && !force {
+        if let Ok(existing) = read_keystore_file(&out_path) {
+            if existing.role == role && existing.public_key.eq_ignore_ascii_case(&expected_pk_hex) {
+                let out = json!({
+                    "status": "already_restored",
+                    "protocol": PROTOCOL_VERSION,
+                    "role": existing.role,
+                    "path": out_path,
+                    "publicKey": existing.public_key,
+                    "fingerprint": existing.fingerprint,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "refusing to overwrite existing keystore '{}' with a different key (pass --force to overwrite)",
+            out_path.display()
+        ));
+    }
+
+    let pass = resolve_passphrase(
+        pass_file.as_deref(),
+        &out_path.display().to_string(),
+        true,
+        EXAMPLE,
+    )?;
+    let kdf = if flags.has("--fast-kdf") {
         KdfParams::fast_for_test()
     } else {
         KdfParams::default()
@@ -295,19 +479,39 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
-    let raw_op = if let Some(hex_str) = flag_value(args, "--op-hex") {
-        hex_to_bytes(&hex_str, None).map_err(|e| e.to_string())?
-    } else {
-        let file = PathBuf::from(require_flag(args, "--file")?);
-        let text = fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        if let Ok(env) = serde_json::from_str::<SignedEnvelope>(&text) {
-            let (op_bytes, _, _, _) = env.validate().map_err(|e| e.to_string())?;
-            op_bytes
-        } else if let Ok(intent) = serde_json::from_str::<UnsignedIntent>(&text) {
-            let (op_bytes, _, _) = intent.validate().map_err(|e| e.to_string())?;
-            op_bytes
-        } else {
-            return Err("file is neither a valid UnsignedIntent nor SignedEnvelope JSON".into());
+    if wants_help(args) {
+        print!("{}", help::INSPECT_HELP);
+        return Ok(());
+    }
+    let flags = ParsedFlags::parse("inspect", args, &["--file", "--op-hex"], &[])?;
+
+    let raw_op = match (flags.get("--file"), flags.get("--op-hex")) {
+        (Some(_), Some(_)) => {
+            return Err("pass either --file or --op-hex, not both".into());
+        }
+        (None, Some(hex_str)) => hex_to_bytes(hex_str, None).map_err(|e| e.to_string())?,
+        (Some(file_str), None) => {
+            let file = PathBuf::from(file_str);
+            let text =
+                fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+            if let Ok(env) = serde_json::from_str::<SignedEnvelope>(&text) {
+                let (op_bytes, _, _, _) = env.validate().map_err(|e| e.to_string())?;
+                op_bytes
+            } else if let Ok(intent) = serde_json::from_str::<UnsignedIntent>(&text) {
+                let (op_bytes, _, _) = intent.validate().map_err(|e| e.to_string())?;
+                op_bytes
+            } else {
+                return Err(
+                    "file is neither a valid UnsignedIntent nor SignedEnvelope JSON".into(),
+                );
+            }
+        }
+        (None, None) => {
+            return Err(
+                "missing required input: pass --file <intent-or-envelope.json> or --op-hex <0x...> \
+                 (e.g. blacksmith-signer inspect --file pay.intent.json; run `blacksmith-signer inspect --help`)"
+                    .into(),
+            );
         }
     };
 
@@ -317,59 +521,88 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
 }
 
 fn load_optional_key(
-    ks_flag: Option<String>,
-    pass_flag: Option<String>,
+    ks_flag: Option<&str>,
+    pass_flag: Option<&str>,
     fallback_pass_file: Option<&Path>,
     role_label: &str,
+    example: &str,
 ) -> Result<Option<pq_core::slh_dsa::Keypair>, String> {
     let Some(ks_path) = ks_flag else {
         return Ok(None);
     };
-    let ks = read_keystore_file(Path::new(&ks_path)).map_err(|e| e.to_string())?;
+    let ks = read_keystore_file(Path::new(ks_path)).map_err(|e| e.to_string())?;
     let explicit = pass_flag.map(PathBuf::from);
     let pass = resolve_passphrase(
         explicit.as_deref().or(fallback_pass_file),
         &format!("{role_label} ({ks_path})"),
         false,
+        example,
     )?;
     let kp = decrypt_keystore(&ks, &pass).map_err(|e| e.to_string())?;
     Ok(Some(kp))
 }
 
-fn load_keyset_from_args(args: &[String]) -> Result<SignerKeySet, String> {
-    let pass_file = flag_value(args, "--pass-file").map(PathBuf::from);
+fn load_keyset_from_flags(flags: &ParsedFlags, example: &str) -> Result<SignerKeySet, String> {
+    let pass_file = flags.get("--pass-file").map(PathBuf::from);
     Ok(SignerKeySet {
         daily: load_optional_key(
-            flag_value(args, "--daily-keystore"),
+            flags.get("--daily-keystore"),
             None,
             pass_file.as_deref(),
             "Daily keystore",
+            example,
         )?,
         recovery: load_optional_key(
-            flag_value(args, "--recovery-keystore"),
-            flag_value(args, "--recovery-pass-file"),
+            flags.get("--recovery-keystore"),
+            flags.get("--recovery-pass-file"),
             pass_file.as_deref(),
             "Recovery keystore",
+            example,
         )?,
         new_daily: load_optional_key(
-            flag_value(args, "--new-daily-keystore"),
-            flag_value(args, "--new-daily-pass-file"),
+            flags.get("--new-daily-keystore"),
+            flags.get("--new-daily-pass-file"),
             pass_file.as_deref(),
             "New Daily keystore",
+            example,
         )?,
         new_recovery: load_optional_key(
-            flag_value(args, "--new-recovery-keystore"),
-            flag_value(args, "--new-recovery-pass-file"),
+            flags.get("--new-recovery-keystore"),
+            flags.get("--new-recovery-pass-file"),
             pass_file.as_deref(),
             "New Recovery keystore",
+            example,
         )?,
     })
 }
 
 fn cmd_sign(args: &[String]) -> Result<(), String> {
-    let intent_path = PathBuf::from(require_flag(args, "--intent-file")?);
-    let out_path = PathBuf::from(require_flag(args, "--out-file")?);
-    let auto_approve = has_flag(args, "--yes");
+    if wants_help(args) {
+        print!("{}", help::SIGN_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str = "blacksmith-signer sign --intent-file pay.intent.json --out-file pay.signed.json --daily-keystore daily.json --pass-file pass.txt --yes";
+    let flags = ParsedFlags::parse(
+        "sign",
+        args,
+        &[
+            "--intent-file",
+            "--out-file",
+            "--daily-keystore",
+            "--recovery-keystore",
+            "--new-daily-keystore",
+            "--new-recovery-keystore",
+            "--pass-file",
+            "--recovery-pass-file",
+            "--new-daily-pass-file",
+            "--new-recovery-pass-file",
+        ],
+        &["--yes"],
+    )?;
+
+    let intent_path = PathBuf::from(flags.require("sign", "--intent-file", EXAMPLE)?);
+    let out_path = PathBuf::from(flags.require("sign", "--out-file", EXAMPLE)?);
+    let auto_approve = flags.has("--yes");
 
     let text = fs::read_to_string(&intent_path)
         .map_err(|e| format!("read {}: {e}", intent_path.display()))?;
@@ -383,7 +616,7 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
         TerminalApprover.approve("offline-cli", &summary)?;
     }
 
-    let keys = load_keyset_from_args(args)?;
+    let keys = load_keyset_from_flags(&flags, EXAMPLE)?;
 
     let sigs = sign_operation_with_keyset(&op_bytes, &decoded.body, &keys)
         .map_err(|(code, msg)| format!("{code}: {msg}"))?;
@@ -411,12 +644,12 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_pk(pk_flag: Option<String>, ks_flag: Option<String>) -> Result<Option<[u8; 32]>, String> {
+fn resolve_pk(pk_flag: Option<&str>, ks_flag: Option<&str>) -> Result<Option<[u8; 32]>, String> {
     if let Some(hex_pk) = pk_flag {
-        return Ok(Some(hex_to_fixed::<32>(&hex_pk).map_err(|e| e.to_string())?));
+        return Ok(Some(hex_to_fixed::<32>(hex_pk).map_err(|e| e.to_string())?));
     }
     if let Some(ks_path) = ks_flag {
-        let ks = read_keystore_file(Path::new(&ks_path)).map_err(|e| e.to_string())?;
+        let ks = read_keystore_file(Path::new(ks_path)).map_err(|e| e.to_string())?;
         return Ok(Some(
             hex_to_fixed::<32>(&ks.public_key).map_err(|e| e.to_string())?,
         ));
@@ -425,7 +658,26 @@ fn resolve_pk(pk_flag: Option<String>, ks_flag: Option<String>) -> Result<Option
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let env_path = PathBuf::from(require_flag(args, "--envelope-file")?);
+    if wants_help(args) {
+        print!("{}", help::VERIFY_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str =
+        "blacksmith-signer verify --envelope-file pay.signed.json --daily-keystore daily.json";
+    let flags = ParsedFlags::parse(
+        "verify",
+        args,
+        &[
+            "--envelope-file",
+            "--daily-pk",
+            "--daily-keystore",
+            "--recovery-pk",
+            "--recovery-keystore",
+        ],
+        &[],
+    )?;
+
+    let env_path = PathBuf::from(flags.require("verify", "--envelope-file", EXAMPLE)?);
     let text = fs::read_to_string(&env_path)
         .map_err(|e| format!("read {}: {e}", env_path.display()))?;
     let envelope: SignedEnvelope =
@@ -433,14 +685,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let (op_bytes, decoded, op_id, sigs) = envelope.validate().map_err(|e| e.to_string())?;
     let summary = summarize_operation(&op_bytes).map_err(|e| e.to_string())?;
 
-    let daily_pk = resolve_pk(
-        flag_value(args, "--daily-pk"),
-        flag_value(args, "--daily-keystore"),
-    )?;
-    let recovery_pk = resolve_pk(
-        flag_value(args, "--recovery-pk"),
-        flag_value(args, "--recovery-keystore"),
-    )?;
+    let daily_pk = resolve_pk(flags.get("--daily-pk"), flags.get("--daily-keystore"))?;
+    let recovery_pk = resolve_pk(flags.get("--recovery-pk"), flags.get("--recovery-keystore"))?;
 
     let (valid, reason) = verify_operation_signatures(
         &op_bytes,
@@ -465,13 +711,37 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {
-    let port: u16 = flag_value(args, "--port")
-        .unwrap_or_else(|| "0".to_string())
-        .parse()
-        .map_err(|_| "invalid --port".to_string())?;
-    let origin = require_flag(args, "--origin")?;
+    if wants_help(args) {
+        print!("{}", help::DAEMON_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str = "blacksmith-signer daemon --port 8766 --origin http://127.0.0.1:8765 --daily-keystore daily.json --pass-file pass.txt";
+    let flags = ParsedFlags::parse(
+        "daemon",
+        args,
+        &[
+            "--port",
+            "--origin",
+            "--daily-keystore",
+            "--recovery-keystore",
+            "--new-daily-keystore",
+            "--new-recovery-keystore",
+            "--pass-file",
+            "--recovery-pass-file",
+            "--new-daily-pass-file",
+            "--new-recovery-pass-file",
+        ],
+        &[],
+    )?;
 
-    let keys = load_keyset_from_args(args)?;
+    let port: u16 = flags
+        .get("--port")
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| "invalid --port (expected 0..65535)".to_string())?;
+    let origin = flags.require("daemon", "--origin", EXAMPLE)?;
+
+    let keys = load_keyset_from_flags(&flags, EXAMPLE)?;
 
     let token = SessionToken::generate()?;
     let cfg = DaemonConfig::localhost(port, vec![origin], token.clone());
@@ -489,10 +759,25 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_evidence(args: &[String]) -> Result<(), String> {
-    let profile_path = PathBuf::from(require_flag(args, "--profile")?);
-    let obs_path = PathBuf::from(require_flag(args, "--observations")?);
-    let now: u64 = match flag_value(args, "--now") {
-        Some(v) => v.parse().map_err(|_| "invalid --now".to_string())?,
+    if wants_help(args) {
+        print!("{}", help::EVIDENCE_HELP);
+        return Ok(());
+    }
+    const EXAMPLE: &str =
+        "blacksmith-signer evidence --profile profile.json --observations obs.json";
+    let flags = ParsedFlags::parse(
+        "evidence",
+        args,
+        &["--profile", "--observations", "--now", "--beacon-url"],
+        &[],
+    )?;
+
+    let profile_path = PathBuf::from(flags.require("evidence", "--profile", EXAMPLE)?);
+    let obs_path = PathBuf::from(flags.require("evidence", "--observations", EXAMPLE)?);
+    let now: u64 = match flags.get("--now") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| "invalid --now (expected Unix timestamp in seconds)".to_string())?,
         None => SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -503,8 +788,8 @@ fn cmd_evidence(args: &[String]) -> Result<(), String> {
         &fs::read_to_string(&profile_path).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    if let Some(beacon_url) = flag_value(args, "--beacon-url") {
-        let cp = fetch_finalized_checkpoint(&beacon_url).map_err(|e| e.to_string())?;
+    if let Some(beacon_url) = flags.get("--beacon-url") {
+        let cp = fetch_finalized_checkpoint(beacon_url).map_err(|e| e.to_string())?;
         profile.consensus_checkpoint = Some(cp);
     }
     let observations: Vec<RpcObservation> = serde_json::from_str(
@@ -518,16 +803,39 @@ fn cmd_evidence(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_help(args: &[String]) -> Result<(), String> {
+    if let Some(sub) = args.first() {
+        if let Some(text) = help::subcommand_help(sub) {
+            print!("{text}");
+            Ok(())
+        } else {
+            Err(format!(
+                "unknown subcommand '{sub}' (run `blacksmith-signer --help` for available subcommands)"
+            ))
+        }
+    } else {
+        print!("{}", help::TOP_HELP);
+        Ok(())
+    }
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
-        return Err(
-            "Usage: blacksmith-signer <keygen|export-seed|restore|inspect|sign|verify|daemon|evidence> [flags]"
-                .into(),
-        );
+        eprint!("{}", help::TOP_HELP);
+        return Err("missing subcommand".into());
     };
     let rest = &args[1..];
     match cmd {
+        "--help" | "-h" => {
+            print!("{}", help::TOP_HELP);
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("blacksmith-signer {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "help" => cmd_help(rest),
         "keygen" => cmd_keygen(rest),
         "export-seed" => cmd_export_seed(rest),
         "restore" => cmd_restore(rest),
@@ -536,7 +844,9 @@ fn run() -> Result<(), String> {
         "verify" => cmd_verify(rest),
         "daemon" => cmd_daemon(rest),
         "evidence" => cmd_evidence(rest),
-        other => Err(format!("unknown subcommand: {other}")),
+        other => Err(format!(
+            "unknown subcommand '{other}' (run `blacksmith-signer --help` for available subcommands)"
+        )),
     }
 }
 
