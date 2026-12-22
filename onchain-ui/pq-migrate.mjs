@@ -16,9 +16,110 @@ import {
   nativeOutValue,
 } from './kernel.mjs';
 import { EVIDENCE_STATE } from '../pq-protocol/evidence.mjs';
+import { GAS_BOUNDS, ZERO_BYTES32 } from '../pq-protocol/constants.mjs';
 import { readJson, removeKey, writeJson } from './pq-state.mjs';
 
 const LS_MIG_PREFIX = 'v1w-pq-mig-v1-';
+const MIN_EFFECTIVE_GAS_PRICE_WEI = 1_000_000_000n; // 1 gwei floor for dust checks
+const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
+
+function fmtEthShort(wei) {
+  const w = BigInt(wei || 0n);
+  const whole = w / 10n ** 18n;
+  const frac = ((w % 10n ** 18n) * 10000n) / 10n ** 18n;
+  return `${whole}.${frac.toString().padStart(4, '0')} ETH`;
+}
+
+/**
+ * Evaluate pre-migration recovery readiness and L1 PQ gas-dust viability before sweeping ETH
+ * into an immutable PQ Vault.
+ */
+export function evaluatePreMigrationChecks({
+  destDailyPk,
+  destRecoveryPk,
+  recoveryReadinessConfirmed,
+  destBalanceWei = 0n,
+  totalSweepWei = 0n,
+  baseFeePerGas,
+}) {
+  const warnings = [];
+
+  if (destRecoveryPk !== undefined) {
+    const rec = String(destRecoveryPk || '').toLowerCase();
+    if (!BYTES32_RE.test(rec) || rec === ZERO_BYTES32) {
+      return {
+        ok: false,
+        blockedBy: 'invalid_recovery_pk',
+        reason:
+          'Destination PQ Vault has a missing or zero recoveryPk. Refusing migration into an unrecoverable vault.',
+        warnings,
+        pqGasCheck: null,
+      };
+    }
+    if (destDailyPk !== undefined && rec === String(destDailyPk || '').toLowerCase()) {
+      return {
+        ok: false,
+        blockedBy: 'invalid_recovery_pk',
+        reason:
+          'Destination PQ Vault dailyPk and recoveryPk are identical. Refusing migration.',
+        warnings,
+        pqGasCheck: null,
+      };
+    }
+  }
+
+  if (recoveryReadinessConfirmed === false) {
+    return {
+      ok: false,
+      blockedBy: 'recovery_readiness',
+      reason:
+        'Confirm offline recovery key backup and vault descriptor verification (`blacksmith-signer verify-descriptor`) before migrating into an immutable PQ Vault.',
+      warnings,
+      pqGasCheck: null,
+    };
+  }
+
+  let pqGasCheck = null;
+  if (baseFeePerGas !== undefined && baseFeePerGas !== null) {
+    const rawPrice = BigInt(baseFeePerGas);
+    const effectiveGasPriceWei = rawPrice > MIN_EFFECTIVE_GAS_PRICE_WEI ? rawPrice : MIN_EFFECTIVE_GAS_PRICE_WEI;
+    const minPqGasDustWei = GAS_BOUNDS.BUDGET_ORDINARY_GAS * effectiveGasPriceWei;
+    const recommendedPqGasWei =
+      (GAS_BOUNDS.BUDGET_ORDINARY_GAS + GAS_BOUNDS.BUDGET_HEAVY_GAS) * effectiveGasPriceWei;
+    const projectedVaultEthWei = BigInt(destBalanceWei || 0n) + BigInt(totalSweepWei || 0n);
+
+    pqGasCheck = {
+      effectiveGasPriceWei: effectiveGasPriceWei.toString(),
+      minPqGasDustWei: minPqGasDustWei.toString(),
+      recommendedPqGasWei: recommendedPqGasWei.toString(),
+      projectedVaultEthWei: projectedVaultEthWei.toString(),
+      sufficientForOrdinary: projectedVaultEthWei >= minPqGasDustWei,
+      sufficientForRecovery: projectedVaultEthWei >= recommendedPqGasWei,
+    };
+
+    if (projectedVaultEthWei < minPqGasDustWei) {
+      return {
+        ok: false,
+        blockedBy: 'pq_gas_dust',
+        reason:
+          `Insufficient ETH for L1 PQ gas dust: projected vault balance (${fmtEthShort(projectedVaultEthWei)}) ` +
+          `is below the minimum ordinary PQ operation gas reserve (${fmtEthShort(minPqGasDustWei)} at ` +
+          `${effectiveGasPriceWei / 1_000_000_000n} gwei). Add ETH or wait for lower L1 fees before migrating.`,
+        warnings,
+        pqGasCheck,
+      };
+    }
+
+    if (projectedVaultEthWei < recommendedPqGasWei) {
+      warnings.push(
+        `Projected vault balance (${fmtEthShort(projectedVaultEthWei)}) covers ordinary PAY gas ` +
+          `but is below the recommended ${fmtEthShort(recommendedPqGasWei)} reserve for heavy key rotation / recovery.`
+      );
+    }
+  }
+
+  return { ok: true, blockedBy: null, reason: null, warnings, pqGasCheck };
+}
 
 function journalKey(chainId, legacyAa, destVault) {
   return `${LS_MIG_PREFIX}${chainId}-${String(legacyAa).toLowerCase()}-${String(destVault).toLowerCase()}`;
@@ -51,6 +152,11 @@ export function planV1Migration({
   destVault,
   destDeployed,
   destEvidenceState,
+  destDailyPk,
+  destRecoveryPk,
+  destBalanceWei = 0n,
+  recoveryReadinessConfirmed,
+  baseFeePerGas,
   prefundWei,
   testTransferWei = 0n,
   existingJournal = null,
@@ -155,6 +261,24 @@ export function planV1Migration({
     }
   }
 
+  const totalSweepWei = steps.reduce((acc, s) => acc + BigInt(s.amountWei || 0n), 0n);
+  const preCheck = evaluatePreMigrationChecks({
+    destDailyPk,
+    destRecoveryPk,
+    recoveryReadinessConfirmed,
+    destBalanceWei,
+    totalSweepWei,
+    baseFeePerGas,
+  });
+  if (!preCheck.ok) {
+    return {
+      ok: false,
+      blockedBy: preCheck.blockedBy,
+      reason: preCheck.reason,
+      pqGasCheck: preCheck.pqGasCheck,
+    };
+  }
+
   const nextStep = steps.find((s) => s.status !== 'confirmed') || null;
   return {
     ok: true,
@@ -166,11 +290,15 @@ export function planV1Migration({
     legacyEthWei: eth.toString(),
     legacyDepositWei: dep.toString(),
     prefundWei: prefund.toString(),
+    totalSweepWei: totalSweepWei.toString(),
+    pqGasCheck: preCheck.pqGasCheck,
+    warnings: preCheck.warnings,
     steps,
     nextStep,
     complete: steps.length > 0 && !nextStep,
     nothingSpendable: steps.length === 0,
     caveats: [
+      ...preCheck.warnings,
       'ERC-20 tokens remain in your legacy V1 Kernel (first-release PQ Vault holds Ethereum L1 native ETH only).',
       'Moving ETH does not revoke existing ERC-20 approvals on your legacy Kernel, and old addresses can still receive funds.',
     ],

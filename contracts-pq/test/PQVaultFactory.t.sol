@@ -109,5 +109,13 @@ contract PQVaultFactoryTest is Test {
         assertTrue(v != address(0));
         assertTrue(f != address(0));
         assertTrue(v != f);
+
+        // Byte-for-byte parity with offline `blacksmith-signer predict-vault`
+        bytes32 salt = bytes32(uint256(42));
+        bytes32 initCodeHash = keccak256(
+            abi.encodePacked(type(PQVault).creationCode, abi.encode(v, PROFILE_ID, DAILY_PK, RECOVERY_PK))
+        );
+        address predicted = address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), f, salt, initCodeHash)))));
+        assertEq(predicted, 0x574b09fB5fBAA1c9FD43068dDd9e1F1A271958e7, "CREATE2 parity with blacksmith-signer");
     }
 }

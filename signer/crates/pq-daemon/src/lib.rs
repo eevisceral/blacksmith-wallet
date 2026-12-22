@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,9 @@ use pq_core::codec::{
 };
 use pq_core::constants::{PROTOCOL_VERSION, SIGNED_ENVELOPE_MAX_BYTES};
 use pq_core::envelope::{summarize_operation, HumanSummary, SignedEnvelope, UnsignedIntent};
-use pq_core::slh_dsa::{sign_external, verify_external, Keypair};
+use pq_core::slh_dsa::{
+    sign_external, sign_external_deterministic, verify_external, CryptoError, Keypair,
+};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -178,6 +181,8 @@ struct DaemonState {
     approver: Arc<dyn ApprovalBoundary>,
     approval_lock: Mutex<()>,
     used_correlations: Mutex<HashSet<String>>,
+    /// Latched true on any internal `SelfVerificationFailed` fault to defeat ineffective fault attacks.
+    fault_locked: AtomicBool,
 }
 
 pub struct LoopbackDaemon {
@@ -202,8 +207,13 @@ impl LoopbackDaemon {
                 approver,
                 approval_lock: Mutex::new(()),
                 used_correlations: Mutex::new(HashSet::new()),
+                fault_locked: AtomicBool::new(false),
             }),
         })
+    }
+
+    pub fn is_fault_locked(&self) -> bool {
+        self.state.fault_locked.load(Ordering::SeqCst)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -292,8 +302,13 @@ impl DaemonState {
         // 4. Route dispatch
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/health") => {
+                let status = if self.fault_locked.load(Ordering::SeqCst) {
+                    "fault_locked"
+                } else {
+                    "ok"
+                };
                 let resp = HealthResponse {
-                    status: "ok".to_string(),
+                    status: status.to_string(),
                     protocol: PROTOCOL_VERSION.to_string(),
                     daily_pk: self.keys.daily.as_ref().map(|k| k.pk.to_hex()),
                     daily_fingerprint: self
@@ -336,6 +351,16 @@ impl DaemonState {
     }
 
     fn handle_sign(&self, stream: &mut TcpStream, body: &[u8], origin: Option<&str>) {
+        if self.fault_locked.load(Ordering::SeqCst) {
+            return write_error(
+                stream,
+                423,
+                origin,
+                "SIGNER_FAULT_LOCKED",
+                "signer halted after internal self-verification failure (possible fault attack); inspect hardware/memory and restart",
+            );
+        }
+
         let req: SignRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => return write_error(stream, 400, origin, "INVALID_JSON", e.to_string()),
@@ -396,6 +421,18 @@ impl DaemonState {
         // Sign with required authority key(s) + verify-before-export
         let signatures = match sign_operation_with_keyset(&op_bytes, &decoded.body, &self.keys) {
             Ok(sigs) => sigs,
+            Err(("SELF_VERIFICATION_FAILED", msg)) => {
+                self.fault_locked.store(true, Ordering::SeqCst);
+                return write_error(
+                    stream,
+                    500,
+                    origin,
+                    "SIGNER_FAULT_LOCKED",
+                    format!(
+                        "signer halted after internal self-verification failure ({msg}); inspect hardware/memory and restart"
+                    ),
+                );
+            }
             Err((code, msg)) => return write_error(stream, 400, origin, code, msg),
         };
 
@@ -467,10 +504,31 @@ impl DaemonState {
     }
 }
 
+fn sign_one(msg: &[u8], kp: &Keypair, deterministic: bool) -> Result<Vec<u8>, (&'static str, String)> {
+    let res = if deterministic {
+        sign_external_deterministic(msg, &kp.sk)
+    } else {
+        sign_external(msg, &kp.sk)
+    };
+    res.map_err(|e| match e {
+        CryptoError::SelfVerificationFailed => ("SELF_VERIFICATION_FAILED", e.to_string()),
+        other => ("SIGN_FAILED", other.to_string()),
+    })
+}
+
 pub fn sign_operation_with_keyset(
     op_bytes: &[u8],
     body: &OperationBody,
     keys: &SignerKeySet,
+) -> Result<Vec<Vec<u8>>, (&'static str, String)> {
+    sign_operation_with_keyset_mode(op_bytes, body, keys, false)
+}
+
+pub fn sign_operation_with_keyset_mode(
+    op_bytes: &[u8],
+    body: &OperationBody,
+    keys: &SignerKeySet,
+    deterministic: bool,
 ) -> Result<Vec<Vec<u8>>, (&'static str, String)> {
     match body {
         OperationBody::Pay { .. } | OperationBody::Void => {
@@ -478,8 +536,7 @@ pub fn sign_operation_with_keyset(
                 .daily
                 .as_ref()
                 .ok_or(("MISSING_KEY", "daily key not loaded".to_string()))?;
-            let sig = sign_external(op_bytes, &daily.sk)
-                .map_err(|e| ("SIGN_FAILED", e.to_string()))?;
+            let sig = sign_one(op_bytes, daily, deterministic)?;
             Ok(vec![sig])
         }
         OperationBody::CancelRecovery { .. } => {
@@ -487,8 +544,7 @@ pub fn sign_operation_with_keyset(
                 .recovery
                 .as_ref()
                 .ok_or(("MISSING_KEY", "recovery key not loaded".to_string()))?;
-            let sig =
-                sign_external(op_bytes, &rec.sk).map_err(|e| ("SIGN_FAILED", e.to_string()))?;
+            let sig = sign_one(op_bytes, rec, deterministic)?;
             Ok(vec![sig])
         }
         OperationBody::StartRecovery {
@@ -513,16 +569,13 @@ pub fn sign_operation_with_keyset(
                     "loaded new keys do not match START_RECOVERY target public keys".to_string(),
                 ));
             }
-            let s_rec = sign_external(op_bytes, &rec.sk)
-                .map_err(|e| ("SIGN_FAILED", e.to_string()))?;
+            let s_rec = sign_one(op_bytes, rec, deterministic)?;
             let poss_d = encode_possession_message(KeyRole::Daily, op_bytes)
                 .map_err(|e| (e.code, e.message))?;
             let poss_r = encode_possession_message(KeyRole::Recovery, op_bytes)
                 .map_err(|e| (e.code, e.message))?;
-            let s_nd = sign_external(&poss_d, &nd.sk)
-                .map_err(|e| ("SIGN_FAILED", e.to_string()))?;
-            let s_nr = sign_external(&poss_r, &nr.sk)
-                .map_err(|e| ("SIGN_FAILED", e.to_string()))?;
+            let s_nd = sign_one(&poss_d, nd, deterministic)?;
+            let s_nr = sign_one(&poss_r, nr, deterministic)?;
             Ok(vec![s_rec, s_nd, s_nr])
         }
         OperationBody::Rotate {
@@ -538,10 +591,8 @@ pub fn sign_operation_with_keyset(
                 .recovery
                 .as_ref()
                 .ok_or(("MISSING_KEY", "current recovery key not loaded".to_string()))?;
-            let s_daily = sign_external(op_bytes, &daily.sk)
-                .map_err(|e| ("SIGN_FAILED", e.to_string()))?;
-            let s_rec = sign_external(op_bytes, &rec.sk)
-                .map_err(|e| ("SIGN_FAILED", e.to_string()))?;
+            let s_daily = sign_one(op_bytes, daily, deterministic)?;
+            let s_rec = sign_one(op_bytes, rec, deterministic)?;
             let mut out = vec![s_daily, s_rec];
             if matches!(change_mask, ChangeMask::Daily | ChangeMask::Both) {
                 let nd = keys.new_daily.as_ref().ok_or((
@@ -556,10 +607,7 @@ pub fn sign_operation_with_keyset(
                 }
                 let poss_d = encode_possession_message(KeyRole::Daily, op_bytes)
                     .map_err(|e| (e.code, e.message))?;
-                out.push(
-                    sign_external(&poss_d, &nd.sk)
-                        .map_err(|e| ("SIGN_FAILED", e.to_string()))?,
-                );
+                out.push(sign_one(&poss_d, nd, deterministic)?);
             }
             if matches!(change_mask, ChangeMask::Recovery | ChangeMask::Both) {
                 let nr = keys.new_recovery.as_ref().ok_or((
@@ -574,10 +622,7 @@ pub fn sign_operation_with_keyset(
                 }
                 let poss_r = encode_possession_message(KeyRole::Recovery, op_bytes)
                     .map_err(|e| (e.code, e.message))?;
-                out.push(
-                    sign_external(&poss_r, &nr.sk)
-                        .map_err(|e| ("SIGN_FAILED", e.to_string()))?,
-                );
+                out.push(sign_one(&poss_r, nr, deterministic)?);
             }
             Ok(out)
         }
@@ -768,7 +813,9 @@ fn status_text(code: u16) -> &'static str {
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        423 => "Locked",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         _ => "Error",
     }
 }
@@ -1260,6 +1307,105 @@ mod tests {
         assert_eq!(st, 200, "START_RECOVERY failed: {body}");
         let sr_resp: SignResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(sr_resp.envelope.signatures.len(), 3);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn locks_daemon_immediately_on_self_verification_failure() {
+        use pq_core::slh_dsa::SecretKey;
+
+        // Corrupt 1 bit of pk_root inside the in-memory SecretKey to simulate a transient
+        // memory/register fault during signing that triggers mandatory SelfVerificationFailed.
+        let good = keygen_from_seed(&[0x55u8; 48]);
+        let mut faulty_sk = *good.sk.as_bytes();
+        faulty_sk[63] ^= 0x01;
+        let faulty_kp = Keypair {
+            pk: good.pk.clone(),
+            sk: SecretKey::from_bytes(faulty_sk),
+        };
+
+        let token = SessionToken::generate().unwrap();
+        let token_str = token.expose_for_session_setup().to_string();
+        let origin = "http://localhost:8765";
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let approver = Arc::new(TestApprover {
+            allow: true,
+            seen: seen.clone(),
+        });
+        let cfg = DaemonConfig::localhost(0, vec![origin.to_string()], token);
+        let daemon = LoopbackDaemon::bind(
+            cfg,
+            SignerKeySet {
+                daily: Some(faulty_kp),
+                recovery: None,
+                new_daily: None,
+                new_recovery: None,
+            },
+            approver,
+        )
+        .unwrap();
+        let addr = daemon.local_addr();
+        assert!(!daemon.is_fault_locked());
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                daemon.handle_one().unwrap();
+            }
+            assert!(daemon.is_fault_locked());
+        });
+
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+
+        // 1. First /v1/sign triggers SelfVerificationFailed -> 500 SIGNER_FAULT_LOCKED
+        let req1 = SignRequest {
+            correlation_id: "fault-1".to_string(),
+            expires_at: future_exp,
+            intent: make_pay_intent(),
+        };
+        let json1 = serde_json::to_string(&req1).unwrap();
+        let (st1, _, body1) = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/sign HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAuthorization: Bearer {token_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json1}",
+                json1.len()
+            ),
+        );
+        assert_eq!(st1, 500, "fault must return 500: {body1}");
+        assert!(body1.contains("SIGNER_FAULT_LOCKED"), "body1: {body1}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // 2. /v1/health reflects fault_locked status
+        let (st_h, _, body_h) = send_raw_http(
+            addr,
+            &format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAuthorization: Bearer {token_str}\r\n\r\n"),
+        );
+        assert_eq!(st_h, 200);
+        let health: HealthResponse = serde_json::from_str(&body_h).unwrap();
+        assert_eq!(health.status, "fault_locked");
+
+        // 3. Any subsequent /v1/sign is immediately refused with 423 SIGNER_FAULT_LOCKED
+        //    without even invoking the approval boundary.
+        let req2 = SignRequest {
+            correlation_id: "fault-2".to_string(),
+            expires_at: future_exp,
+            intent: make_pay_intent(),
+        };
+        let json2 = serde_json::to_string(&req2).unwrap();
+        let (st2, _, body2) = send_raw_http(
+            addr,
+            &format!(
+                "POST /v1/sign HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAuthorization: Bearer {token_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json2}",
+                json2.len()
+            ),
+        );
+        assert_eq!(st2, 423, "subsequent sign must be locked: {body2}");
+        assert!(body2.contains("SIGNER_FAULT_LOCKED"), "body2: {body2}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "approval must not be invoked once fault-locked");
 
         handle.join().unwrap();
     }

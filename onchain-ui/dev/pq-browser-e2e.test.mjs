@@ -581,6 +581,53 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
       ).trim();
       assert.equal(seqAfter, '1', 'ordinarySeq must advance to 1 onchain');
 
+      // Link-or-Wait retry guardrail E2E: simulate an in-flight submitted op at ordinarySeq 1
+      await js(`(() => {
+        const key = 'v1w-pq-journal-v1-' + ${JSON.stringify(predictedVault.toLowerCase())};
+        const farFuture = Math.floor(Date.now() / 1000) + 3600;
+        localStorage.setItem(key, JSON.stringify([
+          { id: '0xinflight01', kind: 'PQVault.pay', status: 'submitted', sequence: 1, validUntil: farFuture }
+        ]));
+        document.getElementById('pqInspectBtn').click();
+      })()`);
+      await waitJs(`document.getElementById('pqEvBadge')?.dataset?.state === 'verified'`, 15000);
+
+      // 1. Ambiguous retry without explicit Link must be blocked
+      await js(`(() => {
+        document.getElementById('pqSeqIn').value = '';
+        document.getElementById('pqToIn').value = ${JSON.stringify(recipient)};
+        document.getElementById('pqAmtIn').value = '0.1';
+        document.getElementById('pqDraftBtn').click();
+      })()`);
+      await waitJs(
+        `document.getElementById('note')?.className.includes('err') && /Link/i.test(document.getElementById('note')?.textContent || '') && /Wait/i.test(document.getElementById('note')?.textContent || '')`,
+        10000
+      );
+
+      // 2. Explicit Link (Sequence = 1) must succeed
+      await js(`(() => {
+        document.getElementById('pqSeqIn').value = '1';
+        document.getElementById('pqDraftBtn').click();
+      })()`);
+      await waitJs(
+        `document.getElementById('note')?.className.includes('ok') && /Linked to ordinarySeq 1/i.test(document.getElementById('note')?.textContent || '')`,
+        10000
+      );
+
+      // 3. Explicit Wait (finalizedTimestamp >= validUntil) must allow unlinked retry
+      await js(`(() => {
+        const key = 'v1w-pq-journal-v1-' + ${JSON.stringify(predictedVault.toLowerCase())};
+        localStorage.setItem(key, JSON.stringify([
+          { id: '0xinflight01', kind: 'PQVault.pay', status: 'submitted', sequence: 1, validUntil: 1 }
+        ]));
+        document.getElementById('pqSeqIn').value = '';
+        document.getElementById('pqDraftBtn').click();
+      })()`);
+      await waitJs(
+        `document.getElementById('note')?.className.includes('ok') && /finalized-expired/i.test(document.getElementById('note')?.textContent || '')`,
+        10000
+      );
+
       // Failure path 2: Disputed chain evidence (wrong expected code hash) blocks submission
       await js(`(() => {
         const setup = document.getElementById('pqSetupBox');

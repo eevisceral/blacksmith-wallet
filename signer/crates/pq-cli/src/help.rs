@@ -9,14 +9,17 @@ Usage:
   blacksmith-signer --help | -h | --version | -V
 
 Subcommands:
-  keygen       Generate encrypted Daily and Recovery SLH-DSA-SHA2-128s keystores
-  export-seed  Export a checksummed paper backup seed (bkv1-...) from a keystore
-  restore      Restore an encrypted keystore deterministically from a paper backup seed
-  inspect      Decode an UnsignedIntent, SignedEnvelope, or raw BKVLT001 op hex
-  sign         Approve and sign an UnsignedIntent into a SignedEnvelope JSON file
-  verify       Verify SLH-DSA-SHA2-128s signatures on a SignedEnvelope JSON file
-  daemon       Run the authenticated 127.0.0.1 loopback signer daemon for the UI
-  evidence     Evaluate block-pinned L1 chain evidence from RPC observations
+  keygen            Generate encrypted Daily and Recovery SLH-DSA-SHA2-128s keystores
+  export-seed       Export a checksummed paper backup seed (bkv1-...) from a keystore
+  restore           Restore an encrypted keystore deterministically from a paper backup seed
+  inspect           Decode an UnsignedIntent, SignedEnvelope, or raw BKVLT001 op hex
+  sign              Approve and sign an UnsignedIntent into a SignedEnvelope JSON file
+  verify            Verify SLH-DSA-SHA2-128s signatures on a SignedEnvelope JSON file
+  predict-vault     Deterministically compute the CREATE2 PQVault address offline
+  verify-descriptor Recompute and verify AccountDescriptor.vault against local keys
+  self-test         Run offline NIST ACVP FIPS 205 KATs and keystore/seed round-trip checks
+  daemon            Run the authenticated 127.0.0.1 loopback signer daemon for the UI
+  evidence          Evaluate block-pinned L1 chain evidence from RPC observations
 
 Run `blacksmith-signer <subcommand> --help` for flags, JSON output schema, and examples.
 All subcommands emit machine-readable JSON on stdout and diagnostics/prompts on stderr.
@@ -157,15 +160,21 @@ Passphrase & approval flags:
   --new-daily-pass-file <file>     Override passphrase file for --new-daily-keystore
   --new-recovery-pass-file <file>  Override passphrase file for --new-recovery-keystore
   --yes                            Approve headlessly without interactive `APPROVE` prompt
+  --deterministic                  Use FIPS 205 deterministic signing (opt_rand = pkSeed) instead of
+                                   hedged OS-CSPRNG signing, enabling two-build exfiltration checks
   -h, --help                       Show this help
 
 Output (stdout JSON):
-  { status, outFile, operationId, signatureCount, summary }
+  { status, outFile, operationId, signatureCount, deterministic, summary }
 
 Examples:
-  # Headless PAY signing (agent / automation after inspecting the intent)
+  # Headless PAY signing (default hedged OS-CSPRNG mode)
   blacksmith-signer sign --intent-file pay.intent.json --out-file pay.signed.json \\
     --daily-keystore daily.json --pass-file pass.txt --yes
+
+  # Deterministic signing for two-build / two-machine exfiltration cross-check
+  blacksmith-signer sign --intent-file pay.intent.json --out-file pay.det.json \\
+    --daily-keystore daily.json --pass-file pass.txt --deterministic --yes
 
   # Interactive ROTATE (both keys) with explicit terminal APPROVE confirmation
   blacksmith-signer sign --intent-file rotate.intent.json --out-file rotate.signed.json \\
@@ -259,6 +268,96 @@ Examples:
     --beacon-url https://ethereum-beacon-api.publicnode.com
 ";
 
+pub const PREDICT_VAULT_HELP: &str = "\
+blacksmith-signer predict-vault - Deterministically compute the CREATE2 PQVault address offline
+
+Usage:
+  blacksmith-signer predict-vault (--daily-keystore <file> | --daily-pk <0x...>) \\
+    (--recovery-keystore <file> | --recovery-pk <0x...>) [flags]
+
+Required flags (provide one Daily key and one Recovery key):
+  --daily-keystore <file>      Read Daily public key from an encrypted keystore (no passphrase needed)
+  --daily-pk <0x...>           32-byte Daily public key in 0x-prefixed hex
+  --recovery-keystore <file>   Read Recovery public key from an encrypted keystore (no passphrase needed)
+  --recovery-pk <0x...>        32-byte Recovery public key in 0x-prefixed hex
+
+Optional flags:
+  --factory <0x...>            PQVaultFactory address (default: first-release L1 factory)
+  --verifier <0x...>           SLH-DSA verifier address (default: first-release L1 verifier)
+  --profile-id <0x...>         32-byte profileId (default: first-release L1 profileId)
+  --salt <0x...>               32-byte CREATE2 salt (default: 0x00..00)
+  --expected-vault <0x...>     Fail closed (exit 1) if predicted address does not match
+  -h, --help                   Show this help
+
+Output (stdout JSON):
+  { protocol, vault, vaultChecksum, factory, verifier, profileId, salt, dailyPk, dailyFingerprint,
+    recoveryPk, recoveryFingerprint, initCodeHash, matched }
+
+Examples:
+  # Predict CREATE2 vault address from local keystores (zero network, no passphrase needed)
+  blacksmith-signer predict-vault --daily-keystore daily.json --recovery-keystore recovery.json
+
+  # Predict with explicit factory, verifier, salt, and fail-closed address check
+  blacksmith-signer predict-vault --factory 0x725b30b24daf3ad845470f522199ccb4a25481dc \\
+    --verifier 0x9f88421d5c60bd27ecc3f57d26bc5e3543e5816c \\
+    --daily-keystore daily.json --recovery-keystore recovery.json \\
+    --salt 0x0000000000000000000000000000000000000000000000000000000000000000 \\
+    --expected-vault 0x...
+";
+
+pub const VERIFY_DESCRIPTOR_HELP: &str = "\
+blacksmith-signer verify-descriptor - Recompute and verify AccountDescriptor.vault offline
+
+Usage:
+  blacksmith-signer verify-descriptor --descriptor-file <descriptor.json> \\
+    (--daily-keystore <file> | --daily-pk <0x...>) \\
+    (--recovery-keystore <file> | --recovery-pk <0x...>)
+
+Required flags:
+  --descriptor-file <file>     AccountDescriptor JSON file exported from the UI or operator
+  --daily-keystore <file>      Read Daily public key from an encrypted keystore (or pass --daily-pk)
+  --daily-pk <0x...>           32-byte Daily public key in 0x-prefixed hex
+  --recovery-keystore <file>   Read Recovery public key from an encrypted keystore (or pass --recovery-pk)
+  --recovery-pk <0x...>        32-byte Recovery public key in 0x-prefixed hex
+
+Optional flags:
+  -h, --help                   Show this help
+
+Output (stdout JSON):
+  { valid, protocol, vault, predictedVault, factory, verifier, profileId, salt,
+    dailyFingerprint, recoveryFingerprint, reason } (exits 0 when valid, 1 on mismatch)
+
+Examples:
+  # Verify an AccountDescriptor against local Daily and Recovery keystores before funding
+  blacksmith-signer verify-descriptor --descriptor-file vault.descriptor.json \\
+    --daily-keystore daily.json --recovery-keystore recovery.json
+";
+
+pub const SELF_TEST_HELP: &str = "\
+blacksmith-signer self-test - Offline NIST ACVP FIPS 205 KAT & keystore/seed verification
+
+Usage:
+  blacksmith-signer self-test [flags]
+
+Optional flags:
+  -h, --help   Show this help
+
+What it verifies (zero network access, never touches user keystores):
+  1. Embedded NIST ACVP FIPS 205 SLH-DSA-SHA2-128s keyGen, sigGen, and sigVer KATs
+  2. Paper seed backup (bkv1-...) export, deterministic restore, and typo-checksum rejection
+  3. Master phrase (bkv1m-...) deterministic dual-key derivation and checksum rejection
+  4. Encrypted keystore Argon2id + XChaCha20-Poly1305 round-trip and wrong-passphrase rejection
+  5. Offline CREATE2 PQVault address prediction determinism
+
+Output (stdout JSON):
+  { status, protocol, offline, checks: { nistAcvpKeyGen, nistAcvpSigGen, nistAcvpSigVer,
+    seedBackupRoundTrip, masterPhraseRoundTrip, keystoreEncryptDecrypt, create2PredictVault } }
+
+Examples:
+  # Run offline conformance self-test before generating production vault keys
+  blacksmith-signer self-test
+";
+
 pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
     match cmd {
         "keygen" => Some(KEYGEN_HELP),
@@ -267,6 +366,9 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "inspect" => Some(INSPECT_HELP),
         "sign" => Some(SIGN_HELP),
         "verify" => Some(VERIFY_HELP),
+        "predict-vault" => Some(PREDICT_VAULT_HELP),
+        "verify-descriptor" => Some(VERIFY_DESCRIPTOR_HELP),
+        "self-test" => Some(SELF_TEST_HELP),
         "daemon" => Some(DAEMON_HELP),
         "evidence" => Some(EVIDENCE_HELP),
         _ => None,

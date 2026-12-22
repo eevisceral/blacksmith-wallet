@@ -382,6 +382,9 @@ fn cli_help_version_and_subcommand_examples() {
         "inspect",
         "sign",
         "verify",
+        "predict-vault",
+        "verify-descriptor",
+        "self-test",
         "daemon",
         "evidence",
     ] {
@@ -556,6 +559,254 @@ fn cli_non_interactive_fail_fast_idempotency_and_flag_validation() {
         String::from_utf8_lossy(&mismatch.stderr).contains("--force"),
         "restore mismatch must suggest --force"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_predict_vault_verify_descriptor_and_offline_self_test() {
+    let dir = temp_dir("vault-verify");
+    let pass = dir.join("pass.txt");
+    write_pass_file(&pass, "vault-verify-passphrase-2026");
+
+    let daily = dir.join("daily.json");
+    let recovery = dir.join("recovery.json");
+    let attacker_rec = dir.join("attacker_rec.json");
+    let attacker_daily = dir.join("attacker_daily.json");
+
+    let _kg = run_cli(&[
+        "keygen",
+        "--daily-out",
+        daily.to_str().unwrap(),
+        "--recovery-out",
+        recovery.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+    let _kg_attacker = run_cli(&[
+        "keygen",
+        "--daily-out",
+        attacker_daily.to_str().unwrap(),
+        "--recovery-out",
+        attacker_rec.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+
+    let salt = "0x000000000000000000000000000000000000000000000000000000000000002a";
+    let predicted = run_cli(&[
+        "predict-vault",
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+        "--recovery-keystore",
+        recovery.to_str().unwrap(),
+        "--salt",
+        salt,
+    ]);
+    let vault_addr = predicted["vault"].as_str().unwrap();
+    assert_eq!(vault_addr.len(), 42);
+
+    // Matching --expected-vault succeeds
+    let matched = run_cli(&[
+        "predict-vault",
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+        "--recovery-keystore",
+        recovery.to_str().unwrap(),
+        "--salt",
+        salt,
+        "--expected-vault",
+        vault_addr,
+    ]);
+    assert_eq!(matched["matched"], true);
+
+    // Substituted recovery key must fail --expected-vault closed
+    let mismatch = Command::new(bin())
+        .args([
+            "predict-vault",
+            "--daily-keystore",
+            daily.to_str().unwrap(),
+            "--recovery-keystore",
+            attacker_rec.to_str().unwrap(),
+            "--salt",
+            salt,
+            "--expected-vault",
+            vault_addr,
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success(), "substituted recovery key must fail --expected-vault");
+
+    // AccountDescriptor verification passes for honest descriptor
+    let desc_path = dir.join("vault.descriptor.json");
+    let desc = serde_json::json!({
+        "version": PROTOCOL_VERSION,
+        "chainId": 1,
+        "vault": vault_addr,
+        "factory": predicted["factory"],
+        "verifier": predicted["verifier"],
+        "profileId": predicted["profileId"],
+        "salt": salt,
+    });
+    fs::write(&desc_path, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
+
+    let verified = run_cli(&[
+        "verify-descriptor",
+        "--descriptor-file",
+        desc_path.to_str().unwrap(),
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+        "--recovery-keystore",
+        recovery.to_str().unwrap(),
+    ]);
+    assert_eq!(verified["valid"], true);
+    assert_eq!(verified["predictedVault"], vault_addr);
+
+    // AccountDescriptor verification fails closed if recovery key does not match descriptor vault
+    let bad_desc = Command::new(bin())
+        .args([
+            "verify-descriptor",
+            "--descriptor-file",
+            desc_path.to_str().unwrap(),
+            "--daily-keystore",
+            daily.to_str().unwrap(),
+            "--recovery-keystore",
+            attacker_rec.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_desc.status.success(), "verify-descriptor must fail on recovery key substitution");
+    let bad_json: Value = serde_json::from_slice(&bad_desc.stdout).unwrap();
+    assert_eq!(bad_json["valid"], false);
+
+    // Offline self-test passes with structured JSON report
+    let st = run_cli(&["self-test"]);
+    assert_eq!(st["status"], "ok");
+    assert_eq!(st["offline"], true);
+    assert_eq!(st["checks"]["nistAcvpKeyGen"]["passed"], true);
+    assert_eq!(st["checks"]["nistAcvpSigGen"]["passed"], true);
+    assert_eq!(st["checks"]["nistAcvpSigVer"]["passed"], true);
+    assert_eq!(st["checks"]["seedBackupRoundTrip"]["passed"], true);
+    assert_eq!(st["checks"]["masterPhraseRoundTrip"]["passed"], true);
+    assert_eq!(st["checks"]["keystoreEncryptDecrypt"]["passed"], true);
+    assert_eq!(st["checks"]["create2PredictVault"]["passed"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_sign_deterministic_produces_identical_signatures_for_exfiltration_check() {
+    let dir = temp_dir("deterministic");
+    let pass = dir.join("pass.txt");
+    write_pass_file(&pass, "deterministic-passphrase-2026");
+
+    let daily = dir.join("daily.json");
+    let recovery = dir.join("recovery.json");
+    run_cli(&[
+        "keygen",
+        "--daily-out",
+        daily.to_str().unwrap(),
+        "--recovery-out",
+        recovery.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--fast-kdf",
+    ]);
+
+    let op = Operation {
+        chain_id: 1,
+        vault: [0x22u8; 20],
+        profile_id: derive_first_release_profile_id(),
+        key_epoch: 0,
+        sequence: 0,
+        valid_from: 1_800_000_000,
+        valid_until: 1_800_000_900,
+        body: OperationBody::Pay {
+            legs: vec![PayLeg {
+                recipient: [0x44u8; 20],
+                amount: parse_u256_be("100000000000000000").unwrap(),
+            }],
+        },
+    };
+    let intent_path = dir.join("pay.intent.json");
+    let intent = UnsignedIntent {
+        version: PROTOCOL_VERSION.to_string(),
+        operation_id: None,
+        op_hex: bytes_to_hex(&encode_operation(&op).unwrap()),
+        created_at: 1_800_000_000,
+    };
+    fs::write(&intent_path, serde_json::to_vec_pretty(&intent).unwrap()).unwrap();
+
+    let det1_path = dir.join("det1.signed.json");
+    let det2_path = dir.join("det2.signed.json");
+    let hedged_path = dir.join("hedged.signed.json");
+
+    let r1 = run_cli(&[
+        "sign",
+        "--intent-file",
+        intent_path.to_str().unwrap(),
+        "--out-file",
+        det1_path.to_str().unwrap(),
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--deterministic",
+        "--yes",
+    ]);
+    let r2 = run_cli(&[
+        "sign",
+        "--intent-file",
+        intent_path.to_str().unwrap(),
+        "--out-file",
+        det2_path.to_str().unwrap(),
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--deterministic",
+        "--yes",
+    ]);
+    let rh = run_cli(&[
+        "sign",
+        "--intent-file",
+        intent_path.to_str().unwrap(),
+        "--out-file",
+        hedged_path.to_str().unwrap(),
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+        "--pass-file",
+        pass.to_str().unwrap(),
+        "--yes",
+    ]);
+
+    assert_eq!(r1["deterministic"], true);
+    assert_eq!(r2["deterministic"], true);
+    assert_eq!(rh["deterministic"], false);
+
+    let env1: Value = serde_json::from_str(&fs::read_to_string(&det1_path).unwrap()).unwrap();
+    let env2: Value = serde_json::from_str(&fs::read_to_string(&det2_path).unwrap()).unwrap();
+    let envh: Value = serde_json::from_str(&fs::read_to_string(&hedged_path).unwrap()).unwrap();
+
+    assert_eq!(
+        env1["signatures"], env2["signatures"],
+        "two --deterministic runs must produce bit-for-bit identical signatures"
+    );
+    assert_ne!(
+        env1["signatures"], envh["signatures"],
+        "default hedged signing must differ from deterministic signing"
+    );
+
+    let v1 = run_cli(&[
+        "verify",
+        "--envelope-file",
+        det1_path.to_str().unwrap(),
+        "--daily-keystore",
+        daily.to_str().unwrap(),
+    ]);
+    assert_eq!(v1["valid"], true);
 
     let _ = fs::remove_dir_all(&dir);
 }

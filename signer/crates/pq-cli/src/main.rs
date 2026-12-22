@@ -3,6 +3,8 @@
 //! Run `blacksmith-signer --help` or `blacksmith-signer <subcommand> --help` for full usage.
 
 mod help;
+mod self_test;
+mod vault_cmd;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -17,7 +19,7 @@ use pq_core::codec::{bytes_to_hex, hex_to_bytes, hex_to_fixed, KeyRole};
 use pq_core::constants::PROTOCOL_VERSION;
 use pq_core::envelope::{summarize_operation, HumanSummary, SignedEnvelope, UnsignedIntent};
 use pq_daemon::{
-    sign_operation_with_keyset, verify_operation_signatures, ApprovalBoundary, DaemonConfig,
+    sign_operation_with_keyset_mode, verify_operation_signatures, ApprovalBoundary, DaemonConfig,
     LoopbackDaemon, SessionToken, SignerKeySet,
 };
 use pq_evidence::{fetch_finalized_checkpoint, ChainEvidenceEvaluator, ChainProfile, RpcObservation};
@@ -183,13 +185,13 @@ fn resolve_passphrase(
     }
 }
 
-struct ParsedFlags {
+pub(crate) struct ParsedFlags {
     values: BTreeMap<String, String>,
     bools: BTreeSet<String>,
 }
 
 impl ParsedFlags {
-    fn parse(
+    pub(crate) fn parse(
         subcmd: &str,
         args: &[String],
         value_flags: &[&str],
@@ -232,7 +234,7 @@ impl ParsedFlags {
         Ok(Self { values, bools })
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(|s| s.as_str())
     }
 
@@ -240,7 +242,7 @@ impl ParsedFlags {
         self.bools.contains(name)
     }
 
-    fn require(&self, subcmd: &str, name: &str, example: &str) -> Result<String, String> {
+    pub(crate) fn require(&self, subcmd: &str, name: &str, example: &str) -> Result<String, String> {
         self.get(name).map(str::to_string).ok_or_else(|| {
             format!(
                 "missing required flag {name} for '{subcmd}' (e.g. {example}; run `blacksmith-signer {subcmd} --help`)"
@@ -249,7 +251,7 @@ impl ParsedFlags {
     }
 }
 
-fn wants_help(args: &[String]) -> bool {
+pub(crate) fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
@@ -597,12 +599,13 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
             "--new-daily-pass-file",
             "--new-recovery-pass-file",
         ],
-        &["--yes"],
+        &["--yes", "--deterministic"],
     )?;
 
     let intent_path = PathBuf::from(flags.require("sign", "--intent-file", EXAMPLE)?);
     let out_path = PathBuf::from(flags.require("sign", "--out-file", EXAMPLE)?);
     let auto_approve = flags.has("--yes");
+    let deterministic = flags.has("--deterministic");
 
     let text = fs::read_to_string(&intent_path)
         .map_err(|e| format!("read {}: {e}", intent_path.display()))?;
@@ -618,7 +621,7 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
 
     let keys = load_keyset_from_flags(&flags, EXAMPLE)?;
 
-    let sigs = sign_operation_with_keyset(&op_bytes, &decoded.body, &keys)
+    let sigs = sign_operation_with_keyset_mode(&op_bytes, &decoded.body, &keys, deterministic)
         .map_err(|(code, msg)| format!("{code}: {msg}"))?;
 
     let envelope = SignedEnvelope {
@@ -638,6 +641,7 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
         "outFile": out_path,
         "operationId": envelope.operation_id,
         "signatureCount": envelope.signatures.len(),
+        "deterministic": deterministic,
         "summary": summary,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -708,6 +712,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     } else {
         Err(reason.unwrap_or_else(|| "signature verification failed".into()))
     }
+}
+
+fn cmd_self_test(args: &[String]) -> Result<(), String> {
+    if wants_help(args) {
+        print!("{}", help::SELF_TEST_HELP);
+        return Ok(());
+    }
+    let _flags = ParsedFlags::parse("self-test", args, &[], &[])?;
+    let report = self_test::execute_self_test()?;
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    Ok(())
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {
@@ -842,6 +857,9 @@ fn run() -> Result<(), String> {
         "inspect" => cmd_inspect(rest),
         "sign" => cmd_sign(rest),
         "verify" => cmd_verify(rest),
+        "predict-vault" => vault_cmd::cmd_predict_vault(rest),
+        "verify-descriptor" => vault_cmd::cmd_verify_descriptor(rest),
+        "self-test" => cmd_self_test(rest),
         "daemon" => cmd_daemon(rest),
         "evidence" => cmd_evidence(rest),
         other => Err(format!(

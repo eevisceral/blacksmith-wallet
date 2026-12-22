@@ -130,6 +130,74 @@ export function gasCeilingForOp(opKind) {
   return GAS_BOUNDS.BUDGET_HEAVY_GAS;
 }
 
+const IN_FLIGHT_STATUSES = new Set(['submitted', 'unknown', 'reorged']);
+const ORDINARY_JOURNAL_KINDS = new Set(['PAY', 'VOID', 'PQVault.pay', 'PQVault.voidOp']);
+
+/**
+ * Explicit "Link or Wait" retry guardrail for ordinary PQ operations (PAY / VOID).
+ * When a prior ordinary op is in flight (`submitted`, `unknown`, `reorged`) and its sequence has
+ * not yet been consumed on-chain, a retry is safe ONLY if:
+ *   1. Link: VOID or an explicit replacement PAY at the exact same `ordinarySeq`, OR
+ *   2. Wait: `finalizedBlock.timestamp >= prior.validUntil` (never anchored to `latest`).
+ */
+export function evaluateRetryGuardrail({
+  journal = [],
+  opKind,
+  sequence,
+  onchainOrdinarySeq = null,
+  finalizedTimestamp = null,
+  explicitLink = false,
+}) {
+  if (opKind !== OP_KIND.PAY && opKind !== OP_KIND.VOID) {
+    return { allowed: true, mode: 'none', prior: null, reason: null };
+  }
+  const list = Array.isArray(journal) ? journal : [];
+  const prior = list.find((entry) => {
+    if (!entry || !IN_FLIGHT_STATUSES.has(entry.status)) return false;
+    if (!ORDINARY_JOURNAL_KINDS.has(entry.kind)) return false;
+    if (entry.sequence === undefined || entry.sequence === null) return false;
+    if (onchainOrdinarySeq !== null && onchainOrdinarySeq !== undefined) {
+      if (BigInt(onchainOrdinarySeq) > BigInt(entry.sequence)) return false;
+    }
+    return true;
+  });
+
+  if (!prior) {
+    return { allowed: true, mode: 'clear', prior: null, reason: null };
+  }
+
+  const priorSeq = BigInt(prior.sequence);
+  const targetSeq = BigInt(sequence);
+  const priorValidUntil = Number(prior.validUntil || 0);
+  const finTs = finalizedTimestamp !== null && finalizedTimestamp !== undefined ? Number(finalizedTimestamp) : null;
+
+  // Wait path: finalized L1 block timestamp has passed the prior op's validUntil
+  if (priorValidUntil > 0 && finTs !== null && finTs >= priorValidUntil) {
+    return { allowed: true, mode: 'wait_satisfied', prior, reason: null };
+  }
+
+  // Link path: mutual exclusion at the exact same ordinarySeq
+  if (opKind === OP_KIND.VOID && targetSeq === priorSeq) {
+    return { allowed: true, mode: 'linked_void', prior, reason: null };
+  }
+  if (opKind === OP_KIND.PAY && explicitLink && targetSeq === priorSeq) {
+    return { allowed: true, mode: 'linked_replace', prior, reason: null };
+  }
+
+  const untilIso = priorValidUntil
+    ? new Date(priorValidUntil * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
+    : 'expiry';
+  return {
+    allowed: false,
+    mode: 'blocked',
+    prior,
+    reason:
+      `Prior operation (${prior.kind}, status: ${prior.status}) at ordinarySeq ${priorSeq} is still in flight. ` +
+      `To prevent double-spend, either Link by drafting a VOID or explicit replacement PAY with Sequence=${priorSeq}, ` +
+      `or Wait until Ethereum L1 finalized block time reaches ${untilIso} (finalizedTimestamp >= ${priorValidUntil || 'validUntil'}).`,
+  };
+}
+
 /**
  * Evaluate chain evidence into Verified / Degraded / Disputed / Reconciling.
  */
@@ -157,6 +225,7 @@ export function evaluateChainEvidence({
   const latestTs = latestBlock ? parseHexNum(latestBlock.timestamp) : null;
   const finNum = finalizedBlock ? parseHexNum(finalizedBlock.number) : null;
   const finHash = finalizedBlock ? normHash(finalizedBlock.hash) : null;
+  const finTs = finalizedBlock ? parseHexNum(finalizedBlock.timestamp) : null;
   const ageSec = latestTs !== null ? Number(BigInt(Math.floor(nowSec)) - latestTs) : null;
 
   let disputed = false;
@@ -345,6 +414,7 @@ export function evaluateChainEvidence({
     blockTimestamp: latestTs !== null ? Number(latestTs) : null,
     finalizedNumber: finNum !== null ? Number(finNum) : null,
     finalizedHash: finHash,
+    finalizedTimestamp: finTs !== null ? Number(finTs) : null,
     genesisVerified,
     ageSec,
     codeHash: codeHash || null,

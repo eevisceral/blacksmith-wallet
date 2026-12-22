@@ -483,6 +483,7 @@
       <div id="pqMigBody" class="pq-fold-body" hidden>
         <p class="muted pq-p">Single-leg UserOps on Kernel 0.2.1; batch-capable on Kernel 0.2.2–0.2.4. Progress reconciles against onchain receipts.</p>
         <div class="pq-acts">
+          <label class="pq-chk"><input id="pqMigRecReady" type="checkbox" /> Offline Recovery key backed up &amp; vault verified via <code>verify-descriptor</code></label>
           <label class="pq-chk"><input id="pqMigTest" type="checkbox" /> Include 0.001 ETH test transfer first</label>
           <button type="button" id="pqMigPlanBtn">Plan migration</button>
           <button type="button" id="pqMigRun" class="pri" disabled>Execute next step</button>

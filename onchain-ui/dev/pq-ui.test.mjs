@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { KERNEL_IMPL, KERNEL_IMPL_V21 } from '../kernel.mjs';
-import { ETHEREUM_L1_GENESIS_HASH, EVIDENCE_STATE } from '../../pq-protocol/evidence.mjs';
+import { ETHEREUM_L1_GENESIS_HASH, EVIDENCE_STATE, evaluateRetryGuardrail } from '../../pq-protocol/evidence.mjs';
 import { keccak256 } from '../keccak.mjs';
 import { PROTOCOL_VERSION, SIZES } from '../../pq-protocol/constants.mjs';
 import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
@@ -20,7 +20,7 @@ import {
   handoffToSignerDaemon,
   pingSignerDaemon,
 } from '../pq-bridge.mjs';
-import { planV1Migration } from '../pq-migrate.mjs';
+import { evaluatePreMigrationChecks, planV1Migration } from '../pq-migrate.mjs';
 
 const LEGACY_AA = '0x1111111111111111111111111111111111111111';
 const DEST_VAULT = '0x2222222222222222222222222222222222222222';
@@ -267,6 +267,188 @@ test('planV1Migration enforces L1 + Verified gate, 0.2.1 single-leg vs 0.2.4 bat
   assert.equal(v24.steps.length, 2);
   assert.equal(v24.steps[0].id, 'test');
   assert.equal(v24.steps[1].id, 'batch');
+});
+
+test('evaluateRetryGuardrail enforces explicit Link (ordinarySeq/VOID) or Wait (finalizedTimestamp >= validUntil)', () => {
+  const inFlight = [{ id: '0xop1', kind: 'PQVault.pay', status: 'submitted', sequence: 3, validUntil: 2000 }];
+
+  // 1. Ambiguous PAY retry without explicitLink is blocked while finalizedTimestamp < validUntil
+  const blockedAuto = evaluateRetryGuardrail({
+    journal: inFlight,
+    opKind: 1,
+    sequence: 3n,
+    onchainOrdinarySeq: 3n,
+    finalizedTimestamp: 1999,
+    explicitLink: false,
+  });
+  assert.equal(blockedAuto.allowed, false);
+  assert.equal(blockedAuto.mode, 'blocked');
+  assert.match(blockedAuto.reason, /Link/);
+  assert.match(blockedAuto.reason, /Wait/);
+
+  // 2. Unlinked PAY at a different sequence is blocked even with explicitLink: true
+  const blockedDiffSeq = evaluateRetryGuardrail({
+    journal: inFlight,
+    opKind: 1,
+    sequence: 4n,
+    onchainOrdinarySeq: 3n,
+    finalizedTimestamp: 1999,
+    explicitLink: true,
+  });
+  assert.equal(blockedDiffSeq.allowed, false);
+
+  // 3. Explicit Link via VOID at exact ordinarySeq is allowed
+  const linkedVoid = evaluateRetryGuardrail({
+    journal: inFlight,
+    opKind: 2,
+    sequence: 3n,
+    onchainOrdinarySeq: 3n,
+    finalizedTimestamp: 1999,
+    explicitLink: false,
+  });
+  assert.equal(linkedVoid.allowed, true);
+  assert.equal(linkedVoid.mode, 'linked_void');
+
+  // 4. Explicit Link via replacement PAY at exact ordinarySeq is allowed
+  const linkedPay = evaluateRetryGuardrail({
+    journal: inFlight,
+    opKind: 1,
+    sequence: 3n,
+    onchainOrdinarySeq: 3n,
+    finalizedTimestamp: 1999,
+    explicitLink: true,
+  });
+  assert.equal(linkedPay.allowed, true);
+  assert.equal(linkedPay.mode, 'linked_replace');
+
+  // 5. Wait path: allowed once finalizedTimestamp >= validUntil
+  const waited = evaluateRetryGuardrail({
+    journal: inFlight,
+    opKind: 1,
+    sequence: 3n,
+    onchainOrdinarySeq: 3n,
+    finalizedTimestamp: 2000,
+    explicitLink: false,
+  });
+  assert.equal(waited.allowed, true);
+  assert.equal(waited.mode, 'wait_satisfied');
+
+  // 6. Cleared once on-chain ordinarySeq advances past prior sequence
+  const consumed = evaluateRetryGuardrail({
+    journal: inFlight,
+    opKind: 1,
+    sequence: 4n,
+    onchainOrdinarySeq: 4n,
+    finalizedTimestamp: 1500,
+    explicitLink: false,
+  });
+  assert.equal(consumed.allowed, true);
+  assert.equal(consumed.mode, 'clear');
+});
+
+test('planV1Migration enforces pre-migration PQ gas dust and recovery-readiness checks', () => {
+  const prefund = 10n ** 15n;
+  const dailyPk = '0x' + '11'.repeat(32);
+  const recoveryPk = '0x' + '22'.repeat(32);
+  const zeroPk = '0x' + '00'.repeat(32);
+
+  // 1. Zero recoveryPk is blocked
+  const zeroRec = planV1Migration({
+    chainId: 1,
+    legacyAa: LEGACY_AA,
+    legacyDeployed: true,
+    legacyImpl: KERNEL_IMPL,
+    legacyEthWei: 10n ** 18n,
+    legacyDepositWei: 0n,
+    destVault: DEST_VAULT,
+    destDeployed: true,
+    destEvidenceState: EVIDENCE_STATE.VERIFIED,
+    destDailyPk: dailyPk,
+    destRecoveryPk: zeroPk,
+    recoveryReadinessConfirmed: true,
+    baseFeePerGas: 10n * 10n ** 9n,
+    prefundWei: prefund,
+  });
+  assert.equal(zeroRec.ok, false);
+  assert.equal(zeroRec.blockedBy, 'invalid_recovery_pk');
+
+  // 2. Unconfirmed recovery readiness is blocked
+  const unconfirmed = planV1Migration({
+    chainId: 1,
+    legacyAa: LEGACY_AA,
+    legacyDeployed: true,
+    legacyImpl: KERNEL_IMPL,
+    legacyEthWei: 10n ** 18n,
+    legacyDepositWei: 0n,
+    destVault: DEST_VAULT,
+    destDeployed: true,
+    destEvidenceState: EVIDENCE_STATE.VERIFIED,
+    destDailyPk: dailyPk,
+    destRecoveryPk: recoveryPk,
+    recoveryReadinessConfirmed: false,
+    baseFeePerGas: 10n * 10n ** 9n,
+    prefundWei: prefund,
+  });
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.blockedBy, 'recovery_readiness');
+
+  // 3. Projected vault ETH below L1 PQ gas dust (at 10 gwei, 5M gas = 0.05 ETH) is blocked
+  const dust = planV1Migration({
+    chainId: 1,
+    legacyAa: LEGACY_AA,
+    legacyDeployed: true,
+    legacyImpl: KERNEL_IMPL,
+    legacyEthWei: 2n * 10n ** 16n, // 0.02 ETH < 0.05 ETH min
+    legacyDepositWei: 0n,
+    destVault: DEST_VAULT,
+    destDeployed: true,
+    destEvidenceState: EVIDENCE_STATE.VERIFIED,
+    destDailyPk: dailyPk,
+    destRecoveryPk: recoveryPk,
+    destBalanceWei: 0n,
+    recoveryReadinessConfirmed: true,
+    baseFeePerGas: 10n * 10n ** 9n,
+    prefundWei: prefund,
+  });
+  assert.equal(dust.ok, false);
+  assert.equal(dust.blockedBy, 'pq_gas_dust');
+  assert.equal(dust.pqGasCheck.sufficientForOrdinary, false);
+
+  // 4. Covers ordinary gas (0.05 ETH) but below recommended 15M-gas recovery reserve (0.15 ETH) -> allowed with warning
+  const warnPlan = planV1Migration({
+    chainId: 1,
+    legacyAa: LEGACY_AA,
+    legacyDeployed: true,
+    legacyImpl: KERNEL_IMPL,
+    legacyEthWei: 8n * 10n ** 16n, // 0.08 ETH
+    legacyDepositWei: 0n,
+    destVault: DEST_VAULT,
+    destDeployed: true,
+    destEvidenceState: EVIDENCE_STATE.VERIFIED,
+    destDailyPk: dailyPk,
+    destRecoveryPk: recoveryPk,
+    destBalanceWei: 0n,
+    recoveryReadinessConfirmed: true,
+    baseFeePerGas: 10n * 10n ** 9n,
+    prefundWei: prefund,
+  });
+  assert.equal(warnPlan.ok, true);
+  assert.equal(warnPlan.pqGasCheck.sufficientForOrdinary, true);
+  assert.equal(warnPlan.pqGasCheck.sufficientForRecovery, false);
+  assert.equal(warnPlan.warnings.length, 1);
+
+  // 5. Healthy balance (1 ETH) + confirmed recovery readiness -> clean pass with zero warnings
+  const okCheck = evaluatePreMigrationChecks({
+    destDailyPk: dailyPk,
+    destRecoveryPk: recoveryPk,
+    recoveryReadinessConfirmed: true,
+    destBalanceWei: 0n,
+    totalSweepWei: 10n ** 18n,
+    baseFeePerGas: 10n * 10n ** 9n,
+  });
+  assert.equal(okCheck.ok, true);
+  assert.equal(okCheck.warnings.length, 0);
+  assert.equal(okCheck.pqGasCheck.sufficientForRecovery, true);
 });
 
 test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon outage/input edits, clears stale SignedEnvelope, and gates recovery buttons', async () => {

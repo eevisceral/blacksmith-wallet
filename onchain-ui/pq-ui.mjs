@@ -52,6 +52,7 @@ import {
   EVIDENCE_STATE,
   checkGasBounds,
   evaluateChainEvidence,
+  evaluateRetryGuardrail,
   fetchFinalizedCheckpoint,
   inspectVaultAtPinnedBlock,
 } from '../pq-protocol/evidence.mjs';
@@ -620,6 +621,17 @@ function draftRequest(explicitKind) {
           : currentInfo.pending?.startSeq ?? 0n
     : 0n;
   const sequence = val('pqSeqIn') ? BigInt(val('pqSeqIn')) : defaultSeq;
+  const retryGuard = evaluateRetryGuardrail({
+    journal: loadPqJournal(vault),
+    opKind,
+    sequence,
+    onchainOrdinarySeq: currentInfo?.state?.ordinarySeq ?? null,
+    finalizedTimestamp: currentInfo?.evidence?.finalizedTimestamp ?? null,
+    explicitLink: Boolean(val('pqSeqIn')),
+  });
+  if (!retryGuard.allowed) {
+    throw new Error(retryGuard.reason);
+  }
   const span =
     opKind === OP_KIND.PAY || opKind === OP_KIND.VOID
       ? BigInt(TIMING.ORDINARY_DEFAULT_WINDOW_SEC)
@@ -663,10 +675,22 @@ function draftRequest(explicitKind) {
   if ($('pqDraftBox')) $('pqDraftBox').hidden = false;
   if ($('pqSignedIn')) $('pqSignedIn').value = '';
   setFieldErr(['pqToIn', 'pqAmtIn', 'pqLegsIn'], 'pqLegsErr', '');
-  upsertPqJournalEntry(vault, { id: operationId, kind: OP_KIND_NAME[opKind], status: 'draft' });
+  upsertPqJournalEntry(vault, {
+    id: operationId,
+    kind: OP_KIND_NAME[opKind],
+    status: 'draft',
+    sequence: Number(sequence),
+    validUntil: Number(op.validUntil),
+  });
   renderJournal(vault);
   syncStepButtons();
-  ctx.setStatus(`Drafted ${OP_KIND_NAME[opKind]} (${shortHex(operationId, 10, 4)}). Sign with desktop signer or offline file.`, 'ok');
+  const linkNote =
+    retryGuard.mode === 'linked_void' || retryGuard.mode === 'linked_replace'
+      ? ` (Linked to ordinarySeq ${sequence})`
+      : retryGuard.mode === 'wait_satisfied'
+        ? ' (Prior op finalized-expired)'
+        : '';
+  ctx.setStatus(`Drafted ${OP_KIND_NAME[opKind]} (${shortHex(operationId, 10, 4)})${linkNote}. Sign with desktop signer or offline file.`, 'ok');
 }
 
 async function sendToLocalSigner() {
@@ -843,8 +867,25 @@ async function waitForReceiptAndRefresh(vault, txHash, journalMeta) {
 
 async function submitSignedEnvelope() {
   const env = parseSignedEnvelopeText($('pqSignedIn').value);
+  const retryGuard = evaluateRetryGuardrail({
+    journal: loadPqJournal(env.decoded.vault),
+    opKind: env.decoded.opKind,
+    sequence: env.decoded.sequence,
+    onchainOrdinarySeq: currentInfo?.state?.ordinarySeq ?? null,
+    finalizedTimestamp: currentInfo?.evidence?.finalizedTimestamp ?? null,
+    explicitLink: true,
+  });
+  if (!retryGuard.allowed) {
+    throw new Error(retryGuard.reason);
+  }
   const { method, calldata } = encodeEnvelopeCall(env);
-  const meta = { vault: env.decoded.vault, id: env.operationId, kind: `PQVault.${method}` };
+  const meta = {
+    vault: env.decoded.vault,
+    id: env.operationId,
+    kind: `PQVault.${method}`,
+    sequence: Number(env.decoded.sequence),
+    validUntil: Number(env.decoded.validUntil),
+  };
   const txHash = await submitOuterTx(env.decoded.vault, calldata, env.decoded.opKind, meta);
   lastDraft = null;
   if ($('pqDraftBox')) $('pqDraftBox').hidden = true;
@@ -942,6 +983,11 @@ async function planMigration() {
     destVault: currentInfo.vault,
     destDeployed: currentInfo.deployed,
     destEvidenceState: currentInfo.evidence.state,
+    destDailyPk: currentInfo.state?.dailyPk,
+    destRecoveryPk: currentInfo.state?.recoveryPk,
+    destBalanceWei: currentInfo.balanceWei,
+    recoveryReadinessConfirmed: $('pqMigRecReady') ? Boolean($('pqMigRecReady').checked) : true,
+    baseFeePerGas: fees.maxFeePerGas,
     prefundWei: prefund,
     testTransferWei: testEth,
     existingJournal: existing,

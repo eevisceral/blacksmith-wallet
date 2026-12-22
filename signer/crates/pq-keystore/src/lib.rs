@@ -21,6 +21,12 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const KEYSTORE_FORMAT_VERSION: u32 = 1;
+/// Hard protocol invariant: `BKVLT001:DERIVE:*` and `bkv1-`/`bkv1m-` seeds are strictly bound to
+/// standard unpruned FIPS 205 `SLH-DSA-SHA2-128s`. Never reuse these seeds across any pruned
+/// hypertree or non-standard parameter variant (sharing a seed across differing tree/pruning
+/// builds causes WOTS+ one-time key reuse and collapses security).
+pub const SEED_DERIVATION_SCHEME: &str = "FIPS-205-SLH-DSA-SHA2-128s";
+pub const MASTER_DERIVATION_DOMAIN_PREFIX: &str = "BKVLT001:DERIVE:";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
@@ -269,10 +275,13 @@ pub fn generate_master_recovery_phrase() -> Result<PaperSeedBackup, KeystoreErro
 }
 
 fn expand_master_seed(master32: &[u8; 32], role_tag: &[u8]) -> [u8; SEED_LEN] {
+    // Domain-separated strictly for standard FIPS 205 SLH-DSA-SHA2-128s (`SEED_DERIVATION_SCHEME`).
+    // Any future non-standard or pruned parameter variant MUST use a distinct domain prefix that
+    // hashes its full parameter/pruning descriptor.
     let mut out = [0u8; SEED_LEN];
     for block in 0u8..2u8 {
         let mut h = Sha256::new();
-        h.update(b"BKVLT001:DERIVE:");
+        h.update(MASTER_DERIVATION_DOMAIN_PREFIX.as_bytes());
         h.update(role_tag);
         h.update([block]);
         h.update(master32);
@@ -394,7 +403,7 @@ pub fn encrypt_keystore(
     Ok(EncryptedKeystore {
         format_version: KEYSTORE_FORMAT_VERSION,
         protocol: PROTOCOL_VERSION.to_string(),
-        scheme: "FIPS-205-SLH-DSA-SHA2-128s".to_string(),
+        scheme: SEED_DERIVATION_SCHEME.to_string(),
         role,
         public_key: keypair.pk.to_hex(),
         fingerprint: bytes_to_hex(&fp),
@@ -424,6 +433,12 @@ pub fn decrypt_keystore(
         return Err(KeystoreError::InvalidFormat(format!(
             "unsupported keystore protocol {}",
             ks.protocol
+        )));
+    }
+    if ks.scheme != SEED_DERIVATION_SCHEME {
+        return Err(KeystoreError::InvalidFormat(format!(
+            "unsupported keystore scheme '{}' (strict seed domain isolation requires '{}')",
+            ks.scheme, SEED_DERIVATION_SCHEME
         )));
     }
     if ks.crypto.kdf != "argon2id" || ks.crypto.cipher != "xchacha20-poly1305" {
@@ -706,5 +721,17 @@ mod tests {
         chars[last] = if chars[last] == 'a' { 'b' } else { 'a' };
         let bad: String = chars.into_iter().collect();
         assert!(derive_vault_bundle_from_master_phrase(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_non_standard_scheme_for_seed_domain_isolation() {
+        let kp = generate_keypair().unwrap();
+        let pass = Passphrase::new("isolation-passphrase").unwrap();
+        let mut ks = encrypt_keystore(&kp, KeyRole::Daily, &pass, KdfParams::fast_for_test()).unwrap();
+        ks.scheme = "FIPS-205-SLH-DSA-SHA2-128s-pruned".to_string();
+        assert!(matches!(
+            decrypt_keystore(&ks, &pass),
+            Err(KeystoreError::InvalidFormat(_))
+        ));
     }
 }

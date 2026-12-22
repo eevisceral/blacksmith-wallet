@@ -5,7 +5,7 @@ description: Drive the Blacksmith V1 wallet page in Chrome against a local Anvil
 
 # Verify Blacksmith
 
-The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0xBFA711d6F01e74E2C1cc562E3dC7356B140976c8`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0xBFA711d6F01e74E2C1cc562E3dC7356B140976c8.w3eth.io/` and `https://0xBFA711d6F01e74E2C1cc562E3dC7356B140976c8.1.w3link.io/` (Ethereum) and `https://0xBFA711d6F01e74E2C1cc562E3dC7356B140976c8.8453.w3link.io/` (Base). Canonical form is `web3://` on that host. A gateway calls `request()`; verification is `html()` keccak, not the gateway. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
+The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0xEd836ab61cE56DFF0069B3ca03467E50d6226499`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0xEd836ab61cE56DFF0069B3ca03467E50d6226499.w3eth.io/` and `https://0xEd836ab61cE56DFF0069B3ca03467E50d6226499.1.w3link.io/` (Ethereum) and `https://0xEd836ab61cE56DFF0069B3ca03467E50d6226499.8453.w3link.io/` (Base). Canonical form is `web3://` on that host. A gateway calls `request()`; verification is `html()` keccak, not the gateway. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
 
 Evidence directory for a run: `/tmp/blacksmith-verify-evidence/<run-id>/`. Cleanup does not delete that directory.
 
