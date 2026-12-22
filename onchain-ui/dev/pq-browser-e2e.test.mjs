@@ -590,7 +590,10 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
         ]));
         document.getElementById('pqInspectBtn').click();
       })()`);
-      await waitJs(`document.getElementById('pqEvBadge')?.dataset?.state === 'verified'`, 15000);
+      await waitJs(
+        `!document.getElementById('pqInspectBtn')?.disabled && document.getElementById('pqEvBadge')?.dataset?.state === 'verified' && /PQ Vault inspected \\(Verified\\)/i.test(document.getElementById('note')?.textContent || '')`,
+        15000
+      );
 
       // 1. Ambiguous retry without explicit Link must be blocked
       await js(`(() => {
