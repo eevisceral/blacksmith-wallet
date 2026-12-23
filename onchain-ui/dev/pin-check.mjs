@@ -143,11 +143,20 @@ export function liveGap(rows) {
   return rows.filter((r) => !r.factoryOn || !r.hostOn).map((r) => r.id);
 }
 
-export async function checkLive(pin) {
+const LIVE_RPC_ENV = {
+  1: 'ETH_RPC',
+  8453: 'BASE_RPC',
+  42161: 'ARB_RPC',
+  10: 'OP_RPC',
+  137: 'POLYGON_RPC',
+};
+
+export async function checkLive(pin, chains = [1, 8453]) {
   const htmlSel = keccak256(Buffer.from('html()')).slice(0, 10);
   const rows = [];
-  for (const id of [1, 8453]) {
-    const env = id === 1 ? process.env.ETH_RPC : process.env.BASE_RPC;
+  for (const id of chains) {
+    const envName = LIVE_RPC_ENV[id];
+    const env = envName ? process.env[envName] : '';
     const urls = [env, ...(CHAINS[id]?.rpcs || [])].filter(Boolean);
     let last;
     let ok;

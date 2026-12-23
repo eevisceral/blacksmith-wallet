@@ -79,6 +79,12 @@ import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
 import { enforceProfile, resolveProfile, toolsForProfile } from './profiles.mjs';
 import { formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
 import { bindIntent, sanitizeRevertReason, sanitizeSymbol } from './taint.mjs';
+import {
+  ACCOUNT_VERSIONS,
+  detectAdapterFromCallData,
+  detectAdapterFromUserOp,
+  getAdapter,
+} from './adapters/index.mjs';
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
 import { VERSION_HOST, gatewayUrl } from '../onchain-ui/host-pin.mjs';
@@ -100,7 +106,10 @@ export function normChain(v) {
     .toLowerCase();
   if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
   if (s === '8453' || s === 'base') return 8453;
-  throw new Error('chain must be 1 (Ethereum) or 8453 (Base).');
+  if (s === '42161' || s === 'arbitrum' || s === 'arb' || s === 'arbitrum-one') return 42161;
+  if (s === '10' || s === 'optimism' || s === 'op') return 10;
+  if (s === '137' || s === 'polygon' || s === 'matic' || s === 'pol') return 137;
+  throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
 }
 
 function needAddress(v, label) {
@@ -228,6 +237,22 @@ async function createText(r, eoa, chain) {
 }
 
 async function resolveAccount(a) {
+  const adapter = getAdapter(a.account_version);
+  if (adapter.id === 'erc7579-v07') {
+    const target = a.account ? needAddress(a.account, 'account') : needAddress(a.eoa, 'owner EOA (or pass account)');
+    const chain = normChain(a.chain);
+    return withChain(chain, a, async () => {
+      const r = await adapter.resolveAccount(target, { account: target });
+      const name = CHAINS[chain].name;
+      return [
+        `ERC-7579 / Kernel v3 account on ${name} (chain ${chain}), EntryPoint v0.7 (${adapter.entryPoint}):`,
+        '',
+        `**${r.account}** — ${r.deployed ? 'live' : 'not deployed yet'}.`,
+        `- deployed: ${r.deployed ? 'yes' : 'no'} · nonce ${r.nonce} (EntryPoint v0.7 key 0) · ETH ${fmtAmt(r.eth, 18, 'ETH', Infinity)} · EntryPoint v0.7 deposit ${fmtAmt(r.deposit, 18, 'ETH', Infinity)}`,
+        `- adapter: ${adapter.id} (single + batch execute, ERC-7579 modules: Validator / Executor / Fallback / Hook)`,
+      ].join('\n');
+    });
+  }
   const eoa = needAddress(a.eoa, 'owner EOA');
   const chain = normChain(a.chain);
   return withChain(chain, a, async () => {
@@ -711,6 +736,109 @@ function opJson(op) {
   );
 }
 
+function packedOpJson(op) {
+  return JSON.stringify(
+    {
+      sender: op.sender,
+      nonce: hex(op.nonce),
+      initCode: op.initCode,
+      callData: op.callData,
+      accountGasLimits: op.accountGasLimits,
+      preVerificationGas: hex(op.preVerificationGas),
+      gasFees: op.gasFees,
+      paymasterAndData: op.paymasterAndData,
+      signature: op.signature,
+    },
+    null,
+    2,
+  );
+}
+
+async function prepareUserOpV07(a, chain, adapter, assets, rawCalls) {
+  const eoa = needAddress(a.eoa, 'owner EOA');
+  const aa = needAddress(a.account || a.eoa, 'account');
+  return withChain(chain, a, async () => {
+    const name = CHAINS[chain].name;
+    const nLegs = assets.length + rawCalls.length;
+    const hasAssets = assets.length > 0;
+    const to = hasAssets ? (a.to ? needAddress(a.to, 'destination') : eoa) : null;
+    if (hasAssets) {
+      const dErr = destError({ dest: to, aa });
+      if (dErr) throw new Error(dErr);
+    }
+    const [nonceHex, block, ethHex, depHex] = await Promise.all([
+      call(adapter.entryPoint, adapter.encodeGetNonce(aa)),
+      jrpc(getRpcUrl(), 'eth_getBlockByNumber', ['latest', false]),
+      jrpc(getRpcUrl(), 'eth_getBalance', [aa, 'latest']),
+      call(adapter.entryPoint, adapter.encodeBalanceOf(aa)),
+    ]);
+    const fees = feesFromBlock(block);
+    const gas = opGas(nLegs);
+    const prefund = requiredPrefund(gas.callGasLimit, gas.verificationGasLimit, gas.preVerificationGas, fees.maxFeePerGas);
+    const eth = word(ethHex);
+    const dep = word(depHex);
+    const tokens = new Map();
+    await Promise.all(
+      assets
+        .filter((x) => x.kind === 'token')
+        .map(async (x) => {
+          const key = x.token.toLowerCase();
+          if (tokens.has(key)) return;
+          const [m, balHex] = await Promise.all([tokenMeta(x.token), call(x.token, encodeBalanceOf(aa))]);
+          tokens.set(key, { ...m, bal: word(balHex) });
+        }),
+    );
+    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
+    if (plan.err) return `Cannot prepare this UserOp: ${plan.err}`;
+    const calls = [...plan.calls, ...rawCalls];
+    const ethOut = plan.ethOut + rawCalls.reduce((s, c) => s + c.value, 0n);
+    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, prefund);
+    if (miss) return `Cannot prepare this UserOp: ${PREFUND_COPY[miss]}`;
+    const callData =
+      calls.length === 1
+        ? adapter.encodeExecute(calls[0].to, calls[0].value, calls[0].data)
+        : adapter.encodeExecuteBatch(calls);
+    const packed = adapter.packUserOp({
+      sender: aa,
+      nonce: word(nonceHex),
+      initCode: '0x',
+      callData,
+      ...gas,
+      ...fees,
+      paymasterAndData: '0x',
+      signature: DUMMY65,
+    });
+    const userOpHash = adapter.hashUserOp(packed, chain);
+    let boundIntentRec = null;
+    if (a.intent != null) {
+      boundIntentRec = bindIntent(userOpHash, a.intent);
+    }
+    const lines = [
+      `Dry-run PackedUserOperation v0.7 draft — ${aa} on ${name} (ERC-7579 / EntryPoint v0.7).`,
+      '',
+    ];
+    if (hasAssets) lines.push(`To: ${to}`, ...plan.lines);
+    if (rawCalls.length) {
+      lines.push(...rawCalls.map((c) => `- ${callLine(c, null)}`));
+    }
+    lines.push(
+      '',
+      `callData (ERC-7579 execute, ${calls.length === 1 ? 'single' : 'batch'}):`,
+      callData,
+      '',
+      'PackedUserOperation v0.7 draft:',
+      packedOpJson(packed),
+      '',
+      `userOpHash: ${userOpHash} — packed locally (EntryPoint v0.7 ${adapter.entryPoint}).`,
+      '',
+      `Prefund ${prefund} wei (${fmtAmt(prefund, 18, 'ETH')}) = (callGas ${gas.callGasLimit} + verification ${gas.verificationGasLimit} + preVerification ${gas.preVerificationGas}) × maxFee ${fmtAmt(fees.maxFeePerGas, 9, 'gwei')}.`,
+    );
+    if (boundIntentRec) lines.push('', `Intent bound: ${boundIntentRec.intentHash}`);
+    lines.push('', `handleOps (v0.7) to ${adapter.entryPoint}:`, adapter.encodeHandleOps(packed, eoa));
+    return lines.join('\n');
+  });
+}
+
 async function prepareUserOp(a) {
   const eoa = needAddress(a.eoa, 'owner EOA');
   const chain = normChain(a.chain);
@@ -721,6 +849,10 @@ async function prepareUserOp(a) {
   }
   const assets = hasAssets ? normAssets(a.assets) : [];
   const rawCalls = hasCalls ? normCalls(a.calls) : [];
+  const adapter = getAdapter(a.account_version);
+  if (adapter.id === 'erc7579-v07') {
+    return prepareUserOpV07(a, chain, adapter, assets, rawCalls);
+  }
   return withChain(chain, a, async () => {
     const r = await resolveOnChain(eoa);
     const name = CHAINS[chain].name;
@@ -906,6 +1038,61 @@ async function explainUserOp(a) {
   const hasOp = a.userOp != null && a.userOp !== '';
   const hasCd = typeof a.callData === 'string' && a.callData.trim();
   if (!hasOp && !hasCd) throw new Error('Pass a userOp (object or JSON string) or callData (hex).');
+  let rawOpObj = null;
+  if (hasOp) {
+    if (typeof a.userOp === 'string') {
+      try {
+        rawOpObj = JSON.parse(a.userOp);
+      } catch {
+        throw new Error('userOp string must be JSON.');
+      }
+    } else {
+      rawOpObj = a.userOp;
+    }
+  }
+  const adapter = a.account_version
+    ? getAdapter(a.account_version)
+    : rawOpObj
+      ? detectAdapterFromUserOp(rawOpObj)
+      : detectAdapterFromCallData(a.callData);
+
+  if (adapter.id === 'erc7579-v07') {
+    const unpacked = rawOpObj ? adapter.unpackUserOp(rawOpObj) : null;
+    const callData = unpacked ? unpacked.callData : needHex(a.callData, 'callData');
+    const decoded = adapter.decodeCallData(callData);
+    const lines = [];
+    if (unpacked) {
+      const pre = requiredPrefund(
+        unpacked.callGasLimit,
+        unpacked.verificationGasLimit,
+        unpacked.preVerificationGas,
+        unpacked.maxFeePerGas,
+      );
+      lines.push(
+        `PackedUserOperation v0.7, read against ERC-7579 / EntryPoint v0.7 (${adapter.entryPoint}):`,
+        `- sender ${unpacked.sender} · nonce ${unpacked.nonce}`,
+        `- initCode ${stripHex(unpacked.initCode) ? 'SET' : 'empty'} · paymasterAndData ${stripHex(unpacked.paymasterAndData) ? 'SET' : 'empty (no paymaster)'}`,
+        `- gas: call ${unpacked.callGasLimit} · verification ${unpacked.verificationGasLimit} · preVerification ${unpacked.preVerificationGas}`,
+        `- fees: maxFee ${fmtAmt(unpacked.maxFeePerGas, 9, 'gwei', Infinity)} · maxPriority ${fmtAmt(unpacked.maxPriorityFeePerGas, 9, 'gwei', Infinity)}`,
+        `- prefund ${pre} wei (${fmtAmt(pre, 18, 'ETH')})`,
+        '',
+      );
+    }
+    if (decoded.kind === 'installModule' || decoded.kind === 'uninstallModule') {
+      lines.push(
+        `callData: ERC-7579 ${decoded.kind} (moduleTypeId ${decoded.moduleTypeId}, module ${decoded.module}, data ${decoded.data})`,
+      );
+    } else if (decoded.kind === 'other') {
+      lines.push(`callData selector ${decoded.selector} is not ERC-7579 execute / installModule / uninstallModule.`);
+    } else {
+      lines.push(
+        `callData: ERC-7579 ${decoded.kind} (${decoded.callType}, execType ${decoded.execType}), ${decoded.calls.length} call${decoded.calls.length === 1 ? '' : 's'}:`,
+      );
+      decoded.calls.forEach((c, i) => lines.push(`${i + 1}. ${callLine(c, null)}`));
+    }
+    return lines.join('\n');
+  }
+
   const op = hasOp ? normOp(a.userOp) : null;
   const callData = op ? op.callData : needHex(a.callData, 'callData');
   const decoded = decodeCallData(callData);
@@ -1369,10 +1556,36 @@ async function submitUserOpTool(a) {
 
 const CHAIN_SCHEMA = {
   anyOf: [
-    { type: 'integer', enum: [1, 8453] },
-    { type: 'string', enum: ['ethereum', 'base', 'eth', 'mainnet', '1', '8453'] },
+    { type: 'integer', enum: [1, 8453, 42161, 10, 137] },
+    {
+      type: 'string',
+      enum: [
+        'ethereum',
+        'base',
+        'arbitrum',
+        'arb',
+        'arbitrum-one',
+        'optimism',
+        'op',
+        'polygon',
+        'matic',
+        'pol',
+        'eth',
+        'mainnet',
+        '1',
+        '8453',
+        '42161',
+        '10',
+        '137',
+      ],
+    },
   ],
-  description: 'Ethereum (1) or Base (8453).',
+  description: 'Ethereum (1), Base (8453), Arbitrum (42161), Optimism (10), or Polygon (137).',
+};
+const ACCOUNT_VERSION_SCHEMA = {
+  type: 'string',
+  enum: ACCOUNT_VERSIONS,
+  description: 'Account abstraction adapter version: "kernel-v2" (default, Kernel 0.2.x / EntryPoint v0.6) or "erc7579-v07" (Kernel v3 / ERC-7579 / EntryPoint v0.7).',
 };
 const RPC_SCHEMA = {
   type: 'string',
@@ -1402,12 +1615,19 @@ export const TOOLS = [
   {
     name: 'resolve_account',
     description:
-      'Resolve the Kernel 0.2.x smart account for an owner EOA on Ethereum or Base, index 0: reconnect a live 0.2.x account at the legacy factory, else this page’s permissionless factory, else the legacy rescue when that address still holds funds. Read-only — creation is a separate EOA transaction signed in the browser wallet.',
+      'Resolve the smart account for an owner EOA on Ethereum, Base, Arbitrum, Optimism, or Polygon. Defaults to Kernel 0.2.x / EntryPoint v0.6; pass account_version: "erc7579-v07" for ERC-7579 / EntryPoint v0.7.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['eoa', 'chain'],
-      properties: { eoa: { ...EOA_SCHEMA, description: 'Owner EOA (0x…).' }, chain: CHAIN_SCHEMA, rpc: RPC_SCHEMA, alchemy: ALCH_SCHEMA },
+      properties: {
+        eoa: { ...EOA_SCHEMA, description: 'Owner EOA (0x…).' },
+        account: ACCOUNT_SCHEMA,
+        chain: CHAIN_SCHEMA,
+        account_version: ACCOUNT_VERSION_SCHEMA,
+        rpc: RPC_SCHEMA,
+        alchemy: ALCH_SCHEMA,
+      },
     },
   },
   {
@@ -1486,7 +1706,9 @@ export const TOOLS = [
       required: ['eoa', 'chain'],
       properties: {
         eoa: { ...EOA_SCHEMA, description: 'Owner EOA (0x…) — resolves the account and is the handleOps sender.' },
+        account: ACCOUNT_SCHEMA,
         chain: CHAIN_SCHEMA,
+        account_version: ACCOUNT_VERSION_SCHEMA,
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
         to: { type: 'string', description: 'Destination for asset sends. Defaults to the owner EOA.' },
@@ -1544,9 +1766,10 @@ export const TOOLS = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        userOp: { description: 'UserOperation v0.6 object or JSON string.' },
+        userOp: { description: 'UserOperation v0.6 or PackedUserOperation v0.7 object or JSON string.' },
         callData: { type: 'string', description: 'Raw callData hex when no full UserOp is at hand.' },
         chain: { ...CHAIN_SCHEMA, description: 'Optional — enriches ERC-20 legs with on-chain symbol/decimals.' },
+        account_version: ACCOUNT_VERSION_SCHEMA,
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
       },

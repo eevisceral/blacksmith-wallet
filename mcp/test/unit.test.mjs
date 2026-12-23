@@ -43,7 +43,10 @@ test('exactly 11 tools, original seven first', () => {
 test('normChain', () => {
   for (const v of [1, '1', 'ethereum', 'eth', 'mainnet', 'Ethereum']) assert.equal(normChain(v), 1);
   for (const v of [8453, '8453', 'base', 'BASE']) assert.equal(normChain(v), 8453);
-  assert.throws(() => normChain('solana'), /1 \(Ethereum\) or 8453/);
+  for (const v of [42161, '42161', 'arbitrum', 'arb', 'Arbitrum-One']) assert.equal(normChain(v), 42161);
+  for (const v of [10, '10', 'optimism', 'op', 'OP']) assert.equal(normChain(v), 10);
+  for (const v of [137, '137', 'polygon', 'matic', 'pol']) assert.equal(normChain(v), 137);
+  assert.throws(() => normChain('solana'), /1 \(Ethereum\), 8453 \(Base\), 42161 \(Arbitrum\), 10 \(Optimism\), or 137 \(Polygon\)/);
   assert.throws(() => normChain(undefined), /chain/);
 });
 

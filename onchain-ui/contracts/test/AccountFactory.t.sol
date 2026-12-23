@@ -172,13 +172,14 @@ contract AccountFactoryTest is Test {
         Deploy deployer = new Deploy();
         bytes memory initcode = type(AccountFactory).creationCode;
         bytes32 salt = deployer.factorySalt();
-        vm.chainId(1);
-        address ethereum = deployer.predict(salt, initcode);
-        vm.chainId(8453);
-        address base = deployer.predict(salt, initcode);
-        assertEq(ethereum, base);
+        uint256[5] memory chains = [uint256(1), uint256(8453), uint256(42161), uint256(10), uint256(137)];
+        address expected = deployer.publishedFactory();
+        for (uint256 i; i < chains.length; ++i) {
+            vm.chainId(chains[i]);
+            assertEq(deployer.predict(salt, initcode), expected);
+        }
         address live = deployer.deployCreate2(salt, initcode);
-        assertEq(live, ethereum);
+        assertEq(live, expected);
         assertGt(live.code.length, 0);
     }
 

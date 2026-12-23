@@ -195,12 +195,13 @@ contract VersionHostTest is Test {
 
     function test_hostAddressIndependentOfChainid() public {
         bytes memory raw = _requireDist();
-        vm.chainId(1);
-        address ethereum = _predictHost(raw);
-        vm.chainId(8453);
-        address base = _predictHost(raw);
-        assertEq(ethereum, base);
-        assertEq(ethereum, deployer.publishedHost());
+        uint256[5] memory chains = [uint256(1), uint256(8453), uint256(42161), uint256(10), uint256(137)];
+        for (uint256 i; i < chains.length; ++i) {
+            assertTrue(deployer.isSupportedChain(chains[i]));
+            vm.chainId(chains[i]);
+            assertEq(_predictHost(raw), deployer.publishedHost());
+        }
+        assertFalse(deployer.isSupportedChain(31337));
     }
 
     function _etchNickFactory() internal {

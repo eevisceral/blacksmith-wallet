@@ -174,7 +174,7 @@ test('live submit refuses public RPC, wrong chain, and initCode', () => {
   );
   assert.match(
     liveSubmitGuards({ exclusiveRpc: true, chain: 31337, rpcChainId: 31337, initCode: '0x', paymasterAndData: '0x' }),
-    /Ethereum \(1\) or Base/,
+    /Ethereum \(1\), Base \(8453\), Arbitrum \(42161\), Optimism \(10\), or Polygon \(137\)/,
   );
   assert.match(emptyOpFields({ initCode: '0x00ab', paymasterAndData: '0x' }), /initCode/);
   assert.match(emptyOpFields({ initCode: '0x', paymasterAndData: '0x1234' }), /paymasterAndData/);

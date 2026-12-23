@@ -4,6 +4,7 @@ import {
   VALIDATOR_APPROVED_STRUCT_HASH,
   EIP712_DOMAIN_TYPEHASH,
   KERNEL_EIP712_NAME,
+  isSupportedChain,
   encodeGetNonce,
   hashUserOp,
   encodeHandleOps,
@@ -174,7 +175,9 @@ export function validatorApprovedDigest({ chainId, kernel, selector, validatorDa
 
 export async function userOpHashOf(op, chainId) {
   const cid = Number(chainId);
-  if (cid !== 1 && cid !== 8453) throw new Error('chain must be 1 or 8453.');
+  if (!isSupportedChain(cid)) {
+    throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
+  }
   const rpcChainId = Number(await jrpc(getRpcUrl(), 'eth_chainId', [], 8000));
   if (rpcChainId !== cid) {
     throw new Error(`RPC chainId ${rpcChainId} does not match requested chain ${cid}. Refusing to sign against that node.`);
@@ -192,7 +195,9 @@ export function emptyOpFields(op) {
 
 export function liveSubmitGuards({ exclusiveRpc, chain, rpcChainId, initCode, paymasterAndData }) {
   const c = Number(chain);
-  if (c !== 1 && c !== 8453) return 'Live handleOps only on Ethereum (1) or Base (8453).';
+  if (!isSupportedChain(c)) {
+    return 'Live handleOps only on Ethereum (1), Base (8453), Arbitrum (42161), Optimism (10), or Polygon (137).';
+  }
   if (Number(rpcChainId) !== c) {
     return `RPC chainId ${rpcChainId} does not match requested chain ${c}.`;
   }

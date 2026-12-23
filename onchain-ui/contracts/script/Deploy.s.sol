@@ -138,6 +138,10 @@ contract Deploy is Script {
         require(ENTRY_POINT.code.length > 0, "no entrypoint");
     }
 
+    function isSupportedChain(uint256 chainId) public pure returns (bool) {
+        return chainId == 1 || chainId == 8453 || chainId == 42161 || chainId == 10 || chainId == 137;
+    }
+
     function run() external {
         string memory page = vm.readFile("../dist/index.html");
         bytes memory raw = bytes(page);
@@ -145,7 +149,7 @@ contract Deploy is Script {
         require(keccak256(raw) == PUBLISHED_KECCAK, "page keccak");
         (address predictedEarly,) = predictHost(raw);
         require(predictedEarly == PUBLISHED_HOST, "host pin");
-        require(block.chainid == 1 || block.chainid == 8453, "chain");
+        require(isSupportedChain(block.chainid), "chain");
         chainGuards();
 
         vm.startBroadcast();

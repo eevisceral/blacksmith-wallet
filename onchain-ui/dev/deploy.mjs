@@ -62,19 +62,33 @@ export function parseDeployArgs(argv) {
   return { broadcast, chain, account, extra };
 }
 
+const CHAIN_RPC_ENV = {
+  1: 'ETH_RPC',
+  8453: 'BASE_RPC',
+  42161: 'ARB_RPC',
+  10: 'OP_RPC',
+  137: 'POLYGON_RPC',
+};
+
 export function normChain(v) {
   const s = String(v ?? '')
     .trim()
     .toLowerCase();
   if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
   if (s === '8453' || s === 'base') return 8453;
-  throw new Error('chain must be 1 (Ethereum) or 8453 (Base).');
+  if (s === '42161' || s === 'arbitrum' || s === 'arb' || s === 'arbitrum-one') return 42161;
+  if (s === '10' || s === 'optimism' || s === 'op') return 10;
+  if (s === '137' || s === 'polygon' || s === 'matic' || s === 'pol') return 137;
+  throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
 }
 
 export function rpcForChain(chain, env = process.env) {
-  const url = String(chain === 8453 ? env.BASE_RPC || '' : env.ETH_RPC || '').trim();
+  const name = CHAIN_RPC_ENV[Number(chain)];
+  if (!name) {
+    return { error: `Unsupported chain ${chain}.` };
+  }
+  const url = String(env[name] || '').trim();
   if (!url) {
-    const name = chain === 8453 ? 'BASE_RPC' : 'ETH_RPC';
     return { error: `${name} must be set. This path does not walk the public snapshot (a signed tx would hit a random node).` };
   }
   return { url };

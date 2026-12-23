@@ -91,7 +91,10 @@ function normChain(v) {
   const s = String(v ?? '').trim().toLowerCase();
   if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
   if (s === '8453' || s === 'base') return 8453;
-  throw new Error('chain must be 1 (Ethereum) or 8453 (Base).');
+  if (s === '42161' || s === 'arbitrum' || s === 'arb' || s === 'arbitrum-one') return 42161;
+  if (s === '10' || s === 'optimism' || s === 'op') return 10;
+  if (s === '137' || s === 'polygon' || s === 'matic' || s === 'pol') return 137;
+  throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
 }
 
 function needAddress(v, label) {
