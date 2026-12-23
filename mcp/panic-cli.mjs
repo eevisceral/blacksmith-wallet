@@ -27,7 +27,7 @@ import {
   sessionListLocal,
   sessionLock,
 } from './session.mjs';
-import { encodeSessionDisableCall } from './aa-sign.mjs';
+import { encodeSessionDisableCall, purgeAllSignedSessions } from './aa-sign.mjs';
 import { blacksmithHome, loadPolicy } from './policy.mjs';
 import { recordAuditSafe } from './audit.mjs';
 import {
@@ -159,11 +159,18 @@ export async function runPanic({
     });
     keystoreLock();
     relayerLock();
-    sessionLock();
+    sessionLock('*');
+    purgeAllSignedSessions();
     if (keepSessions) {
       droppedSessions = sessionListLocal().map((k) => k.address);
     } else {
-      droppedSessions = sessionDropAllLocal();
+      droppedSessions = sessionDropAllLocal(undefined, {
+        bumpEpoch: true,
+        reason,
+        actor,
+        account: isAddress(account) ? account.toLowerCase() : '',
+        now,
+      });
     }
     recordAuditSafe(
       {

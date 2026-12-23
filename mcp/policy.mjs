@@ -24,6 +24,7 @@ import { activeNamespace, namespaceDir } from './namespace.mjs';
 
 export { parseDurationSeconds, resolveNamespacePolicy };
 import {
+  aggregateRevertedGas,
   aggregateWindow,
   appendLedgerRecord,
   buildLifetimeBook,
@@ -34,6 +35,7 @@ import {
   withSpendLock,
   writeLegacySpend,
 } from './spend-ledger.mjs';
+import { validatePaymasterPolicy } from './paymaster.mjs';
 
 const drySeen = new Map();
 const POLICY_SIG_DOMAIN = 'blacksmith-policy-v1\n';
@@ -351,7 +353,7 @@ function addRecipientFlow(byRecipient, addr, { native = 0n, token = '', amount =
  * Inspect all call legs (including recursive nested execute/executeBatch) and compute
  * structured asset movement + policy errors.
  */
-function inspectUserOp(op, policy) {
+function inspectUserOp(op, policy, opts = {}) {
   const sender = String(op.sender || '').toLowerCase();
   if (!isAddress(sender)) return { error: 'policy: UserOp sender is missing.' };
 
@@ -535,11 +537,23 @@ function inspectUserOp(op, policy) {
     bi(op.preVerificationGas),
     bi(op.maxFeePerGas),
   );
-  native += prefund;
+  const pmCheck = validatePaymasterPolicy(op, policy, {
+    now: opts.now != null ? Number(opts.now) : Date.now(),
+    prefund,
+  });
+  if (!pmCheck.ok) return { error: pmCheck.error };
+
+  const relayerGasWei = opts.relayerGasWei != null ? bi(opts.relayerGasWei) : 0n;
+  const gasWei = prefund + relayerGasWei;
+  const paymasterGasWei = pmCheck.hasPaymaster ? prefund : 0n;
+  const paymaster = pmCheck.hasPaymaster ? pmCheck.paymaster : '';
+  if (!pmCheck.hasPaymaster) {
+    native += prefund;
+  }
 
   return {
     error: '',
-    move: { native, prefund, spent, allow, byRecipient },
+    move: { native, prefund, gasWei, relayerGasWei, paymasterGasWei, paymaster, spent, allow, byRecipient },
     ercTotals,
     matchedSelectors,
   };
@@ -651,22 +665,57 @@ export function policyEvaluate(op, policy = loadPolicy(), opts = {}) {
   }
 
   if (effective.gas_limits) {
+    const gl = effective.gas_limits;
     const maxFee = bi(op.maxFeePerGas);
     const maxPrio = bi(op.maxPriorityFeePerGas);
-    if (effective.gas_limits.max_fee_per_gas_wei != null && maxFee > effective.gas_limits.max_fee_per_gas_wei) {
-      return deny(`policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${effective.gas_limits.max_fee_per_gas_wei}.`);
+    if (gl.max_fee_per_gas_wei != null && maxFee > gl.max_fee_per_gas_wei) {
+      return deny(`policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${gl.max_fee_per_gas_wei}.`);
     }
-    if (effective.gas_limits.max_priority_fee_per_gas_wei != null && maxPrio > effective.gas_limits.max_priority_fee_per_gas_wei) {
-      return deny(`policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${effective.gas_limits.max_priority_fee_per_gas_wei}.`);
+    if (gl.max_priority_fee_per_gas_wei != null && maxPrio > gl.max_priority_fee_per_gas_wei) {
+      return deny(`policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${gl.max_priority_fee_per_gas_wei}.`);
+    }
+    if (gl.max_priority_fee_gwei_wei != null && maxPrio > gl.max_priority_fee_gwei_wei) {
+      return deny(`policy: maxPriorityFeePerGas ${maxPrio} wei exceeds gas_limits.max_priority_fee_gwei (${gl.max_priority_fee_gwei} gwei).`);
+    }
+    if (gl.max_base_fee_gwei_wei != null) {
+      if (opts.baseFeePerGas != null && bi(opts.baseFeePerGas) > gl.max_base_fee_gwei_wei) {
+        return deny(`policy: block baseFeePerGas ${bi(opts.baseFeePerGas)} wei exceeds gas_limits.max_base_fee_gwei (${gl.max_base_fee_gwei} gwei).`);
+      }
+      const impliedBase = maxFee > maxPrio ? maxFee - maxPrio : 0n;
+      if (impliedBase > gl.max_base_fee_gwei_wei) {
+        return deny(`policy: implied base fee ${impliedBase} wei exceeds gas_limits.max_base_fee_gwei (${gl.max_base_fee_gwei} gwei).`);
+      }
+    }
+    if (gl.min_relayer_balance_wei != null && opts.relayerBalanceWei != null && bi(opts.relayerBalanceWei) < gl.min_relayer_balance_wei) {
+      return deny(`policy: relayer balance ${bi(opts.relayerBalanceWei)} wei is below gas_limits.min_relayer_balance_wei ${gl.min_relayer_balance_wei}.`);
     }
   }
 
-  const res = inspectUserOp(op, effective);
+  const res = inspectUserOp(op, effective, opts);
   if (res.error) return deny(res.error);
   const { move, ercTotals, matchedSelectors } = res;
 
-  if (effective.gas_limits && effective.gas_limits.max_prefund_wei != null && move.prefund > effective.gas_limits.max_prefund_wei) {
-    return deny(`policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${effective.gas_limits.max_prefund_wei}.`);
+  if (effective.gas_limits) {
+    const gl = effective.gas_limits;
+    if (gl.max_prefund_wei != null && move.prefund > gl.max_prefund_wei) {
+      return deny(`policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${gl.max_prefund_wei}.`);
+    }
+    if (gl.max_gas_wei_per_op != null && move.gasWei > gl.max_gas_wei_per_op) {
+      return deny(`policy: UserOp total gas ${move.gasWei} wei exceeds gas_limits.max_gas_wei_per_op ${gl.max_gas_wei_per_op}.`);
+    }
+    if (gl.max_relayer_wei_per_op != null && move.relayerGasWei > gl.max_relayer_wei_per_op) {
+      return deny(`policy: outer relayer gas ${move.relayerGasWei} wei exceeds gas_limits.max_relayer_wei_per_op ${gl.max_relayer_wei_per_op}.`);
+    }
+    for (const [durKey, win] of Object.entries(gl.max_gas_wei_window || {})) {
+      if (win.limit != null && move.gasWei > win.limit) {
+        return deny(`policy: UserOp gas ${move.gasWei} wei exceeds ${durKey} gas_limits.max_gas_wei_window cap ${win.limit}.`);
+      }
+    }
+    for (const [durKey, win] of Object.entries(gl.max_relayer_wei_window || {})) {
+      if (win.limit != null && move.relayerGasWei > win.limit) {
+        return deny(`policy: relayer gas ${move.relayerGasWei} wei exceeds ${durKey} gas_limits.max_relayer_wei_window cap ${win.limit}.`);
+      }
+    }
   }
   if (move.native > effective.max_native_wei) {
     return deny(`policy: native+deposit+prefund ${move.native} wei exceeds max_native_wei ${effective.max_native_wei}.`);
@@ -916,7 +965,44 @@ function checkRateLimits(activeEntries, policy, { now, chainId, session }) {
   return '';
 }
 
-function checkLedgerAgainstPolicy(dir, move, pol, { now, chainId, session, excludeOpHash, balanceSnapshot, includeLegacy }) {
+function checkRollingGasLimits(records, activeEntries, move, policy, now, op) {
+  const gl = policy.gas_limits;
+  if (gl) {
+    for (const [durKey, win] of Object.entries(gl.max_gas_wei_window || {})) {
+      if (win.limit == null) continue;
+      const windowMs = win.seconds * 1000;
+      const agg = aggregateWindow(activeEntries, { now, windowMs });
+      const rev = aggregateRevertedGas(records, { now, windowMs });
+      const next = agg.gasWei + rev.gasWei + move.gasWei;
+      if (next > win.limit) {
+        return `policy: rolling ${durKey} cumulative gas ${next} wei exceeds gas_limits.max_gas_wei_window cap ${win.limit}.`;
+      }
+    }
+    for (const [durKey, win] of Object.entries(gl.max_relayer_wei_window || {})) {
+      if (win.limit == null) continue;
+      const windowMs = win.seconds * 1000;
+      const agg = aggregateWindow(activeEntries, { now, windowMs });
+      const rev = aggregateRevertedGas(records, { now, windowMs });
+      const next = agg.relayerGasWei + rev.relayerGasWei + move.relayerGasWei;
+      if (next > win.limit) {
+        return `policy: rolling ${durKey} relayer gas ${next} wei exceeds gas_limits.max_relayer_wei_window cap ${win.limit}.`;
+      }
+    }
+    if (gl.max_reverted_gas_wei_per_hour != null) {
+      const rev1h = aggregateRevertedGas(records, { now, windowMs: 3600 * 1000 });
+      if (rev1h.gasWei >= gl.max_reverted_gas_wei_per_hour) {
+        return `policy: 1h reverted gas waste ${rev1h.gasWei} wei reached gas_limits.max_reverted_gas_wei_per_hour ${gl.max_reverted_gas_wei_per_hour}.`;
+      }
+    }
+  }
+  if (move.paymaster && move.paymasterGasWei > 0n) {
+    const pm = validatePaymasterPolicy(op, policy, { now, prefund: move.prefund, activeEntries });
+    if (!pm.ok) return pm.error;
+  }
+  return '';
+}
+
+function checkLedgerAgainstPolicy(dir, move, pol, { op, now, chainId, session, excludeOpHash, balanceSnapshot, includeLegacy }) {
   const records = readLedgerRecords(dir);
   const legacy = includeLegacy ? readLegacySpend(dir) : null;
   const { committed, active } = resolveActiveEntries(records, { now, excludeOpHash });
@@ -931,6 +1017,9 @@ function checkLedgerAgainstPolicy(dir, move, pol, { now, chainId, session, exclu
 
   const deniedWindow = checkRollingWindows(active, move, pol, now);
   if (deniedWindow) return { alreadyCommitted: false, committed, legacy, error: deniedWindow };
+
+  const deniedGas = checkRollingGasLimits(records, active, move, pol, now, op);
+  if (deniedGas) return { alreadyCommitted: false, committed, legacy, error: deniedGas };
 
   const deniedTierWin = checkRecipientTierWindows(active, move, pol, now);
   if (deniedTierWin) return { alreadyCommitted: false, committed, legacy, error: deniedTierWin };
@@ -978,7 +1067,7 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
     }
   }
 
-  const inspected = inspectUserOp(op, effectivePolicy);
+  const inspected = inspectUserOp(op, effectivePolicy, opts);
   if (inspected.error) return inspected.error;
   const move = inspected.move;
 
@@ -989,6 +1078,7 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
 
   return withSpendLock(homeDir, () => {
     const globalCheck = checkLedgerAgainstPolicy(homeDir, move, policy, {
+      op,
       now,
       chainId,
       session,
@@ -1003,6 +1093,7 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
     if (ns) {
       nsDir = namespaceDir(homeDir, ns);
       const nsCheck = checkLedgerAgainstPolicy(nsDir, move, effectivePolicy, {
+        op,
         now,
         chainId,
         session,

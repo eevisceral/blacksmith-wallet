@@ -16,6 +16,7 @@ import {
   classifyHandleOpsRevert,
   SIG_MODE_ENABLE,
   isEnableOp,
+  requiredPrefund,
 } from '../onchain-ui/kernel.mjs';
 import { call, jrpc, getRpcUrl, executionRevert } from '../onchain-ui/rpc.mjs';
 import { isSupportedChain } from '../onchain-ui/chains.mjs';
@@ -34,7 +35,7 @@ import {
   withRelayerPasswordFile,
 } from './keystore.mjs';
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
-import { loadPolicy, policyCheck, policyEvaluate, reserveSpend, sessionCovers, markDryRun, sawDryRun, getDryRunMeta } from './policy.mjs';
+import { blacksmithHome, loadPolicy, policyCheck, policyEvaluate, reserveSpend, sessionCovers, markDryRun, sawDryRun, getDryRunMeta } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
 import { encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
 import { checkEip7702Recipients, formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
@@ -48,6 +49,9 @@ import {
 import { recordAuditSafe } from './audit.mjs';
 import { checkBreakerGate, evaluateAnomalies } from './monitor.mjs';
 import { activeNamespace } from './namespace.mjs';
+import { parsePaymasterAndData, validatePaymasterPolicy, verifyPaymasterOnChain } from './paymaster.mjs';
+import { assertKeyNotRevoked } from './tombstone.mjs';
+import { recordRevertedGas } from './spend-ledger.mjs';
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -73,9 +77,34 @@ export function rememberSigned(op, userOpHash, meta = {}) {
     op,
     signer: meta.signer || inferSigner(op),
     session: meta.session || '',
+    sessionEpoch: meta.sessionEpoch != null ? Number(meta.sessionEpoch) : 0,
     approvalId: meta.approvalId || '',
   });
   return op;
+}
+
+export function purgeSignedForSession(address) {
+  const want = strip(address);
+  if (!want) return 0;
+  let removed = 0;
+  for (const [h, entry] of signedHold.entries()) {
+    if (entry && entry.session && strip(entry.session) === want) {
+      signedHold.delete(h);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export function purgeAllSignedSessions() {
+  let removed = 0;
+  for (const [h, entry] of signedHold.entries()) {
+    if (entry && (entry.signer === 'session' || entry.signer === 'enable' || entry.session)) {
+      signedHold.delete(h);
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 export function heldSigned(userOpHash) {
@@ -186,15 +215,21 @@ export async function userOpHashOf(op, chainId) {
   return hashUserOp(op, cid);
 }
 
-export function emptyOpFields(op) {
-  const init = strip(op.initCode);
-  const pm = strip(op.paymasterAndData);
+export function emptyOpFields(op, { policy = null, now = Date.now() } = {}) {
+  const init = strip(op && op.initCode);
+  const pm = strip(op && op.paymasterAndData);
   if (init && init !== '') return 'initCode must be empty. Create the account with the factory first.';
-  if (pm && pm !== '') return 'paymasterAndData must be empty.';
+  if (pm && pm !== '') {
+    if (!policy || !policy.paymaster_policy || policy.paymaster_policy.enabled !== true) {
+      return 'paymasterAndData must be empty.';
+    }
+    const pmCheck = validatePaymasterPolicy(op, policy, { now });
+    if (!pmCheck.ok) return pmCheck.error;
+  }
   return '';
 }
 
-export function liveSubmitGuards({ exclusiveRpc, chain, rpcChainId, initCode, paymasterAndData }) {
+export function liveSubmitGuards({ exclusiveRpc, chain, rpcChainId, initCode, paymasterAndData, policy = null, now = Date.now() }) {
   const c = Number(chain);
   if (!isSupportedChain(c)) {
     return 'Live handleOps only on Ethereum (1), Base (8453), Arbitrum (42161), Optimism (10), or Polygon (137).';
@@ -205,7 +240,7 @@ export function liveSubmitGuards({ exclusiveRpc, chain, rpcChainId, initCode, pa
   if (!exclusiveRpc) {
     return 'Live handleOps needs an exclusive RPC (rpc argument or Alchemy key). The public snapshot is read-only.';
   }
-  return emptyOpFields({ initCode, paymasterAndData });
+  return emptyOpFields({ initCode, paymasterAndData }, { policy, now });
 }
 
 function resolveIntentForOp(hash, rawIntent, pol) {
@@ -238,10 +273,10 @@ function compactDiffForApproval(diffSim) {
 
 export async function signUserOp(draft, opts = {}) {
   const op = { ...draft, signature: '0x' };
-  const empty = emptyOpFields(op);
-  if (empty) throw new Error(empty);
   const ns = activeNamespace(opts.namespace);
   const pol = loadPolicy(opts.policyOpts);
+  const empty = emptyOpFields(op, { policy: pol, now: opts.now });
+  if (empty) throw new Error(empty);
   const gate = checkBreakerGate({
     now: opts.now,
     stage: 'sign',
@@ -251,7 +286,14 @@ export async function signUserOp(draft, opts = {}) {
   });
   if (!gate.allowed) throw new Error(gate.error);
 
-  const ev = policyEvaluate(op, pol, { balanceSnapshot: opts.balanceSnapshot, namespace: ns });
+  const ev = policyEvaluate(op, pol, {
+    balanceSnapshot: opts.balanceSnapshot,
+    namespace: ns,
+    now: opts.now,
+    baseFeePerGas: opts.baseFeePerGas,
+    relayerGasWei: opts.relayerGasWei,
+    relayerBalanceWei: opts.relayerBalanceWei,
+  });
   recordAuditSafe({
     event: 'POLICY_DECISION',
     chain_id: opts.chainId,
@@ -292,6 +334,26 @@ export async function signUserOp(draft, opts = {}) {
     });
     evaluateAnomalies({ policy: pol, now: opts.now });
     throw new Error(eip7702.error);
+  }
+
+  const pmParsed = parsePaymasterAndData(op.paymasterAndData);
+  if (pmParsed.hasPaymaster && opts.skipPaymasterOnChainCheck !== true) {
+    const pmOnChain = await verifyPaymasterOnChain(pmParsed.paymaster, pol, { jrpcFn: opts.jrpcFn });
+    if (!pmOnChain.ok) {
+      recordAuditSafe({
+        event: 'SIGN_DENY',
+        chain_id: opts.chainId,
+        account: op.sender,
+        policy_hash: pol.policyHash || '',
+        actor: opts.signer || 'auto',
+        namespace: ns,
+        decision: 'DENY',
+        result: 'denied',
+        details: { reason: pmOnChain.error },
+      });
+      evaluateAnomalies({ policy: pol, now: opts.now });
+      throw new Error(pmOnChain.error);
+    }
   }
 
   const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
@@ -389,12 +451,31 @@ export async function signUserOp(draft, opts = {}) {
   if (prefer === 'session' && sessionMiss) throw new Error('Session key cannot sign this UserOp: ' + sessionMiss);
 
   if (useSession) {
+    try {
+      assertKeyNotRevoked(session.address, { sessionEpoch: session.epoch ?? 0, account: op.sender });
+    } catch (e) {
+      recordAuditSafe({
+        event: 'TOMBSTONE_VIOLATION',
+        chain_id: opts.chainId,
+        account: op.sender,
+        user_op_hash: hash,
+        policy_hash: pol.policyHash || '',
+        actor: `session:${session.address}`,
+        namespace: ns,
+        decision: 'DENY',
+        result: 'tombstone_blocked',
+        details: { stage: 'sign_userop', reason: (e && e.message) || String(e) },
+      });
+      evaluateAnomalies({ policy: pol, now: opts.now });
+      throw e;
+    }
     const held = reserveSpend(op, hash, pol, false, {
       chainId: opts.chainId,
       session: session.address,
       namespace: ns,
       balanceSnapshot: opts.balanceSnapshot,
       approved: needsApproval,
+      now: opts.now,
     });
     if (held) throw new Error(held);
     if (needsApproval) {
@@ -425,7 +506,14 @@ export async function signUserOp(draft, opts = {}) {
       }
     }
     const signed = { ...op, signature: packed };
-    rememberSigned(signed, hash, { signer: 'session', session: session.address, intentHash, stateDiffHash, approvalId });
+    rememberSigned(signed, hash, {
+      signer: 'session',
+      session: session.address,
+      sessionEpoch: session.epoch ?? 0,
+      intentHash,
+      stateDiffHash,
+      approvalId,
+    });
     recordAuditSafe({
       event: 'SIGN_ALLOW',
       chain_id: opts.chainId,
@@ -537,6 +625,7 @@ export function signEnableMode({ op, chainId, kernel, session, nonce, validAfter
 
 export async function attachEnableSignature(op, chainId, kernel, session, nonce, version, opts = {}) {
   if (!version) throw new Error('Session enable needs the Kernel EIP-712 version.');
+  assertKeyNotRevoked(session.address, { sessionEpoch: session.epoch ?? 0, account: kernel });
   const gate = checkBreakerGate({
     now: opts.now,
     stage: 'enable',
@@ -621,7 +710,13 @@ export async function submitUserOp(
 ) {
   const isLive = live === true && dry_run !== true;
   const ns = activeNamespace(namespace);
-  const empty = emptyOpFields(op);
+  let submitPol = null;
+  try {
+    submitPol = loadPolicy(policyOpts);
+  } catch (e) {
+    if (isLive) throw e;
+  }
+  const empty = emptyOpFields(op, { policy: submitPol, now });
   if (empty) throw new Error(empty);
   const breakerGate = checkBreakerGate({
     now,
@@ -640,6 +735,25 @@ export async function submitUserOp(
   }
   if (storedMeta) op = storedMeta.op;
   const isSessionOp = storedMeta ? storedMeta.signer === 'session' : strip(op.signature).startsWith('00000001');
+  if (isSessionOp && storedMeta && storedMeta.session) {
+    try {
+      assertKeyNotRevoked(storedMeta.session, { sessionEpoch: storedMeta.sessionEpoch ?? 0, account: op.sender });
+    } catch (e) {
+      recordAuditSafe({
+        event: 'TOMBSTONE_VIOLATION',
+        chain_id: chain != null ? Number(chain) : null,
+        account: op.sender,
+        user_op_hash: claimed,
+        actor: `session:${storedMeta.session}`,
+        namespace: ns,
+        decision: 'DENY',
+        result: 'tombstone_blocked',
+        details: { stage: isLive ? 'submit_live' : 'submit_dry_run', reason: (e && e.message) || String(e) },
+      });
+      evaluateAnomalies({ policy: submitPol, now });
+      throw e;
+    }
+  }
   const payer = resolveGasPayer({
     isLive,
     isSessionOp,
@@ -656,6 +770,8 @@ export async function submitUserOp(
       rpcChainId,
       initCode: op.initCode,
       paymasterAndData: op.paymasterAndData,
+      policy: submitPol,
+      now,
     });
     if (g) throw new Error(g);
   } else if (chain != null && Number(chain) !== rpcChainId) {
@@ -706,6 +822,11 @@ export async function submitUserOp(
       }
       const eip7702 = await checkEip7702Recipients(op, livePol, { jrpcFn });
       if (!eip7702.ok) throw new Error(eip7702.error);
+      const pmParsedLive = parsePaymasterAndData(op.paymasterAndData);
+      if (pmParsedLive.hasPaymaster) {
+        const pmOnChain = await verifyPaymasterOnChain(pmParsedLive.paymaster, livePol, { jrpcFn });
+        if (!pmOnChain.ok) throw new Error(pmOnChain.error);
+      }
       const { intent, intentHash } = resolveIntentForOp(hash, rawIntent, livePol);
       resolvedIntentHash = intentHash;
       const dryMeta = getDryRunMeta(hash);
@@ -863,6 +984,24 @@ export async function submitUserOp(
       };
     }
     if (!sim.ok) {
+      const simPrefund = requiredPrefund(
+        BigInt(op.callGasLimit || 0n),
+        BigInt(op.verificationGasLimit || 0n),
+        BigInt(op.preVerificationGas || 0n),
+        BigInt(op.maxFeePerGas || 0n),
+      );
+      try {
+        recordRevertedGas(blacksmithHome(), {
+          opHash: hash,
+          gasWei: simPrefund,
+          chainId: chain,
+          session: spendCtx.session,
+          namespace: ns,
+          reason: sim.text,
+          now,
+        });
+      } catch {
+      }
       recordAuditSafe({
         event: 'SIMULATION',
         chain_id: chain,
@@ -893,12 +1032,38 @@ export async function submitUserOp(
       }),
     ]);
     const fees = feesFromBlock(block);
+    const outerGasLimit = outerHandleOpsGas(op, gasHex);
+    const outerGasWei = outerGasLimit * fees.maxFeePerGas;
+    const baseFeePerGas = block && block.baseFeePerGas != null ? word(block.baseFeePerGas) : null;
+    let relayerBalanceWei = null;
+    if (livePol && livePol.gas_limits && livePol.gas_limits.min_relayer_balance_wei != null) {
+      const balHex = await jrpc(getRpcUrl(), 'eth_getBalance', [from, 'latest']);
+      relayerBalanceWei = word(balHex);
+      if (relayerBalanceWei < livePol.gas_limits.min_relayer_balance_wei) {
+        throw new Error(
+          `Live submit blocked: relayer balance ${relayerBalanceWei} wei is below gas_limits.min_relayer_balance_wei ${livePol.gas_limits.min_relayer_balance_wei}.`,
+        );
+      }
+    }
+    if (livePol && livePol.gas_limits) {
+      const gl = livePol.gas_limits;
+      if (gl.max_priority_fee_gwei_wei != null && fees.maxPriorityFeePerGas > gl.max_priority_fee_gwei_wei) {
+        throw new Error(
+          `Live submit blocked: outer tx maxPriorityFeePerGas ${fees.maxPriorityFeePerGas} wei exceeds gas_limits.max_priority_fee_gwei (${gl.max_priority_fee_gwei} gwei).`,
+        );
+      }
+      if (gl.max_base_fee_gwei_wei != null && baseFeePerGas != null && baseFeePerGas > gl.max_base_fee_gwei_wei) {
+        throw new Error(
+          `Live submit blocked: block baseFeePerGas ${baseFeePerGas} wei exceeds gas_limits.max_base_fee_gwei (${gl.max_base_fee_gwei} gwei).`,
+        );
+      }
+    }
     const txArgs = {
       chainId: Number(chain),
       nonce: word(txNonce),
       maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
       maxFeePerGas: fees.maxFeePerGas,
-      gas: outerHandleOpsGas(op, gasHex),
+      gas: outerGasLimit,
       to: ENTRY_POINT,
       value: 0n,
       data: encodeHandleOps(op, from),
@@ -912,7 +1077,14 @@ export async function submitUserOp(
       raw = withPasswordFile((pw) => castMktx(keystorePath(), pw, txArgs));
     }
     const localTxHash = keccak256(raw);
-    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true, { ...spendCtx, approved: liveNeedsApproval });
+    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true, {
+      ...spendCtx,
+      approved: liveNeedsApproval,
+      relayerGasWei: outerGasWei,
+      baseFeePerGas,
+      relayerBalanceWei,
+      now,
+    });
     if (booked) throw new Error('Live submit blocked: ' + booked);
     if (liveNeedsApproval) {
       const claimedApr = claimApprovalForSubmit(hash, { actor: `${payer.role}:${from}`, txHash: localTxHash });

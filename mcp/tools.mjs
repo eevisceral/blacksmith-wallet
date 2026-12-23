@@ -73,8 +73,10 @@ import {
   relayerLock,
 } from './keystore.mjs';
 import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, reconcileSessions } from './session.mjs';
-import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall } from './aa-sign.mjs';
-import { policyStatus } from './policy.mjs';
+import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall, purgeSignedForSession } from './aa-sign.mjs';
+import { loadPolicy, policyStatus } from './policy.mjs';
+import { parsePaymasterAndData, validatePaymasterPolicy } from './paymaster.mjs';
+import { listTombstones } from './tombstone.mjs';
 import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
 import { enforceProfile, resolveProfile, toolsForProfile } from './profiles.mjs';
 import { formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
@@ -763,6 +765,15 @@ async function prepareUserOpV07(a, chain, adapter, assets, rawCalls) {
     const fees = feesFromBlock(block);
     const gas = opGas(nLegs);
     const prefund = requiredPrefund(gas.callGasLimit, gas.verificationGasLimit, gas.preVerificationGas, fees.maxFeePerGas);
+    const paymasterAndData = a.paymasterAndData != null ? needHex(a.paymasterAndData, 'paymasterAndData') : '0x';
+    const pmParsed = parsePaymasterAndData(paymasterAndData);
+    if (pmParsed.error) throw new Error(pmParsed.error);
+    if (pmParsed.hasPaymaster) {
+      const pol = loadPolicy();
+      const pmCheck = validatePaymasterPolicy({ ...gas, ...fees, paymasterAndData }, pol, { prefund });
+      if (!pmCheck.ok) throw new Error(pmCheck.error);
+    }
+    const effectivePrefund = pmParsed.hasPaymaster ? 0n : prefund;
     const eth = word(ethHex);
     const dep = word(depHex);
     const tokens = new Map();
@@ -776,11 +787,11 @@ async function prepareUserOpV07(a, chain, adapter, assets, rawCalls) {
           tokens.set(key, { ...m, bal: word(balHex) });
         }),
     );
-    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
+    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund: effectivePrefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
     if (plan.err) return `Cannot prepare this UserOp: ${plan.err}`;
     const calls = [...plan.calls, ...rawCalls];
     const ethOut = plan.ethOut + rawCalls.reduce((s, c) => s + c.value, 0n);
-    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, prefund);
+    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, effectivePrefund);
     if (miss) return `Cannot prepare this UserOp: ${PREFUND_COPY[miss]}`;
     const callData =
       calls.length === 1
@@ -793,7 +804,7 @@ async function prepareUserOpV07(a, chain, adapter, assets, rawCalls) {
       callData,
       ...gas,
       ...fees,
-      paymasterAndData: '0x',
+      paymasterAndData,
       signature: DUMMY65,
     });
     const userOpHash = adapter.hashUserOp(packed, chain);
@@ -870,6 +881,15 @@ async function prepareUserOp(a) {
     const fees = feesFromBlock(block);
     const gas = opGas(nLegs);
     const prefund = requiredPrefund(gas.callGasLimit, gas.verificationGasLimit, gas.preVerificationGas, fees.maxFeePerGas);
+    const paymasterAndData = a.paymasterAndData != null ? needHex(a.paymasterAndData, 'paymasterAndData') : '0x';
+    const pmParsed = parsePaymasterAndData(paymasterAndData);
+    if (pmParsed.error) throw new Error(pmParsed.error);
+    if (pmParsed.hasPaymaster) {
+      const pol = loadPolicy();
+      const pmCheck = validatePaymasterPolicy({ ...gas, ...fees, paymasterAndData }, pol, { prefund });
+      if (!pmCheck.ok) throw new Error(pmCheck.error);
+    }
+    const effectivePrefund = pmParsed.hasPaymaster ? 0n : prefund;
     const eth = word(ethHex);
     const dep = word(depHex);
     const tokens = new Map();
@@ -883,11 +903,11 @@ async function prepareUserOp(a) {
           tokens.set(key, { ...m, bal: word(balHex) });
         }),
     );
-    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
+    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund: effectivePrefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
     if (plan.err) return `Cannot prepare this UserOp: ${plan.err}`;
     const calls = [...plan.calls, ...rawCalls];
     const ethOut = plan.ethOut + rawCalls.reduce((s, c) => s + c.value, 0n);
-    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, prefund);
+    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, effectivePrefund);
     if (miss) return `Cannot prepare this UserOp: ${PREFUND_COPY[miss]}`;
     const callData =
       calls.length === 1 ? encodeExecute(calls[0].to, calls[0].value, calls[0].data) : encodeExecuteBatch(calls);
@@ -898,7 +918,7 @@ async function prepareUserOp(a) {
       callData,
       ...gas,
       ...fees,
-      paymasterAndData: '0x',
+      paymasterAndData,
       signature: packSudoSignature(DUMMY65),
     };
     const userOpHash = hashUserOp(op, chain);
@@ -1089,10 +1109,16 @@ async function explainUserOp(a) {
     const pre = requiredPrefund(op.callGasLimit, op.verificationGasLimit, op.preVerificationGas, op.maxFeePerGas);
     const sig = stripHex(op.signature);
     const mode = sig.slice(0, 8);
+    const pmInfo = parsePaymasterAndData(op.paymasterAndData);
+    const pmDesc = pmInfo.hasPaymaster
+      ? `SET (paymaster ${pmInfo.paymaster}, ${pmInfo.dataBytes} data bytes — requires policy paymaster_policy)`
+      : stripHex(op.paymasterAndData)
+        ? `SET (malformed: ${pmInfo.error})`
+        : 'empty (no paymaster)';
     lines.push(
       'UserOperation v0.6, read against Kernel 0.2.x / EntryPoint v0.6:',
       `- sender ${op.sender} · nonce ${op.nonce}`,
-      `- initCode ${stripHex(op.initCode) ? 'SET — this wallet sends empty initCode; a set initCode is a different path' : 'empty'} · paymasterAndData ${stripHex(op.paymasterAndData) ? 'SET — no paymaster on this path' : 'empty (no paymaster)'}`,
+      `- initCode ${stripHex(op.initCode) ? 'SET — this wallet sends empty initCode; a set initCode is a different path' : 'empty'} · paymasterAndData ${pmDesc}`,
       `- gas: call ${op.callGasLimit} · verification ${op.verificationGasLimit} · preVerification ${op.preVerificationGas}`,
       `- fees: maxFee ${fmtAmt(op.maxFeePerGas, 9, 'gwei', Infinity)} · maxPriority ${fmtAmt(op.maxPriorityFeePerGas, 9, 'gwei', Infinity)}`,
       `- prefund ${pre} wei (${fmtAmt(pre, 18, 'ETH')}) — EntryPoint takes it from the deposit first, then Kernel ETH`,
@@ -1303,14 +1329,18 @@ async function sessionTool(a) {
     if (action === 'revoke') {
       const sk = needAddress(a.session, 'session');
       await signerdCall('session.revoke', { session: sk });
-      if (a.chain == null) return `Removed local session ${sk} (via signerd). Pass chain and eoa to draft on-chain disable callData.`;
+      if (a.chain == null) return `Removed and permanently tombstoned local session ${sk} (via signerd). Pass chain and eoa to draft on-chain disable callData.`;
       const chain = normChain(a.chain);
       return withChain(chain, a, async () => {
         const eoa = needAddress(a.eoa, 'owner EOA');
         const r = await resolveOnChain(eoa);
         const callData = encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeSessionDisableCall(sk));
-        return `Local session removed. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
+        return `Local session removed and permanently tombstoned. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
       });
+    }
+    if (action === 'tombstones') {
+      const t = await signerdCall('session.tombstones');
+      return `Revoked-key tombstones (via signerd): ${t.keys.length} key(s), globalEpoch=${t.globalEpoch}, chainValid=${t.ok}.\n${JSON.stringify(t, null, 2)}`;
     }
     if (action === 'reconcile') {
       const chain = normChain(a.chain);
@@ -1324,7 +1354,7 @@ async function sessionTool(a) {
       });
       return formatReconcileResult(res);
     }
-    throw new Error('session action must be status, create, unlock, enable, revoke, or reconcile.');
+    throw new Error('session action must be status, create, unlock, enable, revoke, reconcile, or tombstones.');
   }
   if (action === 'status') {
     const s = sessionStatus();
@@ -1433,14 +1463,19 @@ async function sessionTool(a) {
   if (action === 'revoke') {
     const sk = needAddress(a.session, 'session');
     sessionRevokeLocal(sk);
-    if (a.chain == null) return `Removed local session ${sk}. Pass chain and eoa to draft on-chain disable callData.`;
+    purgeSignedForSession(sk);
+    if (a.chain == null) return `Removed and permanently tombstoned local session ${sk}. Pass chain and eoa to draft on-chain disable callData.`;
     const chain = normChain(a.chain);
     return withChain(chain, a, async () => {
       const eoa = needAddress(a.eoa, 'owner EOA');
       const r = await resolveOnChain(eoa);
       const callData = encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeSessionDisableCall(sk));
-      return `Local session removed. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
+      return `Local session removed and permanently tombstoned. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
     });
+  }
+  if (action === 'tombstones') {
+    const t = listTombstones();
+    return `Revoked-key tombstones: ${t.keys.length} key(s), globalEpoch=${t.globalEpoch}, chainValid=${t.ok}.\n${JSON.stringify(t, null, 2)}`;
   }
   if (action === 'reconcile') {
     const chain = normChain(a.chain);
@@ -1454,7 +1489,7 @@ async function sessionTool(a) {
       return formatReconcileResult(res);
     });
   }
-  throw new Error('session action must be status, create, unlock, enable, revoke, or reconcile.');
+  throw new Error('session action must be status, create, unlock, enable, revoke, reconcile, or tombstones.');
 }
 
 function formatPendingApproval(r) {
@@ -1742,6 +1777,11 @@ export const TOOLS = [
           description:
             'eth_call handleOps with a placeholder signature (default true). Stopping at the signature check (AA23/AA24) means ready to sign. Never broadcasts.',
         },
+        paymasterAndData: {
+          type: 'string',
+          description:
+            'Optional ERC-4337 paymasterAndData (0x-hex). Off by default (direct EOA handleOps is default); only permitted when paymaster_policy.enabled is true and the paymaster is allowlisted in policy.json.',
+        },
         intent: INTENT_SCHEMA,
       },
     },
@@ -1790,7 +1830,7 @@ export const TOOLS = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['status', 'create', 'unlock', 'enable', 'revoke', 'reconcile'] },
+        action: { type: 'string', enum: ['status', 'create', 'unlock', 'enable', 'revoke', 'reconcile', 'tombstones'] },
         session: { type: 'string', description: 'Session key address for unlock/enable/revoke.' },
         account: ACCOUNT_SCHEMA,
         eoa: EOA_SCHEMA,

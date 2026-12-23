@@ -170,9 +170,18 @@ export function serializeMove(move) {
       erc20,
     };
   }
+  const prefund = move.prefund || 0n;
+  const relayerGasWei = move.relayerGasWei || 0n;
+  const gasWei = move.gasWei != null ? move.gasWei : prefund + relayerGasWei;
+  const paymasterGasWei = move.paymasterGasWei || 0n;
+  const paymaster = move.paymaster ? String(move.paymaster).toLowerCase() : '';
   return {
     native: (move.native || 0n).toString(),
-    prefund: (move.prefund || 0n).toString(),
+    prefund: prefund.toString(),
+    gasWei: gasWei.toString(),
+    relayerGasWei: relayerGasWei.toString(),
+    ...(paymasterGasWei > 0n ? { paymasterGasWei: paymasterGasWei.toString() } : {}),
+    ...(paymaster ? { paymaster } : {}),
     spent: (move.spent || []).map(([t, a]) => [t, a.toString()]),
     allow: (move.allow || []).map(([t, s, a, k]) => [t, s, a.toString(), k]),
     byRecipient,
@@ -191,9 +200,18 @@ export function deserializeMove(rec) {
       erc20,
     };
   }
+  const prefund = BigInt(rec.prefund || 0);
+  const relayerGasWei = BigInt(rec.relayerGasWei || 0);
+  const gasWei = rec.gasWei != null ? BigInt(rec.gasWei) : prefund + relayerGasWei;
+  const paymasterGasWei = BigInt(rec.paymasterGasWei || 0);
+  const paymaster = rec.paymaster ? String(rec.paymaster).toLowerCase() : '';
   return {
     native: BigInt(rec.native || 0),
-    prefund: BigInt(rec.prefund || 0),
+    prefund,
+    gasWei,
+    relayerGasWei,
+    paymasterGasWei,
+    paymaster,
     spent: (rec.spent || []).map(([t, a]) => [String(t).toLowerCase(), BigInt(a)]),
     allow: (rec.allow || []).map(([t, s, a, k]) => [String(t).toLowerCase(), String(s).toLowerCase(), BigInt(a), k]),
     byRecipient,
@@ -238,6 +256,16 @@ export function resolveActiveEntries(records, { now = Date.now(), holdTtlMs = DE
 function addMoveToAgg(agg, move) {
   agg.native += move.native;
   agg.prefund += move.prefund;
+  agg.gasWei += move.gasWei;
+  agg.relayerGasWei += move.relayerGasWei;
+  agg.paymasterGasWei += move.paymasterGasWei;
+  if (move.paymaster && move.paymasterGasWei > 0n) {
+    if (!agg.byPaymaster[move.paymaster]) {
+      agg.byPaymaster[move.paymaster] = { gasWei: 0n, opCount: 0 };
+    }
+    agg.byPaymaster[move.paymaster].gasWei += move.paymasterGasWei;
+    agg.byPaymaster[move.paymaster].opCount += 1;
+  }
   for (const [tok, amt] of move.spent) {
     agg.spent[tok] = (agg.spent[tok] || 0n) + amt;
   }
@@ -256,7 +284,20 @@ function addMoveToAgg(agg, move) {
 }
 
 export function emptyAgg() {
-  return { native: 0n, prefund: 0n, spent: {}, allow: {}, byRecipient: {}, ops: {}, opCount: 0, lastOpTs: 0 };
+  return {
+    native: 0n,
+    prefund: 0n,
+    gasWei: 0n,
+    relayerGasWei: 0n,
+    paymasterGasWei: 0n,
+    byPaymaster: {},
+    spent: {},
+    allow: {},
+    byRecipient: {},
+    ops: {},
+    opCount: 0,
+    lastOpTs: 0,
+  };
 }
 
 /**
@@ -310,4 +351,57 @@ export function aggregateWindow(activeEntries, { now = Date.now(), windowMs, cha
     if (ts > agg.lastOpTs) agg.lastOpTs = ts;
   }
   return agg;
+}
+
+/**
+ * Append a reverted/failed gas-burn record under the spend lock so gas griefing
+ * via intentionally reverting UserOps is bounded by rolling gas & revert caps.
+ */
+export function recordRevertedGas(
+  homeDir,
+  { opHash = '', gasWei = 0n, relayerGasWei = 0n, chainId = null, session = '', namespace = '', reason = '', now = Date.now() } = {},
+) {
+  const g = BigInt(gasWei || 0n);
+  const rg = BigInt(relayerGasWei || 0n);
+  if (g <= 0n && rg <= 0n) return null;
+  const h = String(opHash || `revert:${now}`).toLowerCase();
+  const record = {
+    type: 'gas_revert',
+    opHash: h,
+    ts: Number(now),
+    chainId: chainId != null ? Number(chainId) : null,
+    session: session ? String(session).toLowerCase() : '',
+    ...(namespace ? { namespace } : {}),
+    gasWei: g.toString(),
+    relayerGasWei: rg.toString(),
+    reason: String(reason || '').slice(0, 200),
+  };
+  return withSpendLock(homeDir, () => {
+    appendLedgerRecord(homeDir, record);
+    return record;
+  });
+}
+
+/**
+ * Sum reverted gas burn within [now - windowMs, now].
+ */
+export function aggregateRevertedGas(records, { now = Date.now(), windowMs = 3600 * 1000, chainId = null, session = '' } = {}) {
+  const cutoff = now - windowMs;
+  const wantChain = chainId != null ? Number(chainId) : null;
+  const wantSession = session ? String(session).toLowerCase() : '';
+  let gasWei = 0n;
+  let relayerGasWei = 0n;
+  let count = 0;
+
+  for (const rec of records || []) {
+    if (!rec || rec.type !== 'gas_revert') continue;
+    const ts = Number(rec.ts || 0);
+    if (ts < cutoff) continue;
+    if (wantChain != null && Number(rec.chainId) !== wantChain) continue;
+    if (wantSession && String(rec.session || '').toLowerCase() !== wantSession) continue;
+    gasWei += BigInt(rec.gasWei || 0);
+    relayerGasWei += BigInt(rec.relayerGasWei || 0);
+    count += 1;
+  }
+  return { gasWei, relayerGasWei, count };
 }

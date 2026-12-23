@@ -8,18 +8,27 @@ import {
   isAddress,
 } from '../onchain-ui/kernel.mjs';
 import { call as rpcCall } from '../onchain-ui/rpc.mjs';
-import { encryptKeystore, privateToAddress, randomPrivateKeyBytes } from './eth-crypto.mjs';
+import { encryptKeystore, keccak256, privateToAddress, randomPrivateKeyBytes } from './eth-crypto.mjs';
 import { blacksmithHome, loadPolicy } from './policy.mjs';
 import { DEFAULT_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS } from './policy-schema.mjs';
 import { castKeyAddress } from './cast-sign.mjs';
 import { readPassphrase, withPasswordFile } from './keystore.mjs';
 import { compilePolicyToSessionPerms, sessionMerkle, sessionPermissions } from './session-merkle.mjs';
 import { recordAuditSafe } from './audit.mjs';
+import { evaluateAnomalies } from './monitor.mjs';
+import {
+  assertKeyNotRevoked,
+  bumpRevocationEpoch,
+  getRevocationEpoch,
+  isKeyTombstoned,
+  recordTombstone,
+} from './tombstone.mjs';
 import { activeNamespace, namespaceDir } from './namespace.mjs';
 
 export const PERPETUAL_VALID_UNTIL = 0xfffffffffffe;
 const NONCES_SEL = '0x7ecebe00';
 const SESSION_DATA_SEL = '0x52721fdd';
+const INVALIDATE_NONCE_SEL = keccak256(Buffer.from('invalidateNonce(uint128)')).slice(0, 10);
 
 const sessionMemMap = new Map();
 
@@ -173,6 +182,9 @@ export function sessionCreate(opts = {}) {
     raw.fill(0);
   }
   const ns = activeNamespace(opts.namespace);
+  const account = opts.account && isAddress(opts.account) ? opts.account.toLowerCase() : '';
+  const epoch = getRevocationEpoch({ account });
+  assertKeyNotRevoked(address, { sessionEpoch: epoch, account });
   const rec = {
     schemaVersion: normalizedPerms ? 2 : 1,
     keystore,
@@ -183,6 +195,8 @@ export function sessionCreate(opts = {}) {
     valueLimit: opts.valueLimit != null ? String(opts.valueLimit) : null,
     validAfter: opts.validAfter || 0,
     validUntil,
+    epoch,
+    ...(account ? { account } : {}),
     ...(ns ? { namespace: ns } : {}),
     created: opts.now != null ? Number(opts.now) : Date.now(),
   };
@@ -194,10 +208,55 @@ export function sessionCreate(opts = {}) {
     address,
     unrestricted: rec.unrestricted,
     validUntil: rec.validUntil,
+    epoch,
     ...(ns ? { namespace: ns } : {}),
     ...(normalizedPerms ? { permissionsCount: normalizedPerms.length } : {}),
     ...(compiled ? { warnings: compiled.warnings } : {}),
   };
+}
+
+function enforceTombstoneOrTrip(address, { sessionEpoch, account, ns, stage }) {
+  try {
+    assertKeyNotRevoked(address, { sessionEpoch, account });
+  } catch (e) {
+    recordAuditSafe({
+      event: 'TOMBSTONE_VIOLATION',
+      account: account || '',
+      actor: `session:${String(address || '').toLowerCase()}`,
+      namespace: ns || '',
+      decision: 'DENY',
+      result: 'tombstone_blocked',
+      details: {
+        stage,
+        session: String(address || '').toLowerCase(),
+        session_epoch: sessionEpoch ?? 0,
+        reason: (e && e.message) || String(e),
+      },
+    });
+    try {
+      evaluateAnomalies({ policy: loadPolicyBestEffort(null, false) });
+    } catch {
+    }
+    throw e;
+  }
+}
+
+export function sessionImport(rec, opts = {}) {
+  if (!rec || typeof rec !== 'object' || !rec.keystore || !rec.keystore.address) {
+    throw new Error('sessionImport requires a session record with keystore.address.');
+  }
+  const addr = ('0x' + String(rec.keystore.address).replace(/^0x/i, '')).toLowerCase();
+  const ns = activeNamespace(opts.namespace || rec.namespace);
+  const account = (opts.account || rec.account || '').toLowerCase();
+  const keyEpoch = rec.epoch != null ? Number(rec.epoch) : 0;
+  enforceTombstoneOrTrip(addr, { sessionEpoch: keyEpoch, account, ns, stage: 'session_import' });
+  const doc = loadDisk(ns);
+  doc.keys = doc.keys || [];
+  if (!doc.keys.some((k) => ('0x' + String(k.keystore.address).replace(/^0x/i, '')).toLowerCase() === addr)) {
+    doc.keys.push({ ...rec, epoch: keyEpoch });
+    saveDisk(doc, ns);
+  }
+  return { address: addr, epoch: keyEpoch, ...(ns ? { namespace: ns } : {}) };
 }
 
 export function sessionUnlock(address, ns) {
@@ -207,7 +266,12 @@ export function sessionUnlock(address, ns) {
   const doc = loadDisk(clean);
   const rec = (doc.keys || []).find((k) => !want || ('0x' + k.keystore.address).toLowerCase() === want);
   if (!rec) throw new Error('No session key on disk. session_create first.');
+  const recAddr = ('0x' + String(rec.keystore.address).replace(/^0x/i, '')).toLowerCase();
+  const recEpoch = rec.epoch != null ? Number(rec.epoch) : 0;
+  const recAccount = rec.account ? String(rec.account).toLowerCase() : '';
+  enforceTombstoneOrTrip(recAddr, { sessionEpoch: recEpoch, account: recAccount, ns: clean, stage: 'session_unlock' });
   const seen = withSessionFile(rec, (file, pw) => castKeyAddress(file, pw));
+  enforceTombstoneOrTrip(seen, { sessionEpoch: recEpoch, account: recAccount, ns: clean, stage: 'session_unlock' });
   const mem = {
     address: seen,
     unrestricted: rec.unrestricted,
@@ -217,6 +281,8 @@ export function sessionUnlock(address, ns) {
     valueLimit: rec.valueLimit,
     validAfter: rec.validAfter,
     validUntil: rec.validUntil,
+    epoch: recEpoch,
+    ...(recAccount ? { account: recAccount } : {}),
     ...(clean ? { namespace: clean } : {}),
     until: Date.now() + (Number(process.env.BLACKSMITH_UNLOCK_TTL_MS) || 15 * 60 * 1000),
   };
@@ -236,6 +302,8 @@ export function unlockedSession(ns) {
     valueLimit: mem.valueLimit,
     validAfter: mem.validAfter,
     validUntil: mem.validUntil,
+    epoch: mem.epoch != null ? Number(mem.epoch) : 0,
+    ...(mem.account ? { account: mem.account } : {}),
     ...(mem.namespace ? { namespace: mem.namespace } : {}),
   };
 }
@@ -256,6 +324,12 @@ export function withUnlockedSession(fn, ns) {
   const clean = activeNamespace(ns);
   const mem = sessionMemMap.get(nsKey(clean));
   if (!mem || mem.until <= Date.now()) throw new Error('Unlock a session key before signing.');
+  enforceTombstoneOrTrip(mem.address, {
+    sessionEpoch: mem.epoch != null ? Number(mem.epoch) : 0,
+    account: mem.account || '',
+    ns: clean,
+    stage: 'session_sign',
+  });
   const doc = loadDisk(clean);
   const want = mem.address.toLowerCase();
   const rec = (doc.keys || []).find((k) => ('0x' + k.keystore.address).toLowerCase() === want);
@@ -263,14 +337,26 @@ export function withUnlockedSession(fn, ns) {
   return withSessionFile(rec, fn);
 }
 
-export function sessionRevokeLocal(address, ns) {
+export function sessionRevokeLocal(address, ns, opts = {}) {
   const clean = activeNamespace(ns);
   const doc = loadDisk(clean);
   const want = String(address).toLowerCase().replace(/^0x/, '');
-  doc.keys = (doc.keys || []).filter((k) => k.keystore.address !== want);
+  const fullAddr = '0x' + want;
+  doc.keys = (doc.keys || []).filter((k) => String(k.keystore.address || '').replace(/^0x/i, '').toLowerCase() !== want);
   saveDisk(doc, clean);
   const mem = sessionMemMap.get(nsKey(clean));
   if (mem && mem.address.replace(/^0x/, '').toLowerCase() === want) sessionLock(clean);
+  if (isAddress(fullAddr)) {
+    recordTombstone({
+      address: fullAddr,
+      account: opts.account || '',
+      namespace: clean,
+      reason: opts.reason || 'manual_revoke',
+      actor: opts.actor || 'operator',
+      txHash: opts.txHash || '',
+      now: opts.now != null ? Number(opts.now) : Date.now(),
+    });
+  }
 }
 
 export function sessionListLocal(ns) {
@@ -285,17 +371,41 @@ export function sessionListLocal(ns) {
     valueLimit: k.valueLimit ?? null,
     validAfter: Number(k.validAfter || 0),
     validUntil: Number(k.validUntil || 0),
+    epoch: k.epoch != null ? Number(k.epoch) : 0,
+    ...(k.account ? { account: String(k.account).toLowerCase() } : {}),
     ...(clean ? { namespace: clean } : {}),
     created: Number(k.created || 0),
   }));
 }
 
-export function sessionDropAllLocal(ns) {
+export function sessionDropAllLocal(ns, opts = {}) {
   const clean = activeNamespace(ns);
   const existing = sessionListLocal(clean);
   const dropped = existing.map((k) => k.address);
   saveDisk({ keys: [] }, clean);
   sessionLock(clean);
+  const now = opts.now != null ? Number(opts.now) : Date.now();
+  for (const addr of dropped) {
+    if (isAddress(addr)) {
+      recordTombstone({
+        address: addr,
+        account: opts.account || '',
+        namespace: clean,
+        reason: opts.reason || 'drop_all_sessions',
+        actor: opts.actor || 'operator',
+        now,
+      });
+    }
+  }
+  if (opts.bumpEpoch === true) {
+    bumpRevocationEpoch({
+      account: opts.account || '',
+      namespace: clean,
+      reason: opts.reason || 'drop_all_sessions',
+      actor: opts.actor || 'operator',
+      now,
+    });
+  }
   return dropped;
 }
 
@@ -321,6 +431,18 @@ function encodeDisableValidatorCall(sessionKey) {
 
 export function encodeDisableSessionExecute(sessionKey) {
   return encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeDisableValidatorCall(sessionKey));
+}
+
+export function encodeInvalidateNonceCall(nonce) {
+  const n = BigInt(nonce);
+  if (n < 0n || n > (1n << 128n) - 1n) {
+    throw new Error('invalidateNonce requires a uint128 value.');
+  }
+  return INVALIDATE_NONCE_SEL + n.toString(16).padStart(64, '0');
+}
+
+export function encodeInvalidateNonceExecute(nonce) {
+  return encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeInvalidateNonceCall(nonce));
 }
 
 export function decodeNoncesResult(rawHex) {
@@ -391,12 +513,17 @@ export async function reconcileSessions({
     const enabledOnChain = onchain.validUntil > 0 && onchain.nonce > invalidNonce;
     const onChainExpired = enabledOnChain && onchain.validUntil < PERPETUAL_VALID_UNTIL && nowSec > onchain.validUntil;
     const localExpired = local ? local.validUntil < PERPETUAL_VALID_UNTIL && nowSec > local.validUntil : false;
+    const tombstoned = isKeyTombstoned(addr, { homeDir });
 
     let status = 'active_synced';
     let drift = false;
     let detail = '';
 
-    if (!local) {
+    if (tombstoned && enabledOnChain) {
+      status = 'tombstoned_onchain_active';
+      drift = true;
+      detail = `Locally tombstoned (seq ${tombstoned.seq}, reason: ${tombstoned.reason || 'revoked'}) but still enabled on-chain. Disable on-chain immediately.`;
+    } else if (!local) {
       if (enabledOnChain && !onChainExpired) {
         status = 'orphaned_onchain_active';
         drift = true;
@@ -446,6 +573,7 @@ export async function reconcileSessions({
     }
 
     const needsDisable =
+      status === 'tombstoned_onchain_active' ||
       status === 'orphaned_onchain_active' ||
       status === 'stale_expired_onchain' ||
       status === 'drift_merkle_mismatch' ||

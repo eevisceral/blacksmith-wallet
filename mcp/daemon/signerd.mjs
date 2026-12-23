@@ -57,6 +57,7 @@ import {
 } from '../monitor.mjs';
 import {
   encodeDisableSessionExecute,
+  encodeInvalidateNonceExecute,
   reconcileSessions,
   sessionCreate,
   sessionDropAllLocal,
@@ -69,10 +70,13 @@ import {
 import {
   attachEnableSignature,
   opJson as signedOpJson,
+  purgeAllSignedSessions,
+  purgeSignedForSession,
   signUserOp,
   submitUserOp,
 } from '../aa-sign.mjs';
 import { blacksmithHome, loadPolicy, policyStatus } from '../policy.mjs';
+import { bumpRevocationEpoch, getRevocationEpoch, listTombstones } from '../tombstone.mjs';
 
 const MAX_LINE_BYTES = 1024 * 1024;
 const DAEMON_VERSION = '0.1.0';
@@ -322,8 +326,39 @@ export async function startSignerd(opts = {}) {
       case 'session.revoke':
         return serialize(async () => {
           const sk = needAddress(params && params.session, 'session');
-          sessionRevokeLocal(sk, params && params.namespace);
-          return { revoked: sk };
+          sessionRevokeLocal(sk, params && params.namespace, {
+            account: (params && params.account) || '',
+            reason: (params && params.reason) || 'manual_revoke',
+            actor: (params && params.actor) || 'operator',
+            txHash: (params && params.txHash) || '',
+          });
+          const purgedSignedOps = purgeSignedForSession(sk);
+          return { revoked: sk, tombstoned: true, purgedSignedOps };
+        });
+
+      case 'session.tombstones':
+        return listTombstones();
+
+      case 'session.bump_epoch':
+        return serialize(async () => {
+          const account = params && params.account ? needAddress(params.account, 'account') : '';
+          const rec = bumpRevocationEpoch({
+            account,
+            namespace: params && params.namespace,
+            reason: (params && params.reason) || 'manual_epoch_bump',
+            actor: (params && params.actor) || 'operator',
+            txHash: (params && params.txHash) || '',
+          });
+          sessionLock('*');
+          const purgedSignedOps = purgeAllSignedSessions();
+          return {
+            epoch: rec.epoch,
+            account: rec.account,
+            purgedSignedOps,
+            ...(params && params.invalidateNonce != null
+              ? { invalidateNonceCallData: encodeInvalidateNonceExecute(params.invalidateNonce) }
+              : {}),
+          };
         });
 
       case 'session.reconcile':
@@ -676,8 +711,17 @@ export async function startSignerd(opts = {}) {
           });
           keystoreLock();
           relayerLock();
-          sessionLock();
-          const droppedSessions = params && params.keepSessions === true ? [] : sessionDropAllLocal();
+          sessionLock('*');
+          const purgedSignedOps = purgeAllSignedSessions();
+          const droppedSessions =
+            params && params.keepSessions === true
+              ? []
+              : sessionDropAllLocal(undefined, {
+                  bumpEpoch: true,
+                  reason,
+                  actor: (params && params.actor) || 'operator',
+                });
+          const revocationEpoch = getRevocationEpoch();
           const disableDrafts = droppedSessions.map((sk) => ({
             session: sk,
             callData: encodeDisableSessionExecute(sk),
@@ -691,12 +735,16 @@ export async function startSignerd(opts = {}) {
               reason,
               dropped_sessions_count: droppedSessions.length,
               dropped_sessions: droppedSessions,
+              purged_signed_ops: purgedSignedOps,
+              revocation_epoch: revocationEpoch,
             },
           });
           return {
             breaker,
             locked: { owner: true, relayer: true, session: true },
             droppedSessions,
+            purgedSignedOps,
+            revocationEpoch,
             disableDrafts,
           };
         });

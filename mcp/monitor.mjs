@@ -22,7 +22,7 @@ import { keccak256 } from './eth-crypto.mjs';
 import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import { blacksmithHome, canonicalJson, resolvePolicyOwner } from './policy.mjs';
 import { readAuditLog, recordAuditSafe, sanitizeAuditValue } from './audit.mjs';
-import { readLedgerRecords, resolveActiveEntries } from './spend-ledger.mjs';
+import { aggregateRevertedGas, readLedgerRecords, resolveActiveEntries } from './spend-ledger.mjs';
 
 export const BREAKER_STATES = Object.freeze({
   ARMED: 'ARMED',
@@ -710,6 +710,19 @@ export function evaluateAnomalies({
   const auditEntries = readAuditLog({ homeDir, sinceTs: floorTs > 0 ? floorTs : null });
   const findings = [];
 
+  // 0. Revoked-key tombstone replay attempt — immediate TRIPPED fail-closed lockdown.
+  const tombstoneHits = auditEntries.filter(
+    (e) => Number(e.ts || 0) >= floorTs && e.event === 'TOMBSTONE_VIOLATION',
+  );
+  if (tombstoneHits.length > 0) {
+    findings.push({
+      severity: BREAKER_STATES.TRIPPED,
+      rule: 'tombstone_replay_attempt',
+      reason: `Detected ${tombstoneHits.length} attempt(s) to reuse or sign with a revoked/tombstoned session key`,
+      metrics: { count: tombstoneHits.length },
+    });
+  }
+
   // 1. Repeated policy denials in sliding window.
   const denialCutoff = Math.max(floorTs, now - cfg.denial_window_seconds * 1000);
   const denialCount = auditEntries.filter(
@@ -773,9 +786,22 @@ export function evaluateAnomalies({
     });
   }
 
-  // 3 & 4. Spend ledger velocity spikes & new-recipient bursts.
+  // 3 & 4. Spend ledger velocity spikes, reverted gas burn, & new-recipient bursts.
   const ledgerRecords = readLedgerRecords(homeDir);
   if (ledgerRecords.length) {
+    const revCap = policy && policy.gas_limits && policy.gas_limits.max_reverted_gas_wei_per_hour;
+    if (revCap != null) {
+      const rev1h = aggregateRevertedGas(ledgerRecords, { now, windowMs: 3600 * 1000 });
+      if (rev1h.gasWei >= revCap) {
+        findings.push({
+          severity: BREAKER_STATES.TRIPPED,
+          rule: 'reverted_gas_burn_exceeded',
+          reason: `1h reverted gas burn ${rev1h.gasWei} wei reached cap ${revCap} wei`,
+          metrics: { revertedGasWei: rev1h.gasWei.toString(), count: rev1h.count },
+        });
+      }
+    }
+
     const { active } = resolveActiveEntries(ledgerRecords, { now });
 
     // Velocity spike: op count and optional native wei volume in velocity window.

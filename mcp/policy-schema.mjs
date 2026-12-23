@@ -33,6 +33,7 @@ const KNOWN_POLICY_KEYS = new Set([
   'circuit_breaker',
   'alerts',
   'namespaces',
+  'paymaster_policy',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -54,6 +55,7 @@ const V2_ONLY_KEYS = new Set([
   'circuit_breaker',
   'alerts',
   'namespaces',
+  'paymaster_policy',
 ]);
 
 const KNOWN_NAMESPACE_KEYS = new Set([
@@ -67,6 +69,7 @@ const KNOWN_NAMESPACE_KEYS = new Set([
   'contracts',
   'recipient_tiers',
   'gas_limits',
+  'paymaster_policy',
   'require_approval_above',
   'allow_arbitrary_calls',
   'allow_unrestricted_session',
@@ -362,13 +365,153 @@ function parsePortfolioCaps(raw) {
   };
 }
 
+function parseGweiToWei(v, label) {
+  if (v == null || v === '') return null;
+  const s = String(v).trim();
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(s);
+  if (!m) throw new Error(`policy: ${label} must be a non-negative decimal gwei value.`);
+  const whole = BigInt(m[1]);
+  const fracRaw = m[2] || '';
+  if (fracRaw.length > 9) {
+    throw new Error(`policy: ${label} cannot have more than 9 decimal places (wei precision).`);
+  }
+  const frac = BigInt(fracRaw.padEnd(9, '0'));
+  return whole * 1_000_000_000n + frac;
+}
+
+function parseWeiWindowMap(raw, label) {
+  const out = {};
+  if (!raw) return out;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`policy: ${label} must be an object mapping durations to wei caps.`);
+  }
+  for (const [durKey, limit] of Object.entries(raw)) {
+    const seconds = parseDurationSeconds(durKey);
+    out[durKey] = {
+      key: durKey,
+      seconds,
+      limit: parseNonNegBigInt(limit, `${label}.${durKey}`),
+    };
+  }
+  return out;
+}
+
+function mergeWeiWindowMaps(a, b) {
+  const out = { ...(a || {}) };
+  for (const [durKey, spec] of Object.entries(b || {})) {
+    if (!out[durKey]) {
+      out[durKey] = spec;
+    } else {
+      out[durKey] = {
+        key: durKey,
+        seconds: spec.seconds,
+        limit: minBigInt(out[durKey].limit, spec.limit),
+      };
+    }
+  }
+  return out;
+}
+
 function parseGasLimits(raw) {
   if (!raw) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: gas_limits must be an object.');
+  const winA = parseWeiWindowMap(raw.max_gas_wei_window, 'gas_limits.max_gas_wei_window');
+  const winB = parseWeiWindowMap(raw.max_gas_wei_per_window, 'gas_limits.max_gas_wei_per_window');
+  const maxGasWindow = mergeWeiWindowMaps(winA, winB);
+  const maxRelayerWindow = parseWeiWindowMap(raw.max_relayer_wei_window, 'gas_limits.max_relayer_wei_window');
+  const maxPrioGweiWei = parseGweiToWei(raw.max_priority_fee_gwei, 'gas_limits.max_priority_fee_gwei');
+  const maxBaseGweiWei = parseGweiToWei(raw.max_base_fee_gwei, 'gas_limits.max_base_fee_gwei');
   return {
     max_fee_per_gas_wei: parseNonNegBigInt(raw.max_fee_per_gas_wei, 'gas_limits.max_fee_per_gas_wei'),
     max_priority_fee_per_gas_wei: parseNonNegBigInt(raw.max_priority_fee_per_gas_wei, 'gas_limits.max_priority_fee_per_gas_wei'),
     max_prefund_wei: parseNonNegBigInt(raw.max_prefund_wei, 'gas_limits.max_prefund_wei'),
+    max_gas_wei_per_op: parseNonNegBigInt(raw.max_gas_wei_per_op, 'gas_limits.max_gas_wei_per_op'),
+    max_gas_wei_window: maxGasWindow,
+    max_priority_fee_gwei: raw.max_priority_fee_gwei != null && raw.max_priority_fee_gwei !== '' ? String(raw.max_priority_fee_gwei).trim() : null,
+    max_priority_fee_gwei_wei: maxPrioGweiWei,
+    max_base_fee_gwei: raw.max_base_fee_gwei != null && raw.max_base_fee_gwei !== '' ? String(raw.max_base_fee_gwei).trim() : null,
+    max_base_fee_gwei_wei: maxBaseGweiWei,
+    max_relayer_wei_per_op: parseNonNegBigInt(raw.max_relayer_wei_per_op, 'gas_limits.max_relayer_wei_per_op'),
+    max_relayer_wei_window: maxRelayerWindow,
+    min_relayer_balance_wei: parseNonNegBigInt(raw.min_relayer_balance_wei, 'gas_limits.min_relayer_balance_wei'),
+    max_reverted_gas_wei_per_hour: parseNonNegBigInt(
+      raw.max_reverted_gas_wei_per_hour,
+      'gas_limits.max_reverted_gas_wei_per_hour',
+    ),
+  };
+}
+
+function parsePaymasterPolicy(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('policy: paymaster_policy must be an object.');
+  }
+  const enabled = raw.enabled === true;
+  const allowPaymasters = [];
+  if (raw.allow_paymasters != null) {
+    if (!Array.isArray(raw.allow_paymasters)) {
+      throw new Error('policy: paymaster_policy.allow_paymasters must be an array.');
+    }
+    for (let i = 0; i < raw.allow_paymasters.length; i++) {
+      const item = raw.allow_paymasters[i];
+      if (typeof item === 'string') {
+        if (!isAddress(item)) {
+          throw new Error(`policy: paymaster_policy.allow_paymasters[${i}] has invalid address "${item}".`);
+        }
+        allowPaymasters.push({
+          address: item.toLowerCase(),
+          label: '',
+          valid_after: null,
+          valid_until: null,
+          max_sponsor_wei_per_op: null,
+          max_sponsor_wei_window: {},
+        });
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        if (!isAddress(String(item.address || ''))) {
+          throw new Error(`policy: paymaster_policy.allow_paymasters[${i}].address is invalid.`);
+        }
+        const va = parseNonNegInt(item.valid_after, `paymaster_policy.allow_paymasters[${i}].valid_after`);
+        const vu = parsePosInt(item.valid_until, `paymaster_policy.allow_paymasters[${i}].valid_until`);
+        if (va != null && vu != null && vu < va) {
+          throw new Error(`policy: paymaster_policy.allow_paymasters[${i}].valid_until must be >= valid_after.`);
+        }
+        allowPaymasters.push({
+          address: String(item.address).toLowerCase(),
+          label: item.label ? String(item.label) : '',
+          valid_after: va,
+          valid_until: vu,
+          max_sponsor_wei_per_op: parseNonNegBigInt(
+            item.max_sponsor_wei_per_op,
+            `paymaster_policy.allow_paymasters[${i}].max_sponsor_wei_per_op`,
+          ),
+          max_sponsor_wei_window: parseWeiWindowMap(
+            item.max_sponsor_wei_window,
+            `paymaster_policy.allow_paymasters[${i}].max_sponsor_wei_window`,
+          ),
+        });
+      } else {
+        throw new Error(`policy: paymaster_policy.allow_paymasters[${i}] must be an address string or object.`);
+      }
+    }
+  }
+  const validAfter = parseNonNegInt(raw.valid_after, 'paymaster_policy.valid_after');
+  const validUntil = parsePosInt(raw.valid_until, 'paymaster_policy.valid_until');
+  if (validAfter != null && validUntil != null && validUntil < validAfter) {
+    throw new Error('policy: paymaster_policy.valid_until must be >= valid_after.');
+  }
+  return {
+    enabled,
+    allow_paymasters: allowPaymasters,
+    max_sponsor_wei_per_op: parseNonNegBigInt(raw.max_sponsor_wei_per_op, 'paymaster_policy.max_sponsor_wei_per_op'),
+    max_sponsor_wei_window: parseWeiWindowMap(raw.max_sponsor_wei_window, 'paymaster_policy.max_sponsor_wei_window'),
+    valid_after: validAfter,
+    valid_until: validUntil,
+    max_paymaster_data_bytes: parseNonNegInt(raw.max_paymaster_data_bytes, 'paymaster_policy.max_paymaster_data_bytes'),
+    require_paymaster_code: raw.require_paymaster_code !== false,
+    min_paymaster_deposit_wei: parseNonNegBigInt(
+      raw.min_paymaster_deposit_wei,
+      'paymaster_policy.min_paymaster_deposit_wei',
+    ),
   };
 }
 
@@ -489,6 +632,7 @@ function parseNamespaces(raw) {
       contracts: spec.contracts ? parseContracts(spec.contracts) : null,
       recipient_tiers: spec.recipient_tiers ? parseRecipientTiers(spec.recipient_tiers) : null,
       gas_limits: spec.gas_limits ? parseGasLimits(spec.gas_limits) : null,
+      paymaster_policy: spec.paymaster_policy ? parsePaymasterPolicy(spec.paymaster_policy) : null,
       require_approval_above:
         spec.require_approval_above !== undefined
           ? parseApprovalThreshold(spec.require_approval_above, `namespaces.${id}.require_approval_above`)
@@ -557,9 +701,29 @@ function tightenWindows(parentWin, subWin) {
   return out;
 }
 
+function maxBigInt(a, b) {
+  if (a == null) return b ?? null;
+  if (b == null) return a;
+  return a >= b ? a : b;
+}
+
+function minNum(a, b) {
+  if (a == null) return b ?? null;
+  if (b == null) return a;
+  return Math.min(a, b);
+}
+
+function maxNum(a, b) {
+  if (a == null) return b ?? null;
+  if (b == null) return a;
+  return Math.max(a, b);
+}
+
 function tightenGasLimits(parentGas, subGas) {
   if (!subGas) return parentGas || null;
   if (!parentGas) return subGas;
+  const maxPrioGweiWei = minBigInt(parentGas.max_priority_fee_gwei_wei, subGas.max_priority_fee_gwei_wei);
+  const maxBaseGweiWei = minBigInt(parentGas.max_base_fee_gwei_wei, subGas.max_base_fee_gwei_wei);
   return {
     max_fee_per_gas_wei: minBigInt(parentGas.max_fee_per_gas_wei, subGas.max_fee_per_gas_wei),
     max_priority_fee_per_gas_wei: minBigInt(
@@ -567,6 +731,64 @@ function tightenGasLimits(parentGas, subGas) {
       subGas.max_priority_fee_per_gas_wei,
     ),
     max_prefund_wei: minBigInt(parentGas.max_prefund_wei, subGas.max_prefund_wei),
+    max_gas_wei_per_op: minBigInt(parentGas.max_gas_wei_per_op, subGas.max_gas_wei_per_op),
+    max_gas_wei_window: mergeWeiWindowMaps(parentGas.max_gas_wei_window, subGas.max_gas_wei_window),
+    max_priority_fee_gwei:
+      maxPrioGweiWei === subGas.max_priority_fee_gwei_wei
+        ? subGas.max_priority_fee_gwei
+        : parentGas.max_priority_fee_gwei,
+    max_priority_fee_gwei_wei: maxPrioGweiWei,
+    max_base_fee_gwei:
+      maxBaseGweiWei === subGas.max_base_fee_gwei_wei
+        ? subGas.max_base_fee_gwei
+        : parentGas.max_base_fee_gwei,
+    max_base_fee_gwei_wei: maxBaseGweiWei,
+    max_relayer_wei_per_op: minBigInt(parentGas.max_relayer_wei_per_op, subGas.max_relayer_wei_per_op),
+    max_relayer_wei_window: mergeWeiWindowMaps(parentGas.max_relayer_wei_window, subGas.max_relayer_wei_window),
+    min_relayer_balance_wei: maxBigInt(parentGas.min_relayer_balance_wei, subGas.min_relayer_balance_wei),
+    max_reverted_gas_wei_per_hour: minBigInt(
+      parentGas.max_reverted_gas_wei_per_hour,
+      subGas.max_reverted_gas_wei_per_hour,
+    ),
+  };
+}
+
+function tightenPaymasterPolicy(parentPm, subPm) {
+  if (!subPm) return parentPm || null;
+  if (!parentPm || parentPm.enabled !== true) {
+    // Sub-policy can never enable paymasters if the parent policy does not allow them.
+    return {
+      ...subPm,
+      enabled: false,
+      allow_paymasters: [],
+    };
+  }
+  const enabled = Boolean(parentPm.enabled && subPm.enabled);
+  const parentByAddr = new Map(parentPm.allow_paymasters.map((p) => [p.address, p]));
+  const subList = subPm.allow_paymasters.length ? subPm.allow_paymasters : parentPm.allow_paymasters;
+  const allowPaymasters = [];
+  for (const sEntry of subList) {
+    const pEntry = parentByAddr.get(sEntry.address);
+    if (!pEntry) continue;
+    allowPaymasters.push({
+      address: pEntry.address,
+      label: sEntry.label || pEntry.label,
+      valid_after: maxNum(pEntry.valid_after, sEntry.valid_after),
+      valid_until: minNum(pEntry.valid_until, sEntry.valid_until),
+      max_sponsor_wei_per_op: minBigInt(pEntry.max_sponsor_wei_per_op, sEntry.max_sponsor_wei_per_op),
+      max_sponsor_wei_window: mergeWeiWindowMaps(pEntry.max_sponsor_wei_window, sEntry.max_sponsor_wei_window),
+    });
+  }
+  return {
+    enabled,
+    allow_paymasters: allowPaymasters,
+    max_sponsor_wei_per_op: minBigInt(parentPm.max_sponsor_wei_per_op, subPm.max_sponsor_wei_per_op),
+    max_sponsor_wei_window: mergeWeiWindowMaps(parentPm.max_sponsor_wei_window, subPm.max_sponsor_wei_window),
+    valid_after: maxNum(parentPm.valid_after, subPm.valid_after),
+    valid_until: minNum(parentPm.valid_until, subPm.valid_until),
+    max_paymaster_data_bytes: minNum(parentPm.max_paymaster_data_bytes, subPm.max_paymaster_data_bytes),
+    require_paymaster_code: Boolean(parentPm.require_paymaster_code || subPm.require_paymaster_code),
+    min_paymaster_deposit_wei: maxBigInt(parentPm.min_paymaster_deposit_wei, subPm.min_paymaster_deposit_wei),
   };
 }
 
@@ -673,6 +895,7 @@ export function resolveNamespacePolicy(policy, rawNamespace) {
     contracts: tightenContracts(policy.contracts, sub.contracts, parentAllowed),
     recipient_tiers: recipientTiers,
     gas_limits: tightenGasLimits(policy.gas_limits, sub.gas_limits),
+    paymaster_policy: tightenPaymasterPolicy(policy.paymaster_policy, sub.paymaster_policy),
     require_approval_above: tightenApprovalThreshold(policy.require_approval_above, sub.require_approval_above),
     allow_arbitrary_calls:
       sub.allow_arbitrary_calls !== null
@@ -709,6 +932,7 @@ export function emptyPolicy(path) {
     recipient_tiers: [],
     portfolio_caps: null,
     gas_limits: null,
+    paymaster_policy: null,
     require_simulation: false,
     require_intent_binding: false,
     deny_eip7702_recipients: false,
@@ -779,6 +1003,7 @@ export function parsePolicyDocument(j) {
     recipient_tiers: parseRecipientTiers(j.recipient_tiers),
     portfolio_caps: parsePortfolioCaps(j.portfolio_caps),
     gas_limits: parseGasLimits(j.gas_limits),
+    paymaster_policy: parsePaymasterPolicy(j.paymaster_policy),
     require_simulation: j.require_simulation === true,
     require_intent_binding: j.require_intent_binding === true,
     deny_eip7702_recipients: j.deny_eip7702_recipients === true,
