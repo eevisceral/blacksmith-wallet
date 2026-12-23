@@ -8,30 +8,37 @@
     "node": ">=20"
   },
   "bin": {
-    "blacksmith-mcp": "./server.mjs",
+    "blacksmith-mcp": "./bin/blacksmith-mcp.mjs",
     "blacksmith-signerd": "./daemon/signerd.mjs",
     "blacksmith-init": "./init-cli.mjs",
     "blacksmith-doctor": "./doctor-cli.mjs",
     "blacksmith-approve": "./approve-cli.mjs",
     "blacksmith-panic": "./panic-cli.mjs",
     "blacksmith-keystore": "./keystore-cli.mjs",
+    "blacksmith-companion": "./companion-server.mjs",
+    "blacksmith-attest": "./attestation.mjs",
     "blacksmith-v1-wallet-mcp": "./server.mjs"
   },
   "exports": {
     ".": "./tools.mjs",
     "./server": "./server.mjs",
     "./signerd": "./daemon/signerd.mjs",
+    "./vsock": "./daemon/vsock-transport.mjs",
     "./templates": "./templates.mjs",
     "./policy": "./policy.mjs",
     "./policy-schema": "./policy-schema.mjs",
     "./namespace": "./namespace.mjs",
     "./signer-worker": "./signer-worker.mjs",
     "./init": "./init-cli.mjs",
-    "./doctor": "./doctor-cli.mjs"
+    "./doctor": "./doctor-cli.mjs",
+    "./companion": "./companion-server.mjs",
+    "./attestation": "./attestation.mjs"
   },
   "files": [
     "*.mjs",
+    "bin/*.mjs",
     "adapters/*.mjs",
+    "bridges/*.mjs",
     "daemon/*.mjs",
     "templates/*.json",
     "policy.example.json",
@@ -42,6 +49,8 @@
     "signerd": "node daemon/signerd.mjs",
     "init": "node init-cli.mjs",
     "doctor": "node doctor-cli.mjs",
+    "companion": "node companion-server.mjs",
+    "attest": "node attestation.mjs",
     "test": "node --test test/*.test.mjs"
   }
 }

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { generateSafetyAttestation, verifySafetyAttestation } from './attestation.mjs';
 import {
   ENTRY_POINT,
   KERNEL_FACTORY,
@@ -2179,6 +2180,23 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: 'safety_attestation',
+    description:
+      'Generate or offline-verify a verifiable JSON Safety Attestation Bundle (policy hash, policy.json.sig v2 integrity manifest, audit chain head, circuit breaker state, tombstones count, and V1 freeze pin).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['generate', 'verify'], description: 'Default generate.' },
+        include_file_hashes: { type: 'boolean', description: 'Include per-file SHA-256 map in generated bundle (default true).' },
+        bundle: { type: 'object', description: 'Safety Attestation Bundle JSON object to verify (when action is verify).' },
+        expected_owner: { type: 'string', description: 'Optional expected owner address for signed bundle verification.' },
+        require_armed: { type: 'boolean', description: 'Require circuit breaker ARMED during verify.' },
+        require_signed: { type: 'boolean', description: 'Require owner signature on bundle during verify.' },
+      },
+    },
+  },
 ];
 
 async function delegationTool(a = {}) {
@@ -2354,6 +2372,33 @@ async function telemetryTool(a = {}) {
   throw new Error('telemetry action must be metrics, list, or export.');
 }
 
+async function safetyAttestationTool(a = {}) {
+  rejectSecrets(a);
+  const action = String(a.action || 'generate').toLowerCase();
+  if (action === 'generate') {
+    const bundle = shouldUseSignerd()
+      ? await signerdCall('attestation.generate', {
+          includeFileHashes: a.include_file_hashes !== false,
+        })
+      : generateSafetyAttestation({
+          includeFileHashes: a.include_file_hashes !== false,
+        });
+    return JSON.stringify(bundle, null, 2);
+  }
+  if (action === 'verify') {
+    if (!a.bundle || typeof a.bundle !== 'object') {
+      throw new Error('safety_attestation verify requires a bundle object.');
+    }
+    const res = verifySafetyAttestation(a.bundle, {
+      expectedOwner: a.expected_owner || '',
+      requireArmed: Boolean(a.require_armed),
+      requireSignedBundle: Boolean(a.require_signed),
+    });
+    return JSON.stringify(res, null, 2);
+  }
+  throw new Error('safety_attestation action must be generate or verify.');
+}
+
 const HANDLERS = {
   resolve_account: resolveAccount,
   get_balances: getBalances,
@@ -2371,6 +2416,7 @@ const HANDLERS = {
   delegation: delegationTool,
   freeze_all: freezeAllTool,
   telemetry: telemetryTool,
+  safety_attestation: safetyAttestationTool,
 };
 
 export function getTools(profile) {

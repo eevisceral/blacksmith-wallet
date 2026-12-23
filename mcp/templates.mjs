@@ -74,6 +74,15 @@ export function loadTemplate(id, overrides = {}) {
     if (overrides.require_signed_policy !== undefined) {
       merged.require_signed_policy = Boolean(overrides.require_signed_policy);
     }
+    if (overrides.require_dry_run_first !== undefined) {
+      merged.require_dry_run_first = Boolean(overrides.require_dry_run_first);
+    }
+    if (overrides.windows && typeof overrides.windows === 'object') {
+      merged.windows = overrides.windows;
+    }
+    if (overrides.global_budget && typeof overrides.global_budget === 'object') {
+      merged.global_budget = overrides.global_budget;
+    }
     if (overrides.namespaces && typeof overrides.namespaces === 'object') {
       merged.namespaces = overrides.namespaces;
     }

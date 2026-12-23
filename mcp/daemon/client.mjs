@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { blacksmithHome } from '../policy.mjs';
+import { vsockRpcCall } from './vsock-transport.mjs';
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -12,8 +13,12 @@ export function signerdSocketPath() {
   return env || join(blacksmithHome(), 'signerd.sock');
 }
 
+export function signerdVsockAddress() {
+  return String(process.env.BLACKSMITH_SIGNERD_VSOCK || '').trim();
+}
+
 export function isSignerdConfigured() {
-  return Boolean(String(process.env.BLACKSMITH_SIGNERD_SOCK || '').trim());
+  return Boolean(String(process.env.BLACKSMITH_SIGNERD_SOCK || '').trim() || signerdVsockAddress());
 }
 
 export function shouldUseSignerd() {
@@ -45,10 +50,31 @@ function jsonSafe(value) {
 }
 
 export function signerdCall(method, params = {}, opts = {}) {
-  const sockPath = opts.socketPath || signerdSocketPath();
   const timeoutMs = Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
   const auth = opts.authToken !== undefined ? String(opts.authToken) : readAuthToken(opts.tokenFile);
   const id = nextId++;
+
+  const vsockSpec = opts.vsock || (!opts.socketPath ? signerdVsockAddress() : '');
+  if (vsockSpec) {
+    const req = { jsonrpc: '2.0', id, method, params: jsonSafe(params) };
+    if (auth) req.auth = auth;
+    return vsockRpcCall({
+      vsock: vsockSpec,
+      bridgeHost: opts.vsockBridgeHost || '127.0.0.1',
+      bridgePort: opts.vsockBridgePort != null ? opts.vsockBridgePort : null,
+      socketFactory: opts.vsockSocketFactory || null,
+      request: req,
+      timeoutMs,
+      clientQuote: opts.clientQuote || null,
+      clientTeeType: opts.clientTeeType || 'nitro',
+      clientMeasurement: opts.clientMeasurement || '',
+      expectedServerTeeType: opts.expectedServerTeeType || '',
+      expectedServerMeasurement: opts.expectedServerMeasurement || '',
+      verifyServerQuote: opts.verifyServerQuote || null,
+    });
+  }
+
+  const sockPath = opts.socketPath || signerdSocketPath();
 
   return new Promise((resolve, reject) => {
     let settled = false;

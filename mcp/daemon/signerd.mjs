@@ -97,6 +97,8 @@ import {
   readTelemetry,
   startSpan,
 } from '../telemetry.mjs';
+import { generateSafetyAttestation } from '../attestation.mjs';
+import { createVsockServer } from './vsock-transport.mjs';
 
 const MAX_LINE_BYTES = 1024 * 1024;
 const DAEMON_VERSION = '0.1.0';
@@ -1033,6 +1035,14 @@ export async function startSignerd(opts = {}) {
           limit: params && params.limit != null ? Number(params.limit) : 500,
         });
 
+      case 'attestation.generate':
+        return generateSafetyAttestation({
+          homeDir: blacksmithHome(),
+          rootDir,
+          expectedOwner,
+          includeFileHashes: !(params && params.includeFileHashes === false),
+        });
+
       case 'panic':
         return serialize(async () => {
           let pol = null;
@@ -1177,6 +1187,46 @@ export async function startSignerd(opts = {}) {
   });
   chmodSync(socketPath, sockMode);
 
+  const vsockSpec = opts.vsock || String(process.env.BLACKSMITH_SIGNERD_VSOCK || '').trim();
+  let vsockServer = null;
+  if (vsockSpec) {
+    const vAtt = (opts.vsockAttestation && typeof opts.vsockAttestation === 'object' ? opts.vsockAttestation : {});
+    vsockServer = await createVsockServer({
+      vsock: vsockSpec,
+      bridgeHost: opts.vsockBridgeHost || '127.0.0.1',
+      bridgePort: opts.vsockBridgePort != null ? opts.vsockBridgePort : null,
+      serverFactory: opts.vsockServerFactory || null,
+      teeType: vAtt.teeType || 'nitro',
+      measurement: vAtt.measurement || '0x' + '11'.repeat(32),
+      requireClientQuote: Boolean(vAtt.requireClientQuote),
+      expectedClientMeasurement: vAtt.expectedClientMeasurement || '',
+      verifyClientQuote: vAtt.verifyClientQuote || null,
+      buildServerQuote: vAtt.buildServerQuote || null,
+      onRpc: async (msg) => {
+        const id = msg && msg.id !== undefined ? msg.id : null;
+        if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') {
+          return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } };
+        }
+        if (authToken && !tokenMatches(authToken, msg.auth)) {
+          return { jsonrpc: '2.0', id, error: { code: -32001, message: 'Unauthorized signerd client token.' } };
+        }
+        const reqSpan = startSpan('signerd.dispatch', {
+          kind: 'SERVER',
+          attributes: { method: msg.method, transport: 'vsock' },
+        });
+        try {
+          const result = await dispatch(msg.method, msg.params || {});
+          reqSpan.end({ status: 'OK' });
+          return { jsonrpc: '2.0', id, result };
+        } catch (e) {
+          reqSpan.end({ status: 'ERROR', message: (e && e.message) || 'signerd error' });
+          const code = e && typeof e.code === 'number' ? e.code : -32000;
+          return { jsonrpc: '2.0', id, error: { code, message: (e && e.message) || 'signerd error' } };
+        }
+      },
+    });
+  }
+
   let closed = false;
   const close = () =>
     new Promise((resolveClose) => {
@@ -1194,16 +1244,22 @@ export async function startSignerd(opts = {}) {
         } catch {
         }
       }
-      server.close(() => {
-        try {
-          if (existsSync(socketPath)) unlinkSync(socketPath);
-        } catch {
-        }
-        resolveClose();
-      });
+      const finishUnix = () =>
+        server.close(() => {
+          try {
+            if (existsSync(socketPath)) unlinkSync(socketPath);
+          } catch {
+          }
+          resolveClose();
+        });
+      if (vsockServer) {
+        vsockServer.close().finally(finishUnix);
+      } else {
+        finishUnix();
+      }
     });
 
-  return { socketPath, sockMode, requireSignedPolicy, server, close };
+  return { socketPath, sockMode, requireSignedPolicy, server, vsock: vsockServer, close };
 }
 
 function parseCliArgs(argv) {
@@ -1211,6 +1267,8 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--socket' && argv[i + 1]) opts.socketPath = argv[++i];
+    else if (arg === '--vsock' && argv[i + 1]) opts.vsock = argv[++i];
+    else if (arg === '--vsock-bridge-port' && argv[i + 1]) opts.vsockBridgePort = Number(argv[++i]);
     else if (arg === '--owner' && argv[i + 1]) opts.expectedOwner = argv[++i];
     else if (arg === '--token-file' && argv[i + 1]) opts.tokenFile = argv[++i];
     else if (arg === '--sock-mode' && argv[i + 1]) opts.sockMode = Number.parseInt(argv[++i], 8);
