@@ -45,7 +45,13 @@ import {
   consumeApprovalForSign,
   enqueueApproval,
   getApproval,
+  verifyApprovalWysiwys,
 } from './approvals.mjs';
+import {
+  buildWysiwysSummary,
+  normalizeSimulationDiffForWysiwys,
+  verifyWysiwysSummary,
+} from './wysiwys.mjs';
 import { recordAuditSafe } from './audit.mjs';
 import { checkBreakerGate, evaluateAnomalies } from './monitor.mjs';
 import { activeNamespace } from './namespace.mjs';
@@ -263,10 +269,18 @@ function resolveIntentForOp(hash, rawIntent, pol) {
 
 function compactDiffForApproval(diffSim) {
   if (!diffSim) return null;
+  const norm = normalizeSimulationDiffForWysiwys(diffSim);
   return {
-    supported: Boolean(diffSim.supported),
+    supported: norm.supported,
+    method: norm.method,
     summary: formatStateDiffSummary(diffSim),
-    stateDiffHash: (diffSim.diff && diffSim.diff.stateDiffHash) || '',
+    stateDiffHash: norm.state_diff_hash,
+    kernelNativeOut: norm.kernel_native_out_wei,
+    kernelNativeIn: norm.kernel_native_in_wei,
+    kernelErc20Out: norm.kernel_erc20_out,
+    kernelErc20In: norm.kernel_erc20_in,
+    approvals: norm.approvals,
+    recipients: norm.recipients,
     assetDeltas: (diffSim.diff && diffSim.diff.assetDeltas) || null,
   };
 }
@@ -390,6 +404,44 @@ export async function signUserOp(draft, opts = {}) {
     if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
   }
 
+  const wysiwys = buildWysiwysSummary({
+    userOp: op,
+    chainId: opts.chainId,
+    userOpHash: hash,
+    simulationDiff: diffSim,
+    planGraph: opts.planGraph || null,
+  });
+  if (opts.expectedSummaryHash) {
+    const wCheck = verifyWysiwysSummary(opts.expectedSummaryHash, {
+      userOp: op,
+      chainId: opts.chainId,
+      userOpHash: hash,
+      simulationDiff: diffSim,
+      planGraph: opts.planGraph || null,
+    });
+    if (!wCheck.ok) {
+      recordAuditSafe({
+        event: 'WYSIWYS_TAMPER',
+        chain_id: opts.chainId,
+        account: op.sender,
+        user_op_hash: hash,
+        policy_hash: pol.policyHash || '',
+        actor: opts.signer || 'auto',
+        namespace: ns,
+        decision: 'DENY',
+        result: 'wysiwys_mismatch',
+        details: {
+          stage: 'sign',
+          expected_summary_hash: wCheck.expected,
+          computed_summary_hash: wCheck.computed,
+          reason: wCheck.error,
+        },
+      });
+      evaluateAnomalies({ policy: pol, now: opts.now });
+      throw new Error(wCheck.error);
+    }
+  }
+
   const approvalTriggers = [...(ev.triggers || [])];
   if (gate.escalateToApprove && gate.trigger) approvalTriggers.push(gate.trigger);
   const approvalReason = approvalTriggers.join('; ');
@@ -408,6 +460,8 @@ export async function signUserOp(draft, opts = {}) {
         simulationDiff: compactDiffForApproval(diffSim),
         intent,
         intentHash,
+        planGraph: opts.planGraph || null,
+        wysiwys,
         signerRequested: opts.signer || 'auto',
         ttlSeconds: pol.approval_ttl_seconds,
         now: opts.now,
@@ -421,6 +475,8 @@ export async function signUserOp(draft, opts = {}) {
         reason: approvalReason,
         intentHash,
         stateDiffHash,
+        summaryHash: enq.record.wysiwys_summary_hash || wysiwys.summaryHash,
+        wysiwysSummary: enq.record.wysiwys_summary || wysiwys.summaryText,
       };
     }
     if (existingApr.status === 'expired') {
@@ -431,6 +487,36 @@ export async function signUserOp(draft, opts = {}) {
     }
     if (existingApr.status === 'consumed') {
       throw new Error(`Approval ${existingApr.approval_id} was already consumed (replay blocked).`);
+    }
+    try {
+      verifyApprovalWysiwys(existingApr, {
+        expectedSummaryHash: opts.expectedSummaryHash || wysiwys.summaryHash,
+        op,
+        chainId: opts.chainId,
+        simulationDiff: diffSim,
+        planGraph: opts.planGraph || null,
+      });
+    } catch (e) {
+      recordAuditSafe({
+        event: 'WYSIWYS_TAMPER',
+        chain_id: opts.chainId,
+        account: op.sender,
+        user_op_hash: hash,
+        approval_id: existingApr.approval_id,
+        policy_hash: pol.policyHash || '',
+        actor: opts.signer || 'auto',
+        namespace: ns,
+        decision: 'DENY',
+        result: 'wysiwys_mismatch',
+        details: {
+          stage: 'sign_approval_verify',
+          stored_summary_hash: existingApr.wysiwys_summary_hash || '',
+          computed_summary_hash: wysiwys.summaryHash,
+          reason: (e && e.message) || String(e),
+        },
+      });
+      evaluateAnomalies({ policy: pol, now: opts.now });
+      throw e;
     }
     approvalId = existingApr.approval_id;
   }
@@ -479,7 +565,15 @@ export async function signUserOp(draft, opts = {}) {
     });
     if (held) throw new Error(held);
     if (needsApproval) {
-      const consumed = consumeApprovalForSign(hash, { actor: `session:${session.address}`, now: opts.now });
+      const consumed = consumeApprovalForSign(hash, {
+        actor: `session:${session.address}`,
+        expectedSummaryHash: wysiwys.summaryHash,
+        op,
+        chainId: opts.chainId,
+        simulationDiff: diffSim,
+        planGraph: opts.planGraph || null,
+        now: opts.now,
+      });
       if (!consumed) throw new Error(`Approval ${approvalId} is no longer valid for signing.`);
       approvalId = consumed.approval_id;
     }
@@ -525,7 +619,12 @@ export async function signUserOp(draft, opts = {}) {
       namespace: ns,
       decision: needsApproval ? 'APPROVED' : 'ALLOW',
       result: 'ok',
-      details: { signer: 'session', intent_hash: intentHash, state_diff_hash: stateDiffHash },
+      details: {
+        signer: 'session',
+        intent_hash: intentHash,
+        state_diff_hash: stateDiffHash,
+        wysiwys_summary_hash: wysiwys.summaryHash,
+      },
     });
     evaluateAnomalies({ policy: pol, now: opts.now });
     return {
@@ -536,6 +635,7 @@ export async function signUserOp(draft, opts = {}) {
       userOpHash: hash,
       intentHash,
       stateDiffHash,
+      summaryHash: wysiwys.summaryHash,
       ...(approvalId ? { approval_id: approvalId } : {}),
     };
   }
@@ -555,7 +655,15 @@ export async function signUserOp(draft, opts = {}) {
   if (held) throw new Error(held);
   requireUnlockedOwner();
   if (needsApproval) {
-    const consumed = consumeApprovalForSign(hash, { actor: `owner:${owner.address}`, now: opts.now });
+    const consumed = consumeApprovalForSign(hash, {
+      actor: `owner:${owner.address}`,
+      expectedSummaryHash: wysiwys.summaryHash,
+      op,
+      chainId: opts.chainId,
+      simulationDiff: diffSim,
+      planGraph: opts.planGraph || null,
+      now: opts.now,
+    });
     if (!consumed) throw new Error(`Approval ${approvalId} is no longer valid for signing.`);
     approvalId = consumed.approval_id;
   }
@@ -573,7 +681,12 @@ export async function signUserOp(draft, opts = {}) {
     namespace: ns,
     decision: needsApproval ? 'APPROVED' : 'ALLOW',
     result: 'ok',
-    details: { signer: 'owner', intent_hash: intentHash, state_diff_hash: stateDiffHash },
+    details: {
+      signer: 'owner',
+      intent_hash: intentHash,
+      state_diff_hash: stateDiffHash,
+      wysiwys_summary_hash: wysiwys.summaryHash,
+    },
   });
   evaluateAnomalies({ policy: pol, now: opts.now });
   return {
@@ -584,6 +697,7 @@ export async function signUserOp(draft, opts = {}) {
     userOpHash: hash,
     intentHash,
     stateDiffHash,
+    summaryHash: wysiwys.summaryHash,
     ...(approvalId ? { approval_id: approvalId } : {}),
   };
 }
@@ -706,7 +820,22 @@ export async function simulateHandleOps(op, from) {
 
 export async function submitUserOp(
   op,
-  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts, intent: rawIntent, skipSimulation = false, jrpcFn, now, namespace } = {},
+  {
+    live = false,
+    dry_run,
+    chain,
+    eoa,
+    exclusiveRpc = false,
+    gasPayer = 'auto',
+    policyOpts,
+    intent: rawIntent,
+    expectedSummaryHash = '',
+    planGraph = null,
+    skipSimulation = false,
+    jrpcFn,
+    now,
+    namespace,
+  } = {},
 ) {
   const isLive = live === true && dry_run !== true;
   const ns = activeNamespace(namespace);
@@ -861,6 +990,43 @@ export async function submitUserOp(
           );
         }
       }
+      const liveWysiwys = buildWysiwysSummary({
+        userOp: op,
+        chainId: chain,
+        userOpHash: hash,
+        simulationDiff: diffSim,
+        planGraph,
+      });
+      if (expectedSummaryHash) {
+        const wCheck = verifyWysiwysSummary(expectedSummaryHash, {
+          userOp: op,
+          chainId: chain,
+          userOpHash: hash,
+          simulationDiff: diffSim,
+          planGraph,
+        });
+        if (!wCheck.ok) {
+          recordAuditSafe({
+            event: 'WYSIWYS_TAMPER',
+            chain_id: chain,
+            account: op.sender,
+            user_op_hash: hash,
+            policy_hash: livePol.policyHash || '',
+            actor: `${payer.role}:${from}`,
+            namespace: ns,
+            decision: 'DENY',
+            result: 'wysiwys_mismatch',
+            details: {
+              stage: 'submit_live',
+              expected_summary_hash: wCheck.expected,
+              computed_summary_hash: wCheck.computed,
+              reason: wCheck.error,
+            },
+          });
+          evaluateAnomalies({ policy: livePol, now });
+          throw new Error('Live submit blocked: ' + wCheck.error);
+        }
+      }
       const liveTriggers = [...(ev.triggers || [])];
       if (breakerGate.escalateToApprove && breakerGate.trigger) liveTriggers.push(breakerGate.trigger);
       const liveReason = liveTriggers.join('; ');
@@ -878,6 +1044,8 @@ export async function submitUserOp(
             simulationDiff: compactDiffForApproval(diffSim),
             intent,
             intentHash: resolvedIntentHash,
+            planGraph,
+            wysiwys: liveWysiwys,
             ttlSeconds: livePol.approval_ttl_seconds,
             now,
           });
@@ -888,6 +1056,8 @@ export async function submitUserOp(
             expires_at: enq.record.expires_at,
             triggers: liveTriggers,
             reason: liveReason,
+            summaryHash: enq.record.wysiwys_summary_hash || liveWysiwys.summaryHash,
+            wysiwysSummary: enq.record.wysiwys_summary || liveWysiwys.summaryText,
           };
         }
         if (existingApr.status === 'expired') {
@@ -899,6 +1069,13 @@ export async function submitUserOp(
         if (existingApr.submitted_at) {
           throw new Error(`Approval ${existingApr.approval_id} was already used for a live submission (replay blocked).`);
         }
+        verifyApprovalWysiwys(existingApr, {
+          expectedSummaryHash: expectedSummaryHash || liveWysiwys.summaryHash,
+          op,
+          chainId: chain,
+          simulationDiff: diffSim,
+          planGraph,
+        });
         liveApprovalId = existingApr.approval_id;
       }
       const held = reserveSpend(op, hash, livePol, false, { ...spendCtx, approved: liveNeedsApproval });
@@ -1087,7 +1264,15 @@ export async function submitUserOp(
     });
     if (booked) throw new Error('Live submit blocked: ' + booked);
     if (liveNeedsApproval) {
-      const claimedApr = claimApprovalForSubmit(hash, { actor: `${payer.role}:${from}`, txHash: localTxHash });
+      const claimedApr = claimApprovalForSubmit(hash, {
+        actor: `${payer.role}:${from}`,
+        txHash: localTxHash,
+        op,
+        chainId: chain,
+        simulationDiff: diffSim,
+        planGraph,
+        now,
+      });
       if (!claimedApr) throw new Error(`Live submit blocked: approval ${liveApprovalId} is not valid.`);
       liveApprovalId = claimedApr.approval_id;
     }

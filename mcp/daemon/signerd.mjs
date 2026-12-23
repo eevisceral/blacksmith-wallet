@@ -77,6 +77,8 @@ import {
 } from '../aa-sign.mjs';
 import { blacksmithHome, loadPolicy, policyStatus } from '../policy.mjs';
 import { bumpRevocationEpoch, getRevocationEpoch, listTombstones } from '../tombstone.mjs';
+import { buildWysiwysSummary } from '../wysiwys.mjs';
+import { abortPlan, createPlan, getPlan, listPlans, runPlan } from '../plan-dag.mjs';
 
 const MAX_LINE_BYTES = 1024 * 1024;
 const DAEMON_VERSION = '0.1.0';
@@ -476,6 +478,9 @@ export async function startSignerd(opts = {}) {
               signer: params && params.signer,
               chainId: chain,
               intent: params && params.intent,
+              expectedSummaryHash:
+                (params && (params.expectedSummaryHash || params.summaryHash || params.summary_hash)) || '',
+              planGraph: (params && params.planGraph) || null,
               namespace: params && params.namespace,
               policyOpts,
             });
@@ -489,6 +494,8 @@ export async function startSignerd(opts = {}) {
                 reason: signed.reason || '',
                 intentHash: signed.intentHash || '',
                 stateDiffHash: signed.stateDiffHash || '',
+                summaryHash: signed.summaryHash || '',
+                wysiwysSummary: signed.wysiwysSummary || '',
               };
             }
             return {
@@ -499,6 +506,7 @@ export async function startSignerd(opts = {}) {
               userOpHash: signed.userOpHash,
               intentHash: signed.intentHash || '',
               stateDiffHash: signed.stateDiffHash || '',
+              summaryHash: signed.summaryHash || '',
               ...(signed.approval_id ? { approval_id: signed.approval_id } : {}),
               opJson: signedOpJson(signed.op),
             };
@@ -524,11 +532,81 @@ export async function startSignerd(opts = {}) {
               eoa: params && params.eoa,
               gasPayer: params && params.gasPayer,
               intent: params && params.intent,
+              expectedSummaryHash:
+                (params && (params.expectedSummaryHash || params.summaryHash || params.summary_hash)) || '',
+              planGraph: (params && params.planGraph) || null,
               namespace: params && params.namespace,
               exclusiveRpc: s.custom,
               policyOpts,
             });
           });
+        });
+
+      case 'wysiwys.summarize': {
+        const op = normOp(params && params.userOp);
+        const chain = params && params.chain != null ? normChain(params.chain) : null;
+        return buildWysiwysSummary({
+          userOp: op,
+          chainId: chain,
+          simulationDiff: (params && params.simulationDiff) || null,
+          planGraph: (params && params.planGraph) || null,
+        });
+      }
+
+      case 'plan.create':
+        return serialize(async () =>
+          createPlan((params && params.plan) || params, {
+            namespace: params && params.namespace,
+            policyOpts,
+          }),
+        );
+
+      case 'plan.get': {
+        const pid = params && (params.plan_id || params.id);
+        if (!pid) throw new Error('plan.get requires plan_id.');
+        const rec = getPlan(pid);
+        if (!rec) throw new Error(`Plan ${pid} not found.`);
+        return rec;
+      }
+
+      case 'plan.list':
+        return listPlans({ status: params && params.status });
+
+      case 'plan.abort':
+        return serialize(async () => {
+          const pid = params && (params.plan_id || params.id);
+          if (!pid) throw new Error('plan.abort requires plan_id.');
+          return abortPlan(pid, {
+            reason: (params && params.reason) || 'Manually aborted',
+            actor: (params && params.actor) || 'operator',
+          });
+        });
+
+      case 'plan.run':
+        return serialize(async () => {
+          const pid = params && (params.plan_id || params.id);
+          if (!pid) throw new Error('plan.run requires plan_id.');
+          const snap = getPlan(pid);
+          if (!snap) throw new Error(`Plan ${pid} not found.`);
+          const chain = normChain((params && params.chain) ?? snap.chain_id);
+          const preGate = checkBreakerGate({
+            stage: params && params.live === true ? 'signerd_plan_live' : 'signerd_plan_dry_run',
+            actor: (params && params.signer) || 'auto',
+            account: snap.sender,
+            chainId: chain,
+          });
+          if (!preGate.allowed) throw new Error(preGate.error);
+          return withChain(chain, params, async (s) =>
+            runPlan(pid, {
+              live: params && params.live === true,
+              signer: params && params.signer,
+              gasPayer: params && params.gasPayer,
+              eoa: params && params.eoa,
+              exclusiveRpc: s.custom,
+              namespace: params && params.namespace,
+              policyOpts,
+            }),
+          );
         });
 
       case 'approvals.list':
@@ -547,6 +625,8 @@ export async function startSignerd(opts = {}) {
           const id = params && (params.id || params.approval_id || params.userOpHash);
           if (!id) throw new Error('approvals.approve requires id, approval_id, or userOpHash.');
           const note = (params && params.note) || '';
+          const expectedSummaryHash =
+            (params && (params.expectedSummaryHash || params.summaryHash || params.summary_hash)) || '';
           if (params && params.useOwnerKeystore === true) {
             requireUnlockedOwner();
             return withPasswordFile((pw) =>
@@ -554,6 +634,7 @@ export async function startSignerd(opts = {}) {
                 keystoreFile: keystorePath(),
                 passwordFile: pw,
                 expectedOwner,
+                expectedSummaryHash,
                 note,
               }),
             );
@@ -562,6 +643,7 @@ export async function startSignerd(opts = {}) {
             return approveRequest(id, {
               approver: (params && params.approver) || '',
               expectedOwner,
+              expectedSummaryHash,
               cosigner: opts.cosigner,
               note,
             });
@@ -569,6 +651,7 @@ export async function startSignerd(opts = {}) {
           return approveRequest(id, {
             approver: (params && params.approver) || '',
             expectedOwner,
+            expectedSummaryHash,
             signature: (params && params.signature) || '',
             note,
           });

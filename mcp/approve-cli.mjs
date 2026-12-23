@@ -24,7 +24,7 @@ const USAGE = `Usage: node mcp/approve-cli.mjs <command> [args] [options]
 Approval queue commands:
   list [--status pending|approved|rejected|expired|consumed] [--json]
   inspect <approval_id|userOpHash> [--json]
-  approve <approval_id|userOpHash> [--note <text>] [--signature <0x...> --approver <0x...>] [--cosigner-cmd <cmd>] [--json]
+  approve <approval_id|userOpHash> [--summary-hash <0x...>] [--note <text>] [--signature <0x...> --approver <0x...>] [--cosigner-cmd <cmd>] [--json]
   reject <approval_id|userOpHash> [--approver <id>] [--note <text>] [--json]
 
 Audit ledger commands:
@@ -91,10 +91,15 @@ function formatRecord(r) {
     `chain_id:     ${r.chain_id ?? 'unknown'}`,
     `sender:       ${r.sender}`,
     `digest:       ${approvalDigest(r)}`,
+    ...(r.wysiwys_summary_hash ? [`summaryHash:  ${r.wysiwys_summary_hash}`] : []),
     `created_at:   ${new Date(Number(r.created_at)).toISOString()}`,
     `expires_at:   ${new Date(Number(r.expires_at)).toISOString()}`,
     `triggers:     ${(r.triggers || []).join('; ') || 'none'}`,
   ];
+  if (r.wysiwys_lines && r.wysiwys_lines.length) {
+    lines.push('wysiwys_summary:');
+    r.wysiwys_lines.forEach((line) => lines.push(`  ${line}`));
+  }
   if (r.decoded_calls && r.decoded_calls.length) {
     lines.push('decoded_calls:');
     r.decoded_calls.forEach((c, i) => {
@@ -161,6 +166,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
   if (cmd === 'approve') {
     const id = pos[1];
     if (!id) throw new Error('approve requires <approval_id|userOpHash>.');
+    const expectedSummaryHash = flags['summary-hash'] || '';
     let rec;
     if (flags['cosigner-cmd']) {
       if (useDaemon) {
@@ -177,11 +183,13 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
           id: snap.approval_id,
           approver: cosigned.signer || flags.approver || '',
           signature: cosigned.signature,
+          expectedSummaryHash,
           note: flags.note || '',
         });
       } else {
         rec = await approveRequest(id, {
           approver: flags.approver || '',
+          expectedSummaryHash,
           note: flags.note || '',
           cosigner: (ctx) => runCosignerCmd(flags['cosigner-cmd'], ctx),
         });
@@ -192,10 +200,12 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
             id,
             approver: flags.approver || '',
             signature: flags.signature,
+            expectedSummaryHash,
             note: flags.note || '',
           })
         : await approveRequest(id, {
             approver: flags.approver || '',
+            expectedSummaryHash,
             signature: flags.signature,
             note: flags.note || '',
           });
@@ -203,6 +213,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       rec = await signerdCall('approvals.approve', {
         id,
         useOwnerKeystore: true,
+        expectedSummaryHash,
         note: flags.note || '',
       });
     } else {
@@ -211,7 +222,13 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
         throw new Error('Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600) or pass --signature / --cosigner-cmd.');
       }
       rec = await withPasswordFile(
-        (pw) => approveRequest(id, { keystoreFile: keystorePath(), passwordFile: pw, note: flags.note || '' }),
+        (pw) =>
+          approveRequest(id, {
+            keystoreFile: keystorePath(),
+            passwordFile: pw,
+            expectedSummaryHash,
+            note: flags.note || '',
+          }),
         pass,
       );
     }

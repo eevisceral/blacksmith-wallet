@@ -23,6 +23,7 @@ import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import { blacksmithHome, canonicalJson, resolvePolicyOwner } from './policy.mjs';
 import { decodeCallData, decodeKnownInnerCall } from './tools-decode.mjs';
 import { recordAuditSafe } from './audit.mjs';
+import { buildWysiwysSummary, summaryHashesEqual, verifyWysiwysSummary } from './wysiwys.mjs';
 
 const APPROVAL_ID_DOMAIN = 'blacksmith-approval-id-v1\n';
 const APPROVAL_DIGEST_DOMAIN = 'blacksmith-approval-v1\n';
@@ -122,10 +123,59 @@ export function approvalDigest(record) {
           sender: record.sender,
           expires_at: record.expires_at,
           policy_hash: record.policy_hash || '',
+          wysiwys_summary_hash: record.wysiwys_summary_hash || '',
         }),
       'utf8',
     ),
   );
+}
+
+/**
+ * Verify that an approval record has not been tampered with on disk and that its
+ * bound WYSIWYS summaryHash matches the expected hash and/or recomputed UserOp summary.
+ * Fails closed on any mismatch.
+ */
+export function verifyApprovalWysiwys(
+  record,
+  { expectedSummaryHash = '', op = null, chainId = null, simulationDiff = null, planGraph = null } = {},
+) {
+  if (!record || typeof record !== 'object') {
+    throw new Error('WYSIWYS_TAMPER: approval record is missing.');
+  }
+  const storedHash = String(record.wysiwys_summary_hash || '').trim().toLowerCase();
+  if (record.decision && record.decision.digest) {
+    const recomputedDigest = approvalDigest(record).toLowerCase();
+    if (String(record.decision.digest).toLowerCase() !== recomputedDigest) {
+      throw new Error(
+        `WYSIWYS_TAMPER: approval ${record.approval_id} digest mismatch — approval record was modified after operator signed it.`,
+      );
+    }
+  }
+  if (expectedSummaryHash) {
+    if (!storedHash || !summaryHashesEqual(expectedSummaryHash, storedHash)) {
+      throw new Error(
+        `WYSIWYS_TAMPER: approval ${record.approval_id} summaryHash (${storedHash || 'none'}) does not match expected ${expectedSummaryHash}.`,
+      );
+    }
+  }
+  if (op) {
+    if (!storedHash) {
+      throw new Error(
+        `WYSIWYS_TAMPER: approval ${record.approval_id} has no bound wysiwys_summary_hash (fail-closed).`,
+      );
+    }
+    const check = verifyWysiwysSummary(storedHash, {
+      userOp: op,
+      chainId: chainId != null ? chainId : record.chain_id,
+      userOpHash: record.user_op_hash,
+      simulationDiff: simulationDiff !== undefined && simulationDiff !== null ? simulationDiff : record.simulation_diff,
+      planGraph: planGraph !== undefined && planGraph !== null ? planGraph : record.plan_graph,
+    });
+    if (!check.ok) {
+      throw new Error(check.error);
+    }
+  }
+  return { ok: true, summaryHash: storedHash };
 }
 
 function summarizeDecodedCalls(op) {
@@ -224,6 +274,8 @@ export function enqueueApproval({
   simulationDiff = null,
   intent = null,
   intentHash = '',
+  planGraph = null,
+  wysiwys = null,
   signerRequested = 'auto',
   ttlSeconds = DEFAULT_APPROVAL_TTL_SECONDS,
   now = Date.now(),
@@ -231,6 +283,24 @@ export function enqueueApproval({
 }) {
   const hash = String(userOpHash || '').trim().toLowerCase();
   const id = approvalIdForHash(hash);
+
+  let resolvedWysiwys = null;
+  if (op) {
+    resolvedWysiwys = buildWysiwysSummary({
+      userOp: op,
+      chainId,
+      userOpHash: hash,
+      simulationDiff,
+      planGraph,
+    });
+    if (wysiwys && wysiwys.summaryHash && !summaryHashesEqual(wysiwys.summaryHash, resolvedWysiwys.summaryHash)) {
+      throw new Error(
+        `WYSIWYS_TAMPER: supplied summaryHash ${wysiwys.summaryHash} does not match canonical summary ${resolvedWysiwys.summaryHash} for UserOp.`,
+      );
+    }
+  } else if (wysiwys && wysiwys.summaryHash) {
+    resolvedWysiwys = wysiwys;
+  }
 
   return withApprovalsLock(homeDir, () => {
     const existing = maybeExpireUnlocked(readRecordUnlocked(id, homeDir), now, homeDir);
@@ -266,6 +336,10 @@ export function enqueueApproval({
       simulation_diff: simulationDiff || null,
       intent: intent || null,
       intent_hash: String(intentHash || ''),
+      plan_graph: (resolvedWysiwys && resolvedWysiwys.canonicalPayload && resolvedWysiwys.canonicalPayload.plan_graph) || planGraph || null,
+      wysiwys_summary_hash: resolvedWysiwys ? resolvedWysiwys.summaryHash : '',
+      wysiwys_summary: resolvedWysiwys ? resolvedWysiwys.summaryText : '',
+      wysiwys_lines: resolvedWysiwys ? resolvedWysiwys.summaryLines : [],
       signer_requested: String(signerRequested || 'auto'),
       decision: null,
       consumed_at: null,
@@ -290,6 +364,7 @@ export function enqueueApproval({
           expires_at: record.expires_at,
           call_count: record.decoded_calls.length,
           state_diff_hash: (record.simulation_diff && record.simulation_diff.stateDiffHash) || '',
+          wysiwys_summary_hash: record.wysiwys_summary_hash || '',
         },
       },
       { homeDir, now },
@@ -332,6 +407,7 @@ export async function approveRequest(
   {
     approver = '',
     expectedOwner = '',
+    expectedSummaryHash = '',
     signature = '',
     keystoreFile = '',
     passwordFile = '',
@@ -350,6 +426,9 @@ export async function approveRequest(
   if (snapshot.status === 'rejected') throw new Error(`Approval ${id} was already rejected.`);
   if (snapshot.status === 'consumed') throw new Error(`Approval ${id} was already consumed.`);
   if (snapshot.status === 'approved') throw new Error(`Approval ${id} is already approved.`);
+  if (expectedSummaryHash) {
+    verifyApprovalWysiwys(snapshot, { expectedSummaryHash });
+  }
 
   const digest = approvalDigest(snapshot);
   const ownerExpected = resolvePolicyOwner(expectedOwner);
@@ -501,8 +580,21 @@ export function rejectRequest(
 
 /**
  * Atomically consume an approved request for signing (single-use, no replay).
+ * Verifies WYSIWYS summaryHash and approval digest integrity before consuming.
  */
-export function consumeApprovalForSign(userOpHash, { actor = 'system', now = Date.now(), homeDir = blacksmithHome() } = {}) {
+export function consumeApprovalForSign(
+  userOpHash,
+  {
+    actor = 'system',
+    expectedSummaryHash = '',
+    op = null,
+    chainId = null,
+    simulationDiff = null,
+    planGraph = null,
+    now = Date.now(),
+    homeDir = blacksmithHome(),
+  } = {},
+) {
   const id = approvalIdForHash(userOpHash);
   return withApprovalsLock(homeDir, () => {
     const rec = maybeExpireUnlocked(readRecordUnlocked(id, homeDir), now, homeDir);
@@ -518,6 +610,8 @@ export function consumeApprovalForSign(userOpHash, { actor = 'system', now = Dat
     }
     if (rec.status !== 'approved') return null;
 
+    verifyApprovalWysiwys(rec, { expectedSummaryHash, op, chainId, simulationDiff, planGraph });
+
     rec.status = 'consumed';
     rec.consumed_at = now;
     writeRecord(rec, homeDir);
@@ -532,7 +626,7 @@ export function consumeApprovalForSign(userOpHash, { actor = 'system', now = Dat
         actor,
         decision: 'CONSUMED',
         result: 'ok',
-        details: { stage: 'sign' },
+        details: { stage: 'sign', wysiwys_summary_hash: rec.wysiwys_summary_hash || '' },
       },
       { homeDir, now },
     );
@@ -547,7 +641,17 @@ export function consumeApprovalForSign(userOpHash, { actor = 'system', now = Dat
  */
 export function claimApprovalForSubmit(
   userOpHash,
-  { actor = 'system', txHash = '', now = Date.now(), homeDir = blacksmithHome() } = {},
+  {
+    actor = 'system',
+    txHash = '',
+    expectedSummaryHash = '',
+    op = null,
+    chainId = null,
+    simulationDiff = null,
+    planGraph = null,
+    now = Date.now(),
+    homeDir = blacksmithHome(),
+  } = {},
 ) {
   const id = approvalIdForHash(userOpHash);
   return withApprovalsLock(homeDir, () => {
@@ -563,6 +667,8 @@ export function claimApprovalForSubmit(
       throw new Error(`Approval ${id} was already used for a live submission (replay blocked).`);
     }
     if (rec.status !== 'approved' && rec.status !== 'consumed') return null;
+
+    verifyApprovalWysiwys(rec, { expectedSummaryHash, op, chainId, simulationDiff, planGraph });
 
     rec.status = 'consumed';
     if (!rec.consumed_at) rec.consumed_at = now;
@@ -581,7 +687,7 @@ export function claimApprovalForSubmit(
         actor,
         decision: 'CONSUMED',
         result: 'ok',
-        details: { stage: 'submit' },
+        details: { stage: 'submit', wysiwys_summary_hash: rec.wysiwys_summary_hash || '' },
       },
       { homeDir, now },
     );

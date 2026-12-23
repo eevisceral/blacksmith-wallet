@@ -14,7 +14,7 @@ const READ_ONLY_TOOLS = new Set([
   'wallet_url',
 ]);
 
-const DRAFTER_TOOLS = new Set([...READ_ONLY_TOOLS, 'prepare_userop', 'submit_userop']);
+const DRAFTER_TOOLS = new Set([...READ_ONLY_TOOLS, 'prepare_userop', 'submit_userop', 'plan_userops', 'plan_status']);
 
 const SESSION_AGENT_TOOLS = new Set([
   ...DRAFTER_TOOLS,
@@ -125,7 +125,7 @@ export function enforceProfile(profileName, toolName, args = {}) {
 
   if (profile === 'drafter') {
     if (!DRAFTER_TOOLS.has(toolName)) toolNotAllowed();
-    if (toolName === 'submit_userop') {
+    if (toolName === 'submit_userop' || toolName === 'plan_userops') {
       if (args.live === true) {
         throw new Error('profile "drafter": live broadcast is disabled. Use dry_run only.');
       }
@@ -172,6 +172,18 @@ export function enforceProfile(profileName, toolName, args = {}) {
       return { ...args, gas_payer: 'relayer' };
     }
     return args;
+  }
+
+  if (toolName === 'plan_userops') {
+    const signer = String(args.signer || 'session').toLowerCase();
+    if (signer === 'owner') {
+      throw new Error('profile "session-agent": owner sudo signing is disabled. Use session signer only.');
+    }
+    const gp = String(args.gas_payer || 'auto').toLowerCase();
+    if (gp === 'owner') {
+      throw new Error('profile "session-agent": owner gas_payer is disabled. Use relayer only.');
+    }
+    return { ...args, signer: 'session', ...(args.live === true ? { gas_payer: 'relayer' } : {}) };
   }
 
   return args;

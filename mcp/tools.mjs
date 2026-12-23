@@ -81,6 +81,8 @@ import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
 import { enforceProfile, resolveProfile, toolsForProfile } from './profiles.mjs';
 import { formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
 import { bindIntent, sanitizeRevertReason, sanitizeSymbol } from './taint.mjs';
+import { buildWysiwysSummary } from './wysiwys.mjs';
+import { abortPlan, createPlan, getPlan, listPlans, runPlan } from './plan-dag.mjs';
 import {
   ACCOUNT_VERSIONS,
   detectAdapterFromCallData,
@@ -1157,6 +1159,13 @@ async function explainUserOp(a) {
     }
     decoded.calls.forEach((c, i) => lines.push(`${i + 1}. ${callLine(c, meta)}`));
   }
+  if (op) {
+    const w = buildWysiwysSummary({
+      userOp: op,
+      chainId: a.chain != null ? normChain(a.chain) : null,
+    });
+    lines.push('', `WYSIWYS summaryHash: ${w.summaryHash}`, ...w.summaryLines);
+  }
   lines.push(
     '',
     'Revert hints: AA21 — prefund shortfall (add ETH to the Kernel or to its EntryPoint deposit, or send less). AA23 — validation reverted; not a signature miss. AA24 — signature error; this wallet retries eth_sign after personal_sign. The userOpHash does not cover the signature field.',
@@ -1497,11 +1506,13 @@ function formatPendingApproval(r) {
     `status: pending_approval`,
     `approval_id: ${r.approval_id}`,
     `userOpHash: ${r.userOpHash}`,
+    ...(r.summaryHash ? [`summaryHash: ${r.summaryHash}`] : []),
     `expires_at: ${new Date(Number(r.expires_at)).toISOString()}`,
     ...(r.reason ? [`reason: ${r.reason}`] : []),
+    ...(r.wysiwysSummary ? ['', r.wysiwysSummary] : []),
     '',
     `Operator review: node mcp/approve-cli.mjs inspect ${r.approval_id}`,
-    `Operator approve: node mcp/approve-cli.mjs approve ${r.approval_id}`,
+    `Operator approve: node mcp/approve-cli.mjs approve ${r.approval_id}${r.summaryHash ? ` --summary-hash ${r.summaryHash}` : ''}`,
   ];
   return lines.join('\n');
 }
@@ -1518,6 +1529,7 @@ async function signUserOpTool(a) {
       alchemy: a.alchemy,
       signer: a.signer,
       intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
     });
     if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
@@ -1527,13 +1539,26 @@ async function signUserOpTool(a) {
       signed.opJson,
       '',
       `userOpHash: ${signed.userOpHash}`,
+      ...(signed.summaryHash ? [`summaryHash: ${signed.summaryHash}`] : []),
     ].join('\n');
   }
   return withChain(chain, a, async () => {
-    const signed = await signUserOp(op, { signer: a.signer, chainId: chain, intent: a.intent });
+    const signed = await signUserOp(op, {
+      signer: a.signer,
+      chainId: chain,
+      intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
+    });
     if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
-    return [`Signed with ${signed.signer} ${who}. The signature stays in this process. submit_userop uses the userOpHash.`, '', signedOpJson(signed.op), '', `userOpHash: ${signed.userOpHash}`].join('\n');
+    return [
+      `Signed with ${signed.signer} ${who}. The signature stays in this process. submit_userop uses the userOpHash.`,
+      '',
+      signedOpJson(signed.op),
+      '',
+      `userOpHash: ${signed.userOpHash}`,
+      ...(signed.summaryHash ? [`summaryHash: ${signed.summaryHash}`] : []),
+    ].join('\n');
   });
 }
 
@@ -1552,6 +1577,7 @@ async function submitUserOpTool(a) {
       dry_run: a.dry_run,
       gasPayer: a.gas_payer,
       intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
     });
     if (r.status === 'pending_approval') return formatPendingApproval(r);
     if (r.dry_run) {
@@ -1567,6 +1593,7 @@ async function submitUserOpTool(a) {
       eoa: a.eoa,
       gasPayer: a.gas_payer,
       intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
       exclusiveRpc: s.custom,
     });
     if (r.status === 'pending_approval') return formatPendingApproval(r);
@@ -1575,6 +1602,107 @@ async function submitUserOpTool(a) {
     }
     return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
   });
+}
+
+function formatPlanSummary(plan) {
+  const lines = [
+    `plan_id: ${plan.plan_id}`,
+    `status: ${plan.status}`,
+    `chain_id: ${plan.chain_id} · sender: ${plan.sender}`,
+    `plan_hash: ${plan.plan_hash}`,
+    `expires_at: ${new Date(Number(plan.expires_at)).toISOString()}`,
+    `abort_on_failure: ${plan.abort_on_failure}`,
+    ...(plan.aggregate
+      ? [`aggregate: native=${plan.aggregate.native_wei} wei · gas=${plan.aggregate.gas_wei} wei`]
+      : []),
+    ...(plan.abort_reason ? [`abort_reason: ${plan.abort_reason}`] : []),
+    'steps:',
+  ];
+  for (const s of plan.steps || []) {
+    lines.push(
+      `  - ${s.step_id} [${s.status}] deps=[${(s.depends_on || []).join(', ')}] op=${s.user_op_hash} summaryHash=${s.wysiwys_summary_hash}${s.tx_hash ? ` tx=${s.tx_hash}` : ''}${s.approval_id ? ` approval=${s.approval_id}` : ''}${s.error ? ` error="${s.error}"` : ''}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+async function planUserOpsTool(a) {
+  rejectSecrets(a);
+  const action = String((a && a.action) || 'create').toLowerCase();
+  if (action === 'create') {
+    const planSpec = {
+      chain: a.chain,
+      sender: a.account || a.sender,
+      expires_at: a.expires_at,
+      ttl_seconds: a.ttl_seconds,
+      abort_on_failure: a.abort_on_failure,
+      steps: a.steps,
+    };
+    const plan = shouldUseSignerd()
+      ? await signerdCall('plan.create', { plan: planSpec })
+      : createPlan(planSpec);
+    return formatPlanSummary(plan);
+  }
+  if (action === 'run') {
+    const pid = String((a && a.plan_id) || '').trim();
+    if (!pid) throw new Error('plan_userops action "run" requires plan_id.');
+    if (shouldUseSignerd()) {
+      const res = await signerdCall('plan.run', {
+        plan_id: pid,
+        chain: a.chain,
+        rpc: a.rpc,
+        alchemy: a.alchemy,
+        eoa: a.eoa,
+        live: a.live === true,
+        signer: a.signer,
+        gasPayer: a.gas_payer,
+      });
+      return formatPlanSummary(res.plan);
+    }
+    const snap = getPlan(pid);
+    if (!snap) throw new Error(`Plan ${pid} not found.`);
+    const chain = normChain(a.chain ?? snap.chain_id);
+    return withChain(chain, a, async (s) => {
+      const res = await runPlan(pid, {
+        live: a.live === true,
+        signer: a.signer,
+        gasPayer: a.gas_payer,
+        eoa: a.eoa,
+        exclusiveRpc: s.custom,
+      });
+      return formatPlanSummary(res.plan);
+    });
+  }
+  if (action === 'abort') {
+    const pid = String((a && a.plan_id) || '').trim();
+    if (!pid) throw new Error('plan_userops action "abort" requires plan_id.');
+    const plan = shouldUseSignerd()
+      ? await signerdCall('plan.abort', { plan_id: pid, reason: a.reason })
+      : abortPlan(pid, { reason: a.reason });
+    return formatPlanSummary(plan);
+  }
+  throw new Error('plan_userops action must be create, run, or abort.');
+}
+
+async function planStatusTool(a) {
+  rejectSecrets(a);
+  if (a && a.plan_id) {
+    const plan = shouldUseSignerd()
+      ? await signerdCall('plan.get', { plan_id: a.plan_id })
+      : getPlan(a.plan_id);
+    if (!plan) throw new Error(`Plan ${a.plan_id} not found.`);
+    return formatPlanSummary(plan);
+  }
+  const plans = shouldUseSignerd()
+    ? await signerdCall('plan.list', { status: (a && a.status) || '' })
+    : listPlans({ status: (a && a.status) || '' });
+  if (!plans.length) return 'No DAG execution plans found.';
+  return plans
+    .map(
+      (p) =>
+        `${p.plan_id}  ${String(p.status).padEnd(9)}  chain=${p.chain_id}  steps=${(p.steps || []).length}  hash=${p.plan_hash}`,
+    )
+    .join('\n');
 }
 
 const CHAIN_SCHEMA = {
@@ -1871,6 +1999,10 @@ export const TOOLS = [
         alchemy: ALCH_SCHEMA,
         signer: { type: 'string', enum: ['auto', 'session', 'owner'] },
         intent: INTENT_SCHEMA,
+        summary_hash: {
+          type: 'string',
+          description: 'Optional SHA-256 WYSIWYS summaryHash to verify before signing (fails closed on mismatch).',
+        },
       },
     },
   },
@@ -1896,6 +2028,55 @@ export const TOOLS = [
           description: 'Outer handleOps gas payer (default auto: relayer for session-signed ops when unlocked, else owner).',
         },
         intent: INTENT_SCHEMA,
+        summary_hash: {
+          type: 'string',
+          description: 'Optional SHA-256 WYSIWYS summaryHash to verify before live broadcast (fails closed on mismatch).',
+        },
+      },
+    },
+  },
+  {
+    name: 'plan_userops',
+    description:
+      'Create, execute/resume, or abort a sequential multi-step DAG execution plan with per-step precondition guards, aggregate Policy v2 pre-flight across all steps, abort-on-failure semantics, and tamper-proof WYSIWYS summaryHash binding.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['create', 'run', 'abort'], description: 'Default create.' },
+        plan_id: { type: 'string', description: 'Plan ID (plan_...) for run or abort.' },
+        chain: CHAIN_SCHEMA,
+        account: ACCOUNT_SCHEMA,
+        eoa: EOA_SCHEMA,
+        rpc: RPC_SCHEMA,
+        alchemy: ALCH_SCHEMA,
+        steps: {
+          type: 'array',
+          description: 'Declarative DAG steps [{ step_id, depends_on, user_op, preconditions, description }].',
+        },
+        expires_at: { type: 'integer', description: 'Unix ms deadline for the plan.' },
+        ttl_seconds: { type: 'integer', description: 'Plan TTL in seconds (default 3600).' },
+        abort_on_failure: { type: 'boolean', description: 'Abort all remaining steps on any step failure (default true).' },
+        live: { type: 'boolean', description: 'For run: true to broadcast live; default false (dry-run).' },
+        signer: { type: 'string', enum: ['auto', 'session', 'owner'] },
+        gas_payer: { type: 'string', enum: ['auto', 'relayer', 'owner'] },
+        reason: { type: 'string', description: 'Reason for abort.' },
+      },
+    },
+  },
+  {
+    name: 'plan_status',
+    description: 'Inspect one persisted DAG execution plan by plan_id, or list plans filtered by status.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        plan_id: { type: 'string', description: 'Plan ID (plan_...) to inspect.' },
+        status: {
+          type: 'string',
+          enum: ['created', 'running', 'paused', 'completed', 'aborted', 'failed'],
+          description: 'Optional status filter when listing plans.',
+        },
       },
     },
   },
@@ -1913,6 +2094,8 @@ const HANDLERS = {
   session: sessionTool,
   sign_userop: signUserOpTool,
   submit_userop: submitUserOpTool,
+  plan_userops: planUserOpsTool,
+  plan_status: planStatusTool,
 };
 
 export function getTools(profile) {
