@@ -33,9 +33,11 @@ import {
   withRelayerPasswordFile,
 } from './keystore.mjs';
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
-import { loadPolicy, policyCheck, reserveSpend, sessionCovers, markDryRun, sawDryRun } from './policy.mjs';
+import { loadPolicy, policyCheck, reserveSpend, sessionCovers, markDryRun, sawDryRun, getDryRunMeta } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
 import { encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
+import { checkEip7702Recipients, formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
+import { bindIntent, getBoundIntent, intentHashOf, normalizeIntent, sanitizeRevertReason } from './taint.mjs';
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -191,6 +193,24 @@ export function liveSubmitGuards({ exclusiveRpc, chain, rpcChainId, initCode, pa
   return emptyOpFields({ initCode, paymasterAndData });
 }
 
+function resolveIntentForOp(hash, rawIntent, pol) {
+  const bound = getBoundIntent(hash);
+  if (rawIntent != null) {
+    const norm = normalizeIntent(rawIntent);
+    const ih = intentHashOf(norm);
+    if (bound && bound.intentHash !== ih) {
+      throw new Error('intent mismatch: provided intent does not match the intent already bound to this userOpHash.');
+    }
+    if (!bound) bindIntent(hash, norm);
+    return { intent: norm, intentHash: ih };
+  }
+  if (bound) return { intent: bound.intent, intentHash: bound.intentHash };
+  if (pol && pol.require_intent_binding) {
+    throw new Error('policy: require_intent_binding — bind a structured intent via prepare_userop before signing or submitting.');
+  }
+  return { intent: null, intentHash: '' };
+}
+
 export async function signUserOp(draft, opts = {}) {
   const op = { ...draft, signature: '0x' };
   const empty = emptyOpFields(op);
@@ -198,6 +218,8 @@ export async function signUserOp(draft, opts = {}) {
   const pol = loadPolicy(opts.policyOpts);
   const denied = policyCheck(op, pol);
   if (denied) throw new Error(denied);
+  const eip7702 = await checkEip7702Recipients(op, pol, { jrpcFn: opts.jrpcFn });
+  if (!eip7702.ok) throw new Error(eip7702.error);
   const owner = unlockedOwner();
   let session = unlockedSession();
   if (!session && owner) {
@@ -214,6 +236,18 @@ export async function signUserOp(draft, opts = {}) {
   if (prefer === 'session' && sessionMiss) throw new Error('Session key cannot sign this UserOp: ' + sessionMiss);
   if (useSession) {
     const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
+    const { intent, intentHash } = resolveIntentForOp(hash, opts.intent, pol);
+    let stateDiffHash = '';
+    if (opts.skipSimulation !== true) {
+      const diffSim = await simulateStateDiff(op, {
+        policy: pol,
+        intent,
+        requireSimulation: pol.require_simulation,
+        jrpcFn: opts.jrpcFn,
+      });
+      if (!diffSim.ok) throw new Error(diffSim.error);
+      if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
+    }
     const held = reserveSpend(op, hash, pol, false, {
       chainId: opts.chainId,
       session: session.address,
@@ -243,8 +277,8 @@ export async function signUserOp(draft, opts = {}) {
       }
     }
     const signed = { ...op, signature: packed };
-    rememberSigned(signed, hash, { signer: 'session', session: session.address });
-    return { op: signed, signer: 'session', session: session.address, userOpHash: hash };
+    rememberSigned(signed, hash, { signer: 'session', session: session.address, intentHash, stateDiffHash });
+    return { op: signed, signer: 'session', session: session.address, userOpHash: hash, intentHash, stateDiffHash };
   }
   if (!owner) {
     throw new Error(
@@ -254,6 +288,18 @@ export async function signUserOp(draft, opts = {}) {
     );
   }
   const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
+  const { intent, intentHash } = resolveIntentForOp(hash, opts.intent, pol);
+  let stateDiffHash = '';
+  if (opts.skipSimulation !== true) {
+    const diffSim = await simulateStateDiff(op, {
+      policy: pol,
+      intent,
+      requireSimulation: pol.require_simulation,
+      jrpcFn: opts.jrpcFn,
+    });
+    if (!diffSim.ok) throw new Error(diffSim.error);
+    if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
+  }
   const held = reserveSpend(op, hash, pol, false, {
     chainId: opts.chainId,
     balanceSnapshot: opts.balanceSnapshot,
@@ -262,8 +308,8 @@ export async function signUserOp(draft, opts = {}) {
   requireUnlockedOwner();
   const sig = withPasswordFile((pw) => castSign(keystorePath(), pw, hash, { personal: true }));
   const signed = { ...op, signature: packSudoSignature(sig) };
-  rememberSigned(signed, hash, { signer: 'owner' });
-  return { op: signed, signer: 'owner', owner: owner.address, userOpHash: hash };
+  rememberSigned(signed, hash, { signer: 'owner', intentHash, stateDiffHash });
+  return { op: signed, signer: 'owner', owner: owner.address, userOpHash: hash, intentHash, stateDiffHash };
 }
 
 export function buildEnableData(session, nonce) {
@@ -360,21 +406,22 @@ export async function simulateHandleOps(op, from) {
   // The bare-selector call of an enable UserOp may revert by design; the session is installed during validation anyway.
   const revert = isEnableOp(op) ? null : await executionRevert(op.sender, op.callData);
   if (revert != null) {
-    const text = `The Kernel call reverts${revert ? ` (${revert})` : ''}. handleOps would still include this UserOp and charge gas.`;
-    return { ok: false, text, raw: revert };
+    const safeRevert = sanitizeRevertReason(revert);
+    const text = `The Kernel call reverts${safeRevert ? ` (${safeRevert})` : ''}. handleOps would still include this UserOp and charge gas.`;
+    return { ok: false, text, raw: safeRevert };
   }
   try {
     await jrpc(getRpcUrl(), 'eth_call', [{ from, to: ENTRY_POINT, data: encodeHandleOps(op, from) }, 'latest']);
     return { ok: true, text: 'eth_call handleOps succeeded.' };
   } catch (e) {
-    const m = (e && e.message) || 'simulation failed';
+    const m = sanitizeRevertReason((e && e.message) || 'simulation failed');
     return { ok: false, text: aaHint(m), raw: m };
   }
 }
 
 export async function submitUserOp(
   op,
-  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts } = {},
+  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts, intent: rawIntent, skipSimulation = false, jrpcFn } = {},
 ) {
   const isLive = live === true && dry_run !== true;
   const empty = emptyOpFields(op);
@@ -417,20 +464,82 @@ export async function submitUserOp(
   const releaseLive = isLive ? claimLiveSubmit() : null;
   const spendCtx = { chainId: chain, session: (storedMeta && storedMeta.session) || '' };
   try {
+    let diffSim = null;
+    let resolvedIntentHash = '';
     if (isLive) {
       const pol = loadPolicy(policyOpts);
       const p = policyCheck(op, pol);
       if (p) throw new Error(p);
-      if (pol.require_dry_run_first && !sawDryRun(hash)) {
+      const eip7702 = await checkEip7702Recipients(op, pol, { jrpcFn });
+      if (!eip7702.ok) throw new Error(eip7702.error);
+      const { intent, intentHash } = resolveIntentForOp(hash, rawIntent, pol);
+      resolvedIntentHash = intentHash;
+      const dryMeta = getDryRunMeta(hash);
+      if (pol.require_dry_run_first && !dryMeta) {
         throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
+      }
+      if (!skipSimulation) {
+        diffSim = await simulateStateDiff(op, {
+          policy: pol,
+          intent,
+          requireSimulation: pol.require_simulation,
+          jrpcFn,
+        });
+        if (!diffSim.ok) throw new Error('Live submit blocked: ' + diffSim.error);
+        if (dryMeta && dryMeta.stateDiffHash && diffSim.diff && dryMeta.stateDiffHash !== diffSim.diff.stateDiffHash) {
+          throw new Error(
+            'Live submit blocked: simulated state diff changed since dry-run (on-chain state drifted). Re-run dry_run before live submit.',
+          );
+        }
       }
       const held = reserveSpend(op, hash, pol, false, spendCtx);
       if (held) throw new Error(held);
     }
     const sim = await simulateHandleOps(op, from);
     if (!isLive) {
-      if (sim.ok) markDryRun(hash);
-      return { dry_run: true, userOpHash: hash, simulation: sim.text, gasPayer: payer.role, from };
+      const bound = getBoundIntent(hash);
+      let dryIntent = null;
+      if (rawIntent != null) {
+        dryIntent = normalizeIntent(rawIntent);
+        resolvedIntentHash = intentHashOf(dryIntent);
+        if (bound && bound.intentHash !== resolvedIntentHash) {
+          throw new Error('intent mismatch: provided intent does not match the intent already bound to this userOpHash.');
+        }
+      } else if (bound) {
+        dryIntent = bound.intent;
+        resolvedIntentHash = bound.intentHash;
+      }
+      if (!skipSimulation) {
+        diffSim = await simulateStateDiff(op, {
+          intent: dryIntent,
+          requireSimulation: false,
+          jrpcFn,
+        });
+      }
+      if (diffSim && diffSim.supported && !diffSim.ok) {
+        return {
+          dry_run: true,
+          userOpHash: hash,
+          simulation: diffSim.error,
+          stateDiffSummary: formatStateDiffSummary(diffSim),
+          gasPayer: payer.role,
+          from,
+        };
+      }
+      if (sim.ok) {
+        markDryRun(hash, {
+          stateDiffHash: diffSim && diffSim.diff ? diffSim.diff.stateDiffHash : '',
+          intentHash: resolvedIntentHash,
+        });
+      }
+      return {
+        dry_run: true,
+        userOpHash: hash,
+        simulation: sim.text,
+        stateDiffSummary: diffSim ? formatStateDiffSummary(diffSim) : '',
+        gasPayer: payer.role,
+        from,
+      };
     }
     if (!sim.ok) throw new Error('Live submit blocked: ' + sim.text);
     const nonceAgain = word(await call(ENTRY_POINT, encodeGetNonce(op.sender)));

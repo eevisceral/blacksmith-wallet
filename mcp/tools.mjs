@@ -76,6 +76,9 @@ import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevoke
 import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall } from './aa-sign.mjs';
 import { policyStatus } from './policy.mjs';
 import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
+import { enforceProfile, resolveProfile, toolsForProfile } from './profiles.mjs';
+import { formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
+import { bindIntent, sanitizeRevertReason, sanitizeSymbol } from './taint.mjs';
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
 import { VERSION_HOST, gatewayUrl } from '../onchain-ui/host-pin.mjs';
@@ -192,7 +195,7 @@ async function tokenMeta(addr) {
     call(addr, '0x313ce567').then(word).catch(() => 18n),
   ]);
   const d = Number(decRaw);
-  return { symbol: (sym || '').slice(0, 24) || short(addr), decimals: d >= 0 && d <= 36 ? d : 18 };
+  return { symbol: sanitizeSymbol(sym, short(addr)), decimals: d >= 0 && d <= 36 ? d : 18 };
 }
 
 async function createText(r, eoa, chain) {
@@ -336,7 +339,8 @@ async function listTokens(a) {
         if (!show.length && !extra.length) lines.push('No tokens in this Kernel yet.');
         for (const r of show) {
           const val = r.usd != null ? ` · ${fmtUsd(r.usd)}` : ' · unpriced';
-          lines.push(`- ${fmtAmt(r.bal, r.decimals, r.symbol, Infinity)}${val} — ${r.address}`);
+          const sym = sanitizeSymbol(r.symbol, short(r.address));
+          lines.push(`- ${fmtAmt(r.bal, r.decimals, sym, Infinity)}${val} — ${r.address}`);
         }
         for (const r of extra) {
           if (r.err) lines.push(`- ${r.address}: unreadable`);
@@ -492,7 +496,13 @@ async function getActivity(a) {
         const rows = [...by.values()].sort((x, y) => y.block - x.block).slice(0, limit);
         const lines = [`Activity for ${aa} on ${CHAINS[chain].name}${note} — Alchemy Transfers, transfer legs only, not UserOp success, newest first, ${rows.length} row${rows.length === 1 ? '' : 's'}`];
         for (const r of rows) {
-          const amts = r.legs.map((x) => `${x.d === 1 ? '+' : '−'}${fmtAmt(BigInt(x.amt), x.dec, x.sym || (x.k === 'eth' ? 'ETH' : short(x.k)))}`).join(' · ');
+          const amts = r.legs
+            .map((x) => {
+              const fallback = x.k === 'eth' ? 'ETH' : short(x.k);
+              const sym = sanitizeSymbol(x.sym, fallback);
+              return `${x.d === 1 ? '+' : '−'}${fmtAmt(BigInt(x.amt), x.dec, sym)}`;
+            })
+            .join(' · ');
           lines.push(`- block ${r.block} · ${rowTitle(r.legs, r.ok)}${amts ? ` (${amts})` : ''} · ${r.hash}`);
         }
         if (!rows.length) lines.push('No transfers.');
@@ -659,13 +669,14 @@ const PREFUND_COPY = {
 async function simulateText(op, eoa) {
   const revert = await executionRevert(op.sender, op.callData);
   if (revert != null) {
-    return `The Kernel call reverts${revert ? ` (${revert})` : ''}. handleOps would still include this UserOp and charge gas. Fix the call before signing.`;
+    const safeRevert = sanitizeRevertReason(revert);
+    return `The Kernel call reverts${safeRevert ? ` (${safeRevert})` : ''}. handleOps would still include this UserOp and charge gas. Fix the call before signing.`;
   }
   try {
     await jrpc(getRpcUrl(), 'eth_call', [{ from: eoa, to: ENTRY_POINT, data: encodeHandleOps(op, eoa) }, 'latest']);
     return 'eth_call handleOps passed even with the placeholder signature — unexpected; check the validator before signing.';
   } catch (e) {
-    const m = (e && e.message) || 'simulation failed';
+    const m = sanitizeRevertReason((e && e.message) || 'simulation failed');
     if (/AA25/i.test(m)) return 'AA25 — stale nonce. Re-read getNonce and rebuild the draft.';
     if (classifyHandleOpsRevert(m) === 'prefund') {
       return 'AA21 — the Kernel cannot cover the prefund. Add ETH to the Kernel or to its EntryPoint deposit, or send less.';
@@ -771,7 +782,16 @@ async function prepareUserOp(a) {
       signature: packSudoSignature(DUMMY65),
     };
     const userOpHash = hashUserOp(op, chain);
+    let boundIntentRec = null;
+    if (a.intent != null) {
+      boundIntentRec = bindIntent(userOpHash, a.intent);
+    }
     const sim = a.simulate === false ? '' : await simulateText(op, eoa);
+    let diffSummary = '';
+    if (a.simulate !== false && boundIntentRec) {
+      const diffSim = await simulateStateDiff(op, { intent: boundIntentRec.intent, requireSimulation: false });
+      if (diffSim.supported) diffSummary = formatStateDiffSummary(diffSim);
+    }
     const lines = [
       `Dry-run UserOp draft — ${aa} on ${name} (Kernel ${kernelEip712Version(r.impl) || 'unknown'}). Unsigned until sign_userop.`,
       '',
@@ -801,7 +821,9 @@ async function prepareUserOp(a) {
       '',
       `Prefund ${prefund} wei (${fmtAmt(prefund, 18, 'ETH')}) = (callGas ${gas.callGasLimit} + verification ${gas.verificationGasLimit} + preVerification ${gas.preVerificationGas}) × maxFee ${fmtAmt(fees.maxFeePerGas, 9, 'gwei')}. EntryPoint takes it from the deposit first, then Kernel ETH. The EOA pays the outer handleOps tx gas itself.`,
     );
+    if (boundIntentRec) lines.push('', `Intent bound: ${boundIntentRec.intentHash}`);
     if (sim) lines.push('', `Simulation: ${sim}`);
+    if (diffSummary) lines.push('', diffSummary);
     lines.push(
       '',
       `Next: sign_userop on this UserOp, then submit_userop (dry_run default). Live handleOps needs live: true plus policy. Human path: ${gatewayUrl(chain)}. handleOps to ${ENTRY_POINT}:`,
@@ -1223,6 +1245,7 @@ async function signUserOpTool(a) {
       rpc: a.rpc,
       alchemy: a.alchemy,
       signer: a.signer,
+      intent: a.intent,
     });
     const who = signed.session || signed.owner || signed.signer;
     return [
@@ -1234,7 +1257,7 @@ async function signUserOpTool(a) {
     ].join('\n');
   }
   return withChain(chain, a, async () => {
-    const signed = await signUserOp(op, { signer: a.signer, chainId: chain });
+    const signed = await signUserOp(op, { signer: a.signer, chainId: chain, intent: a.intent });
     const who = signed.session || signed.owner || signed.signer;
     return [`Signed with ${signed.signer} ${who}. The signature stays in this process. submit_userop uses the userOpHash.`, '', signedOpJson(signed.op), '', `userOpHash: ${signed.userOpHash}`].join('\n');
   });
@@ -1254,8 +1277,11 @@ async function submitUserOpTool(a) {
       live: a.live === true,
       dry_run: a.dry_run,
       gasPayer: a.gas_payer,
+      intent: a.intent,
     });
-    if (r.dry_run) return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}`;
+    if (r.dry_run) {
+      return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}${r.stateDiffSummary ? `\n${r.stateDiffSummary}` : ''}`;
+    }
     return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
   }
   return withChain(chain, a, async (s) => {
@@ -1265,9 +1291,12 @@ async function submitUserOpTool(a) {
       chain,
       eoa: a.eoa,
       gasPayer: a.gas_payer,
+      intent: a.intent,
       exclusiveRpc: s.custom,
     });
-    if (r.dry_run) return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}`;
+    if (r.dry_run) {
+      return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}${r.stateDiffSummary ? `\n${r.stateDiffSummary}` : ''}`;
+    }
     return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
   });
 }
@@ -1296,6 +1325,11 @@ const ACCOUNT_SCHEMA = {
 const EOA_SCHEMA = {
   type: 'string',
   description: 'Owner EOA (0x…). The Kernel is derived at index 0 when account is not passed.',
+};
+const INTENT_SCHEMA = {
+  type: 'object',
+  description:
+    'Optional structured intent binding ({ reason, expectedOutflows, expectedApprovals, expectedRecipients, maxSlippageBps }). Bound to userOpHash and verified against simulated state diffs before signing/submitting.',
 };
 
 export const TOOLS = [
@@ -1432,6 +1466,7 @@ export const TOOLS = [
           description:
             'eth_call handleOps with a placeholder signature (default true). Stopping at the signature check (AA23/AA24) means ready to sign. Never broadcasts.',
         },
+        intent: INTENT_SCHEMA,
       },
     },
   },
@@ -1510,6 +1545,7 @@ export const TOOLS = [
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
         signer: { type: 'string', enum: ['auto', 'session', 'owner'] },
+        intent: INTENT_SCHEMA,
       },
     },
   },
@@ -1534,6 +1570,7 @@ export const TOOLS = [
           enum: ['auto', 'relayer', 'owner'],
           description: 'Outer handleOps gas payer (default auto: relayer for session-signed ops when unlocked, else owner).',
         },
+        intent: INTENT_SCHEMA,
       },
     },
   },
@@ -1553,12 +1590,18 @@ const HANDLERS = {
   submit_userop: submitUserOpTool,
 };
 
-export async function callTool(name, args) {
+export function getTools(profile) {
+  return toolsForProfile(TOOLS, profile);
+}
+
+export async function callTool(name, args, opts = {}) {
   const fn = HANDLERS[name];
   if (!fn) {
     const e = new Error(`Unknown tool: ${name}`);
     e.code = -32602;
     throw e;
   }
-  return fn(args || {});
+  const profile = resolveProfile(opts.profile);
+  const scopedArgs = enforceProfile(profile, name, args || {});
+  return fn(scopedArgs);
 }

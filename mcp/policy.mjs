@@ -32,7 +32,7 @@ import {
   writeLegacySpend,
 } from './spend-ledger.mjs';
 
-const drySeen = new Set();
+const drySeen = new Map();
 const POLICY_SIG_DOMAIN = 'blacksmith-policy-v1\n';
 
 export function blacksmithHome() {
@@ -239,9 +239,11 @@ function loadDryDisk() {
     const j = JSON.parse(readFileSync(dryPath(), 'utf8'));
     const now = Date.now();
     const keep = {};
-    for (const [h, t] of Object.entries(j && typeof j === 'object' ? j : {})) {
-      const ts = Number(t);
-      if (h && ts && now - ts < 24 * 60 * 60 * 1000) keep[h.toLowerCase()] = ts;
+    for (const [h, v] of Object.entries(j && typeof j === 'object' ? j : {})) {
+      const ts = typeof v === 'object' && v !== null ? Number(v.ts) : Number(v);
+      if (h && ts && now - ts < 24 * 60 * 60 * 1000) {
+        keep[h.toLowerCase()] = typeof v === 'object' && v !== null ? { ...v, ts } : { ts };
+      }
     }
     return keep;
   } catch {
@@ -249,15 +251,20 @@ function loadDryDisk() {
   }
 }
 
-export function markDryRun(userOpHash) {
+export function markDryRun(userOpHash, meta = {}) {
   const h = String(userOpHash).toLowerCase();
-  drySeen.add(h);
+  const entry = {
+    ts: Date.now(),
+    ...(meta && meta.stateDiffHash ? { stateDiffHash: String(meta.stateDiffHash) } : {}),
+    ...(meta && meta.intentHash ? { intentHash: String(meta.intentHash) } : {}),
+  };
+  drySeen.set(h, entry);
   try {
     const keep = loadDryDisk();
-    keep[h] = Date.now();
+    keep[h] = entry;
     const keys = Object.keys(keep);
     if (keys.length > 64) {
-      keys.sort((a, b) => keep[a] - keep[b]);
+      keys.sort((a, b) => Number(keep[a].ts || 0) - Number(keep[b].ts || 0));
       for (const k of keys.slice(0, keys.length - 64)) delete keep[k];
     }
     mkdirSync(dirname(dryPath()), { recursive: true });
@@ -266,10 +273,15 @@ export function markDryRun(userOpHash) {
   }
 }
 
-export function sawDryRun(userOpHash) {
+export function getDryRunMeta(userOpHash) {
   const h = String(userOpHash).toLowerCase();
-  if (drySeen.has(h)) return true;
-  return h in loadDryDisk();
+  if (drySeen.has(h)) return drySeen.get(h);
+  const disk = loadDryDisk();
+  return disk[h] || null;
+}
+
+export function sawDryRun(userOpHash) {
+  return Boolean(getDryRunMeta(userOpHash));
 }
 
 function bi(v) {

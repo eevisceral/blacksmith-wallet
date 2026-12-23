@@ -20,6 +20,10 @@ const KNOWN_POLICY_KEYS = new Set([
   'recipient_tiers',
   'portfolio_caps',
   'gas_limits',
+  'require_simulation',
+  'require_intent_binding',
+  'deny_eip7702_recipients',
+  'allow_eip7702_delegates',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -29,6 +33,10 @@ const V2_ONLY_KEYS = new Set([
   'recipient_tiers',
   'portfolio_caps',
   'gas_limits',
+  'require_simulation',
+  'require_intent_binding',
+  'deny_eip7702_recipients',
+  'allow_eip7702_delegates',
 ]);
 
 export function parseDurationSeconds(dur) {
@@ -311,6 +319,10 @@ export function emptyPolicy(path) {
     recipient_tiers: [],
     portfolio_caps: null,
     gas_limits: null,
+    require_simulation: false,
+    require_intent_binding: false,
+    deny_eip7702_recipients: false,
+    allow_eip7702_delegates: [],
     signed: false,
     path,
     missing: true,
@@ -342,6 +354,18 @@ export function parsePolicyDocument(j) {
       if (isAddress(k)) maxErc[k.toLowerCase()] = BigInt(v);
     }
   }
+  const allowDelegates = [];
+  if (j.allow_eip7702_delegates != null) {
+    if (!Array.isArray(j.allow_eip7702_delegates)) {
+      throw new Error('policy: allow_eip7702_delegates must be an array of addresses.');
+    }
+    for (const a of j.allow_eip7702_delegates) {
+      if (!isAddress(String(a || ''))) {
+        throw new Error(`policy: allow_eip7702_delegates contains invalid address "${a}".`);
+      }
+      allowDelegates.push(String(a).toLowerCase());
+    }
+  }
   return {
     version,
     max_native_wei: j.max_native_wei == null || j.max_native_wei === '' ? null : BigInt(j.max_native_wei),
@@ -357,5 +381,9 @@ export function parsePolicyDocument(j) {
     recipient_tiers: parseRecipientTiers(j.recipient_tiers),
     portfolio_caps: parsePortfolioCaps(j.portfolio_caps),
     gas_limits: parseGasLimits(j.gas_limits),
+    require_simulation: j.require_simulation === true,
+    require_intent_binding: j.require_intent_binding === true,
+    deny_eip7702_recipients: j.deny_eip7702_recipients === true,
+    allow_eip7702_delegates: allowDelegates,
   };
 }

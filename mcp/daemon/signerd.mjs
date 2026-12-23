@@ -391,6 +391,7 @@ export async function startSignerd(opts = {}) {
             const signed = await signUserOp(op, {
               signer: params && params.signer,
               chainId: chain,
+              intent: params && params.intent,
               policyOpts,
             });
             return {
@@ -398,6 +399,8 @@ export async function startSignerd(opts = {}) {
               session: signed.session || '',
               owner: signed.owner || '',
               userOpHash: signed.userOpHash,
+              intentHash: signed.intentHash || '',
+              stateDiffHash: signed.stateDiffHash || '',
               opJson: signedOpJson(signed.op),
             };
           });
@@ -414,6 +417,7 @@ export async function startSignerd(opts = {}) {
               chain,
               eoa: params && params.eoa,
               gasPayer: params && params.gasPayer,
+              intent: params && params.intent,
               exclusiveRpc: s.custom,
               policyOpts,
             });
