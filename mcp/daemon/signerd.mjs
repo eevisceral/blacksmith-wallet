@@ -25,12 +25,26 @@ import { alchKey, alchRpc } from '../../onchain-ui/alchemy.mjs';
 import { word } from '../../onchain-ui/util.mjs';
 import {
   keystoreLock,
+  keystorePath,
   keystoreStatus,
   keystoreUnlock,
   relayerLock,
   relayerStatus,
   relayerUnlock,
+  requireUnlockedOwner,
+  withPasswordFile,
 } from '../keystore.mjs';
+import {
+  approveRequest,
+  getApproval,
+  listApprovals,
+  rejectRequest,
+} from '../approvals.mjs';
+import {
+  exportAuditLog,
+  readAuditLog,
+  verifyAuditChain,
+} from '../audit.mjs';
 import {
   sessionCreate,
   sessionLock,
@@ -394,13 +408,27 @@ export async function startSignerd(opts = {}) {
               intent: params && params.intent,
               policyOpts,
             });
+            if (signed.status === 'pending_approval') {
+              return {
+                status: 'pending_approval',
+                approval_id: signed.approval_id,
+                userOpHash: signed.userOpHash,
+                expires_at: signed.expires_at,
+                triggers: signed.triggers || [],
+                reason: signed.reason || '',
+                intentHash: signed.intentHash || '',
+                stateDiffHash: signed.stateDiffHash || '',
+              };
+            }
             return {
+              status: 'signed',
               signer: signed.signer,
               session: signed.session || '',
               owner: signed.owner || '',
               userOpHash: signed.userOpHash,
               intentHash: signed.intentHash || '',
               stateDiffHash: signed.stateDiffHash || '',
+              ...(signed.approval_id ? { approval_id: signed.approval_id } : {}),
               opJson: signedOpJson(signed.op),
             };
           });
@@ -423,6 +451,86 @@ export async function startSignerd(opts = {}) {
             });
           });
         });
+
+      case 'approvals.list':
+        return listApprovals({ status: params && params.status });
+
+      case 'approvals.get': {
+        const id = params && (params.id || params.approval_id || params.userOpHash);
+        if (!id) throw new Error('approvals.get requires id, approval_id, or userOpHash.');
+        const rec = getApproval(id);
+        if (!rec) throw new Error(`Approval ${id} not found.`);
+        return rec;
+      }
+
+      case 'approvals.approve':
+        return serialize(async () => {
+          const id = params && (params.id || params.approval_id || params.userOpHash);
+          if (!id) throw new Error('approvals.approve requires id, approval_id, or userOpHash.');
+          const note = (params && params.note) || '';
+          if (params && params.useOwnerKeystore === true) {
+            requireUnlockedOwner();
+            return withPasswordFile((pw) =>
+              approveRequest(id, {
+                keystoreFile: keystorePath(),
+                passwordFile: pw,
+                expectedOwner,
+                note,
+              }),
+            );
+          }
+          if (opts.cosigner && !(params && params.signature)) {
+            return approveRequest(id, {
+              approver: (params && params.approver) || '',
+              expectedOwner,
+              cosigner: opts.cosigner,
+              note,
+            });
+          }
+          return approveRequest(id, {
+            approver: (params && params.approver) || '',
+            expectedOwner,
+            signature: (params && params.signature) || '',
+            note,
+          });
+        });
+
+      case 'approvals.reject':
+        return serialize(async () => {
+          const id = params && (params.id || params.approval_id || params.userOpHash);
+          if (!id) throw new Error('approvals.reject requires id, approval_id, or userOpHash.');
+          return rejectRequest(id, {
+            approver: (params && params.approver) || 'operator',
+            note: (params && params.note) || '',
+          });
+        });
+
+      case 'audit.list':
+        return readAuditLog({
+          event: params && params.event,
+          userOpHash: params && params.userOpHash,
+          approvalId: params && params.approvalId,
+          sinceTs: params && params.sinceTs,
+          untilTs: params && params.untilTs,
+          limit: params && params.limit,
+        });
+
+      case 'audit.verify':
+        return verifyAuditChain();
+
+      case 'audit.export':
+        return {
+          format: String((params && params.format) || 'json').toLowerCase(),
+          data: exportAuditLog({
+            format: (params && params.format) || 'json',
+            event: params && params.event,
+            userOpHash: params && params.userOpHash,
+            approvalId: params && params.approvalId,
+            sinceTs: params && params.sinceTs,
+            untilTs: params && params.untilTs,
+            limit: params && params.limit,
+          }),
+        };
 
       default: {
         const err = new Error(`Method not found: ${method}`);

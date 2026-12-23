@@ -24,6 +24,8 @@ const KNOWN_POLICY_KEYS = new Set([
   'require_intent_binding',
   'deny_eip7702_recipients',
   'allow_eip7702_delegates',
+  'require_approval_above',
+  'approval_ttl_seconds',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -37,7 +39,39 @@ const V2_ONLY_KEYS = new Set([
   'require_intent_binding',
   'deny_eip7702_recipients',
   'allow_eip7702_delegates',
+  'require_approval_above',
+  'approval_ttl_seconds',
 ]);
+
+const VALID_ACTIONS = new Set(['allow', 'approve', 'deny']);
+
+function parseAction(raw, label) {
+  if (raw == null || raw === '') return 'allow';
+  const s = String(raw).trim().toLowerCase();
+  if (!VALID_ACTIONS.has(s)) {
+    throw new Error(`policy: ${label} "${raw}" must be allow, approve, or deny.`);
+  }
+  return s;
+}
+
+function parseApprovalThreshold(raw, label) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'bigint') {
+    return {
+      native_wei: parseNonNegBigInt(raw, `${label}.native_wei`),
+      prefund_wei: null,
+      erc20: {},
+    };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`policy: ${label} must be an object or non-negative integer wei threshold.`);
+  }
+  return {
+    native_wei: parseNonNegBigInt(raw.native_wei, `${label}.native_wei`),
+    prefund_wei: parseNonNegBigInt(raw.prefund_wei, `${label}.prefund_wei`),
+    erc20: parseErc20Map(raw.erc20, `${label}.erc20`),
+  };
+}
 
 export function parseDurationSeconds(dur) {
   const s = String(dur || '').trim().toLowerCase();
@@ -213,6 +247,7 @@ function parseContracts(raw) {
         ? rule.args.map((a, i) => parseArgConstraint(a, `contracts[${addr}].selectors[${selKey}].args[${i}]`))
         : [];
       selectors[cleanSel] = {
+        action: parseAction(rule.action, `contracts[${addr}].selectors[${selKey}].action`),
         max_value_wei: parseNonNegBigInt(rule.max_value_wei, `contracts[${addr}].selectors[${selKey}].max_value_wei`),
         args,
         execution_rule: rule.execution_rule || null,
@@ -255,13 +290,16 @@ function parseRecipientTiers(raw) {
         };
       }
     }
+    const rawThresh = tier.require_approval_above !== undefined ? tier.require_approval_above : tier.requires_approval_above;
     return {
       name: String(tier.name || `tier-${i}`),
+      action: parseAction(tier.action, `recipient_tiers[${i}].action`),
       addresses,
       max_native_per_op_wei: parseNonNegBigInt(tier.max_native_per_op_wei, `recipient_tiers[${i}].max_native_per_op_wei`),
       max_native_window_wei: maxNativeWin,
       max_erc20_per_op: parseErc20Map(tier.max_erc20_per_op, `recipient_tiers[${i}].max_erc20_per_op`),
       max_erc20_window: maxErcWin,
+      require_approval_above: parseApprovalThreshold(rawThresh, `recipient_tiers[${i}].require_approval_above`),
     };
   });
 }
@@ -323,6 +361,8 @@ export function emptyPolicy(path) {
     require_intent_binding: false,
     deny_eip7702_recipients: false,
     allow_eip7702_delegates: [],
+    require_approval_above: null,
+    approval_ttl_seconds: 900,
     signed: false,
     path,
     missing: true,
@@ -385,5 +425,58 @@ export function parsePolicyDocument(j) {
     require_intent_binding: j.require_intent_binding === true,
     deny_eip7702_recipients: j.deny_eip7702_recipients === true,
     allow_eip7702_delegates: allowDelegates,
+    require_approval_above: parseApprovalThreshold(j.require_approval_above, 'require_approval_above'),
+    approval_ttl_seconds:
+      j.approval_ttl_seconds != null ? parsePosInt(j.approval_ttl_seconds, 'approval_ttl_seconds') : 900,
   };
+}
+
+/**
+ * Collect all HITL approval triggers for an inspected UserOp that passed hard DENY checks.
+ */
+export function evaluateApprovalTriggers(move, ercTotals, matchedSelectors, policy) {
+  const triggers = [];
+
+  for (const m of matchedSelectors || []) {
+    if (m.action === 'approve') {
+      triggers.push(`selector ${m.to}:0x${m.selector} requires approval`);
+    }
+  }
+
+  for (const [addr, flow] of Object.entries((move && move.byRecipient) || {})) {
+    for (const tier of policy.recipient_tiers || []) {
+      if (!tier.addresses.includes(addr)) continue;
+      if (tier.action === 'approve') {
+        triggers.push(`recipient tier "${tier.name}" (${addr}) requires approval`);
+      }
+      const th = tier.require_approval_above;
+      if (th) {
+        if (th.native_wei != null && flow.native > th.native_wei) {
+          triggers.push(`native send ${flow.native} wei to ${addr} exceeds tier "${tier.name}" approval threshold ${th.native_wei}`);
+        }
+        for (const [tok, amt] of Object.entries(flow.erc20 || {})) {
+          if (th.erc20[tok] != null && amt > th.erc20[tok]) {
+            triggers.push(`token ${tok} send ${amt} to ${addr} exceeds tier "${tier.name}" approval threshold ${th.erc20[tok]}`);
+          }
+        }
+      }
+    }
+  }
+
+  const top = policy.require_approval_above;
+  if (top) {
+    if (top.native_wei != null && move.native > top.native_wei) {
+      triggers.push(`native+prefund ${move.native} wei exceeds require_approval_above.native_wei ${top.native_wei}`);
+    }
+    if (top.prefund_wei != null && move.prefund > top.prefund_wei) {
+      triggers.push(`prefund ${move.prefund} wei exceeds require_approval_above.prefund_wei ${top.prefund_wei}`);
+    }
+    for (const [tok, amt] of ercTotals || []) {
+      if (top.erc20[tok] != null && amt > top.erc20[tok]) {
+        triggers.push(`token ${tok} amount ${amt} exceeds require_approval_above.erc20 ${top.erc20[tok]}`);
+      }
+    }
+  }
+
+  return triggers;
 }

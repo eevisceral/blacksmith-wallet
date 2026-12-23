@@ -15,6 +15,7 @@ import {
 } from './session-merkle.mjs';
 import {
   emptyPolicy,
+  evaluateApprovalTriggers,
   parseDurationSeconds,
   parsePolicyDocument,
 } from './policy-schema.mjs';
@@ -376,6 +377,7 @@ function inspectUserOp(op, policy) {
   const spent = [];
   const allow = [];
   const byRecipient = {};
+  const matchedSelectors = [];
 
   function walkCalls(list, depth) {
     for (const c of list) {
@@ -410,11 +412,15 @@ function inspectUserOp(op, policy) {
       const contractSpec = contracts[to];
       const selRule = contractSpec && contractSpec.selectors && sel ? contractSpec.selectors[sel] : null;
       if (selRule) {
+        if (selRule.action === 'deny') {
+          return `policy: call to ${to} selector 0x${sel} is denied by contracts rule.`;
+        }
         if (selRule.max_value_wei != null && val > selRule.max_value_wei) {
           return `policy: call value ${val} wei to ${to} selector 0x${sel} exceeds max_value_wei ${selRule.max_value_wei}.`;
         }
         const argErr = evalArgConstraints(rawHex.slice(8), selRule.args, `${to}:0x${sel}`);
         if (argErr) return argErr;
+        matchedSelectors.push({ to, selector: sel, action: selRule.action || 'allow' });
       }
 
       if (inner.kind === 'empty') {
@@ -533,6 +539,7 @@ function inspectUserOp(op, policy) {
     error: '',
     move: { native, prefund, spent, allow, byRecipient },
     ercTotals,
+    matchedSelectors,
   };
 }
 
@@ -607,6 +614,9 @@ function checkRecipientTierPerOp(move, policy) {
   for (const [addr, flow] of Object.entries(move.byRecipient || {})) {
     for (const tier of tiers) {
       if (!tier.addresses.includes(addr)) continue;
+      if (tier.action === 'deny') {
+        return `policy: recipient ${addr} is denied by recipient tier "${tier.name}".`;
+      }
       if (tier.max_native_per_op_wei != null && flow.native > tier.max_native_per_op_wei) {
         return `policy: native send ${flow.native} wei to ${addr} exceeds recipient tier "${tier.name}" per-op cap ${tier.max_native_per_op_wei}.`;
       }
@@ -620,60 +630,58 @@ function checkRecipientTierPerOp(move, policy) {
   return '';
 }
 
-export function policyCheck(op, policy = loadPolicy(), opts = {}) {
-  if (!policy || policy.missing) return 'policy: no policy.json. Copy mcp/policy.example.json and set allow_recipients before signing.';
+export function policyEvaluate(op, policy = loadPolicy(), opts = {}) {
+  const deny = (reason) => ({ action: 'DENY', reason, triggers: [reason] });
+  if (!policy || policy.missing) return deny('policy: no policy.json. Copy mcp/policy.example.json and set allow_recipients before signing.');
   const allowedSet = buildAllowedSet(policy);
-  if (!allowedSet.size) return 'policy: allow_recipients is empty. Name every address this agent may pay.';
+  if (!allowedSet.size) return deny('policy: allow_recipients is empty. Name every address this agent may pay.');
   if (policy.max_native_wei == null) {
-    return 'policy: set max_native_wei. It caps ETH out, EntryPoint withdrawTo, and the UserOp prefund.';
+    return deny('policy: set max_native_wei. It caps ETH out, EntryPoint withdrawTo, and the UserOp prefund.');
   }
 
-  // Gas limits check (v2).
   if (policy.gas_limits) {
     const maxFee = bi(op.maxFeePerGas);
     const maxPrio = bi(op.maxPriorityFeePerGas);
     if (policy.gas_limits.max_fee_per_gas_wei != null && maxFee > policy.gas_limits.max_fee_per_gas_wei) {
-      return `policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${policy.gas_limits.max_fee_per_gas_wei}.`;
+      return deny(`policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${policy.gas_limits.max_fee_per_gas_wei}.`);
     }
     if (policy.gas_limits.max_priority_fee_per_gas_wei != null && maxPrio > policy.gas_limits.max_priority_fee_per_gas_wei) {
-      return `policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${policy.gas_limits.max_priority_fee_per_gas_wei}.`;
+      return deny(`policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${policy.gas_limits.max_priority_fee_per_gas_wei}.`);
     }
   }
 
   const res = inspectUserOp(op, policy);
-  if (res.error) return res.error;
-  const { move, ercTotals } = res;
+  if (res.error) return deny(res.error);
+  const { move, ercTotals, matchedSelectors } = res;
 
   if (policy.gas_limits && policy.gas_limits.max_prefund_wei != null && move.prefund > policy.gas_limits.max_prefund_wei) {
-    return `policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${policy.gas_limits.max_prefund_wei}.`;
+    return deny(`policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${policy.gas_limits.max_prefund_wei}.`);
   }
-
   if (move.native > policy.max_native_wei) {
-    return `policy: native+deposit+prefund ${move.native} wei exceeds max_native_wei ${policy.max_native_wei}.`;
+    return deny(`policy: native+deposit+prefund ${move.native} wei exceeds max_native_wei ${policy.max_native_wei}.`);
   }
   for (const [t, amt] of ercTotals) {
     if (policy.max_erc20[t] != null && amt > policy.max_erc20[t]) {
-      return `policy: token ${t} amount ${amt} exceeds max_erc20.`;
+      return deny(`policy: token ${t} amount ${amt} exceeds max_erc20.`);
     }
   }
 
-  // Single-op sanity against rolling windows.
   for (const [durKey, win] of Object.entries(policy.windows || {})) {
     if (win.max_native_wei != null && move.native > win.max_native_wei) {
-      return `policy: native+prefund ${move.native} wei exceeds ${durKey} window cap ${win.max_native_wei}.`;
+      return deny(`policy: native+prefund ${move.native} wei exceeds ${durKey} window cap ${win.max_native_wei}.`);
     }
     if (win.max_prefund_wei != null && move.prefund > win.max_prefund_wei) {
-      return `policy: prefund ${move.prefund} wei exceeds ${durKey} window prefund cap ${win.max_prefund_wei}.`;
+      return deny(`policy: prefund ${move.prefund} wei exceeds ${durKey} window prefund cap ${win.max_prefund_wei}.`);
     }
     for (const [t, amt] of ercTotals) {
       if (win.max_erc20[t] != null && amt > win.max_erc20[t]) {
-        return `policy: token ${t} amount ${amt} exceeds ${durKey} window cap ${win.max_erc20[t]}.`;
+        return deny(`policy: token ${t} amount ${amt} exceeds ${durKey} window cap ${win.max_erc20[t]}.`);
       }
     }
   }
 
   const tierErr = checkRecipientTierPerOp(move, policy);
-  if (tierErr) return tierErr;
+  if (tierErr) return deny(tierErr);
 
   if (policy.portfolio_caps && policy.portfolio_caps.max_pct_per_op != null) {
     const pErr = checkPortfolioCap(
@@ -684,9 +692,20 @@ export function policyCheck(op, policy = loadPolicy(), opts = {}) {
       'portfolio_caps.max_pct_per_op',
       policy.portfolio_caps.fail_closed,
     );
-    if (pErr) return pErr;
+    if (pErr) return deny(pErr);
   }
 
+  const triggers = evaluateApprovalTriggers(move, ercTotals, matchedSelectors, policy);
+  if (triggers.length) {
+    return { action: 'APPROVE', reason: triggers.join('; '), triggers, move };
+  }
+  return { action: 'ALLOW', reason: '', triggers: [], move };
+}
+
+export function policyCheck(op, policy = loadPolicy(), opts = {}) {
+  const ev = policyEvaluate(op, policy, opts);
+  if (ev.action === 'DENY') return ev.reason;
+  if (ev.action === 'APPROVE' && !opts.approved) return `policy: requires human approval (${ev.reason}).`;
   return '';
 }
 

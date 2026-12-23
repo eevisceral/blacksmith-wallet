@@ -1234,6 +1234,20 @@ async function sessionTool(a) {
   throw new Error('session action must be status, create, unlock, enable, or revoke.');
 }
 
+function formatPendingApproval(r) {
+  const lines = [
+    `status: pending_approval`,
+    `approval_id: ${r.approval_id}`,
+    `userOpHash: ${r.userOpHash}`,
+    `expires_at: ${new Date(Number(r.expires_at)).toISOString()}`,
+    ...(r.reason ? [`reason: ${r.reason}`] : []),
+    '',
+    `Operator review: node mcp/approve-cli.mjs inspect ${r.approval_id}`,
+    `Operator approve: node mcp/approve-cli.mjs approve ${r.approval_id}`,
+  ];
+  return lines.join('\n');
+}
+
 async function signUserOpTool(a) {
   rejectSecrets(a);
   const op = normOp(a.userOp);
@@ -1247,6 +1261,7 @@ async function signUserOpTool(a) {
       signer: a.signer,
       intent: a.intent,
     });
+    if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
     return [
       `Signed with ${signed.signer} ${who} (via signerd). The signature stays in signerd. submit_userop uses the userOpHash.`,
@@ -1258,6 +1273,7 @@ async function signUserOpTool(a) {
   }
   return withChain(chain, a, async () => {
     const signed = await signUserOp(op, { signer: a.signer, chainId: chain, intent: a.intent });
+    if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
     return [`Signed with ${signed.signer} ${who}. The signature stays in this process. submit_userop uses the userOpHash.`, '', signedOpJson(signed.op), '', `userOpHash: ${signed.userOpHash}`].join('\n');
   });
@@ -1279,6 +1295,7 @@ async function submitUserOpTool(a) {
       gasPayer: a.gas_payer,
       intent: a.intent,
     });
+    if (r.status === 'pending_approval') return formatPendingApproval(r);
     if (r.dry_run) {
       return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}${r.stateDiffSummary ? `\n${r.stateDiffSummary}` : ''}`;
     }
@@ -1294,6 +1311,7 @@ async function submitUserOpTool(a) {
       intent: a.intent,
       exclusiveRpc: s.custom,
     });
+    if (r.status === 'pending_approval') return formatPendingApproval(r);
     if (r.dry_run) {
       return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}${r.stateDiffSummary ? `\n${r.stateDiffSummary}` : ''}`;
     }

@@ -33,11 +33,18 @@ import {
   withRelayerPasswordFile,
 } from './keystore.mjs';
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
-import { loadPolicy, policyCheck, reserveSpend, sessionCovers, markDryRun, sawDryRun, getDryRunMeta } from './policy.mjs';
+import { loadPolicy, policyCheck, policyEvaluate, reserveSpend, sessionCovers, markDryRun, sawDryRun, getDryRunMeta } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
 import { encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
 import { checkEip7702Recipients, formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
 import { bindIntent, getBoundIntent, intentHashOf, normalizeIntent, sanitizeRevertReason } from './taint.mjs';
+import {
+  claimApprovalForSubmit,
+  consumeApprovalForSign,
+  enqueueApproval,
+  getApproval,
+} from './approvals.mjs';
+import { recordAuditSafe } from './audit.mjs';
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -63,6 +70,7 @@ export function rememberSigned(op, userOpHash, meta = {}) {
     op,
     signer: meta.signer || inferSigner(op),
     session: meta.session || '',
+    approvalId: meta.approvalId || '',
   });
   return op;
 }
@@ -211,15 +219,133 @@ function resolveIntentForOp(hash, rawIntent, pol) {
   return { intent: null, intentHash: '' };
 }
 
+function compactDiffForApproval(diffSim) {
+  if (!diffSim) return null;
+  return {
+    supported: Boolean(diffSim.supported),
+    summary: formatStateDiffSummary(diffSim),
+    stateDiffHash: (diffSim.diff && diffSim.diff.stateDiffHash) || '',
+    assetDeltas: (diffSim.diff && diffSim.diff.assetDeltas) || null,
+  };
+}
+
 export async function signUserOp(draft, opts = {}) {
   const op = { ...draft, signature: '0x' };
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
   const pol = loadPolicy(opts.policyOpts);
-  const denied = policyCheck(op, pol);
-  if (denied) throw new Error(denied);
+  const ev = policyEvaluate(op, pol, { balanceSnapshot: opts.balanceSnapshot });
+  recordAuditSafe({
+    event: 'POLICY_DECISION',
+    chain_id: opts.chainId,
+    account: op.sender,
+    policy_hash: pol.policyHash || '',
+    actor: opts.signer || 'auto',
+    decision: ev.action,
+    result: ev.action === 'DENY' ? 'denied' : ev.action === 'APPROVE' ? 'pending_approval' : 'ok',
+    details: { stage: 'sign', triggers: ev.triggers },
+  });
+  if (ev.action === 'DENY') {
+    recordAuditSafe({
+      event: 'SIGN_DENY',
+      chain_id: opts.chainId,
+      account: op.sender,
+      policy_hash: pol.policyHash || '',
+      actor: opts.signer || 'auto',
+      decision: 'DENY',
+      result: 'denied',
+      details: { reason: ev.reason },
+    });
+    throw new Error(ev.reason);
+  }
   const eip7702 = await checkEip7702Recipients(op, pol, { jrpcFn: opts.jrpcFn });
-  if (!eip7702.ok) throw new Error(eip7702.error);
+  if (!eip7702.ok) {
+    recordAuditSafe({
+      event: 'SIGN_DENY',
+      chain_id: opts.chainId,
+      account: op.sender,
+      policy_hash: pol.policyHash || '',
+      actor: opts.signer || 'auto',
+      decision: 'DENY',
+      result: 'denied',
+      details: { reason: eip7702.error },
+    });
+    throw new Error(eip7702.error);
+  }
+
+  const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
+  const { intent, intentHash } = resolveIntentForOp(hash, opts.intent, pol);
+  let diffSim = null;
+  let stateDiffHash = '';
+  if (opts.skipSimulation !== true) {
+    diffSim = await simulateStateDiff(op, {
+      policy: pol,
+      intent,
+      requireSimulation: pol.require_simulation,
+      jrpcFn: opts.jrpcFn,
+    });
+    recordAuditSafe({
+      event: 'SIMULATION',
+      chain_id: opts.chainId,
+      account: op.sender,
+      user_op_hash: hash,
+      policy_hash: pol.policyHash || '',
+      actor: opts.signer || 'auto',
+      decision: diffSim.ok ? 'PASS' : 'FAIL',
+      result: diffSim.ok ? 'ok' : 'failed',
+      details: {
+        stage: 'sign',
+        supported: Boolean(diffSim.supported),
+        state_diff_hash: (diffSim.diff && diffSim.diff.stateDiffHash) || '',
+        error: diffSim.ok ? '' : diffSim.error || '',
+      },
+    });
+    if (!diffSim.ok) throw new Error(diffSim.error);
+    if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
+  }
+
+  const needsApproval = ev.action === 'APPROVE';
+  let approvalId = '';
+  if (needsApproval) {
+    const existingApr = getApproval(hash, { now: opts.now });
+    if (!existingApr || existingApr.status === 'pending') {
+      const enq = enqueueApproval({
+        userOpHash: hash,
+        chainId: opts.chainId,
+        op,
+        policyHash: pol.policyHash || '',
+        triggers: ev.triggers,
+        reason: ev.reason,
+        simulationDiff: compactDiffForApproval(diffSim),
+        intent,
+        intentHash,
+        signerRequested: opts.signer || 'auto',
+        ttlSeconds: pol.approval_ttl_seconds,
+        now: opts.now,
+      });
+      return {
+        status: 'pending_approval',
+        approval_id: enq.record.approval_id,
+        userOpHash: hash,
+        expires_at: enq.record.expires_at,
+        triggers: ev.triggers,
+        reason: ev.reason,
+        intentHash,
+        stateDiffHash,
+      };
+    }
+    if (existingApr.status === 'expired') {
+      throw new Error(`Approval ${existingApr.approval_id} has expired. Rebuild a fresh UserOp.`);
+    }
+    if (existingApr.status === 'rejected') {
+      throw new Error(`Approval ${existingApr.approval_id} was rejected by an operator.`);
+    }
+    if (existingApr.status === 'consumed') {
+      throw new Error(`Approval ${existingApr.approval_id} was already consumed (replay blocked).`);
+    }
+    approvalId = existingApr.approval_id;
+  }
+
   const owner = unlockedOwner();
   let session = unlockedSession();
   if (!session && owner) {
@@ -234,26 +360,20 @@ export async function signUserOp(draft, opts = {}) {
   const sessionMiss = session ? sessionCovers(op, session) : 'no session';
   const useSession = prefer !== 'owner' && session && !sessionMiss;
   if (prefer === 'session' && sessionMiss) throw new Error('Session key cannot sign this UserOp: ' + sessionMiss);
+
   if (useSession) {
-    const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
-    const { intent, intentHash } = resolveIntentForOp(hash, opts.intent, pol);
-    let stateDiffHash = '';
-    if (opts.skipSimulation !== true) {
-      const diffSim = await simulateStateDiff(op, {
-        policy: pol,
-        intent,
-        requireSimulation: pol.require_simulation,
-        jrpcFn: opts.jrpcFn,
-      });
-      if (!diffSim.ok) throw new Error(diffSim.error);
-      if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
-    }
     const held = reserveSpend(op, hash, pol, false, {
       chainId: opts.chainId,
       session: session.address,
       balanceSnapshot: opts.balanceSnapshot,
+      approved: needsApproval,
     });
     if (held) throw new Error(held);
+    if (needsApproval) {
+      const consumed = consumeApprovalForSign(hash, { actor: `session:${session.address}`, now: opts.now });
+      if (!consumed) throw new Error(`Approval ${approvalId} is no longer valid for signing.`);
+      approvalId = consumed.approval_id;
+    }
     const sig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
     let packed = packSessionPluginSignature(session.address, sig);
     if (!session.unrestricted) {
@@ -277,8 +397,29 @@ export async function signUserOp(draft, opts = {}) {
       }
     }
     const signed = { ...op, signature: packed };
-    rememberSigned(signed, hash, { signer: 'session', session: session.address, intentHash, stateDiffHash });
-    return { op: signed, signer: 'session', session: session.address, userOpHash: hash, intentHash, stateDiffHash };
+    rememberSigned(signed, hash, { signer: 'session', session: session.address, intentHash, stateDiffHash, approvalId });
+    recordAuditSafe({
+      event: 'SIGN_ALLOW',
+      chain_id: opts.chainId,
+      account: op.sender,
+      user_op_hash: hash,
+      approval_id: approvalId,
+      policy_hash: pol.policyHash || '',
+      actor: `session:${session.address}`,
+      decision: needsApproval ? 'APPROVED' : 'ALLOW',
+      result: 'ok',
+      details: { signer: 'session', intent_hash: intentHash, state_diff_hash: stateDiffHash },
+    });
+    return {
+      status: 'signed',
+      op: signed,
+      signer: 'session',
+      session: session.address,
+      userOpHash: hash,
+      intentHash,
+      stateDiffHash,
+      ...(approvalId ? { approval_id: approvalId } : {}),
+    };
   }
   if (!owner) {
     throw new Error(
@@ -287,29 +428,43 @@ export async function signUserOp(draft, opts = {}) {
         : 'Unlock the owner keystore (or a covering session key) before sign_userop.',
     );
   }
-  const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
-  const { intent, intentHash } = resolveIntentForOp(hash, opts.intent, pol);
-  let stateDiffHash = '';
-  if (opts.skipSimulation !== true) {
-    const diffSim = await simulateStateDiff(op, {
-      policy: pol,
-      intent,
-      requireSimulation: pol.require_simulation,
-      jrpcFn: opts.jrpcFn,
-    });
-    if (!diffSim.ok) throw new Error(diffSim.error);
-    if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
-  }
   const held = reserveSpend(op, hash, pol, false, {
     chainId: opts.chainId,
     balanceSnapshot: opts.balanceSnapshot,
+    approved: needsApproval,
   });
   if (held) throw new Error(held);
   requireUnlockedOwner();
+  if (needsApproval) {
+    const consumed = consumeApprovalForSign(hash, { actor: `owner:${owner.address}`, now: opts.now });
+    if (!consumed) throw new Error(`Approval ${approvalId} is no longer valid for signing.`);
+    approvalId = consumed.approval_id;
+  }
   const sig = withPasswordFile((pw) => castSign(keystorePath(), pw, hash, { personal: true }));
   const signed = { ...op, signature: packSudoSignature(sig) };
-  rememberSigned(signed, hash, { signer: 'owner', intentHash, stateDiffHash });
-  return { op: signed, signer: 'owner', owner: owner.address, userOpHash: hash, intentHash, stateDiffHash };
+  rememberSigned(signed, hash, { signer: 'owner', intentHash, stateDiffHash, approvalId });
+  recordAuditSafe({
+    event: 'SIGN_ALLOW',
+    chain_id: opts.chainId,
+    account: op.sender,
+    user_op_hash: hash,
+    approval_id: approvalId,
+    policy_hash: pol.policyHash || '',
+    actor: `owner:${owner.address}`,
+    decision: needsApproval ? 'APPROVED' : 'ALLOW',
+    result: 'ok',
+    details: { signer: 'owner', intent_hash: intentHash, state_diff_hash: stateDiffHash },
+  });
+  return {
+    status: 'signed',
+    op: signed,
+    signer: 'owner',
+    owner: owner.address,
+    userOpHash: hash,
+    intentHash,
+    stateDiffHash,
+    ...(approvalId ? { approval_id: approvalId } : {}),
+  };
 }
 
 export function buildEnableData(session, nonce) {
@@ -466,23 +621,50 @@ export async function submitUserOp(
   try {
     let diffSim = null;
     let resolvedIntentHash = '';
+    let livePol = null;
+    let liveNeedsApproval = false;
+    let liveApprovalId = '';
     if (isLive) {
-      const pol = loadPolicy(policyOpts);
-      const p = policyCheck(op, pol);
-      if (p) throw new Error(p);
-      const eip7702 = await checkEip7702Recipients(op, pol, { jrpcFn });
+      livePol = loadPolicy(policyOpts);
+      const ev = policyEvaluate(op, livePol);
+      recordAuditSafe({
+        event: 'POLICY_DECISION',
+        chain_id: chain,
+        account: op.sender,
+        user_op_hash: hash,
+        policy_hash: livePol.policyHash || '',
+        actor: `${payer.role}:${from}`,
+        decision: ev.action,
+        result: ev.action === 'DENY' ? 'denied' : ev.action === 'APPROVE' ? 'pending_approval' : 'ok',
+        details: { stage: 'submit', triggers: ev.triggers },
+      });
+      if (ev.action === 'DENY') {
+        recordAuditSafe({
+          event: 'SUBMIT_DENY',
+          chain_id: chain,
+          account: op.sender,
+          user_op_hash: hash,
+          policy_hash: livePol.policyHash || '',
+          actor: `${payer.role}:${from}`,
+          decision: 'DENY',
+          result: 'denied',
+          details: { reason: ev.reason },
+        });
+        throw new Error(ev.reason);
+      }
+      const eip7702 = await checkEip7702Recipients(op, livePol, { jrpcFn });
       if (!eip7702.ok) throw new Error(eip7702.error);
-      const { intent, intentHash } = resolveIntentForOp(hash, rawIntent, pol);
+      const { intent, intentHash } = resolveIntentForOp(hash, rawIntent, livePol);
       resolvedIntentHash = intentHash;
       const dryMeta = getDryRunMeta(hash);
-      if (pol.require_dry_run_first && !dryMeta) {
+      if (livePol.require_dry_run_first && !dryMeta) {
         throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
       }
       if (!skipSimulation) {
         diffSim = await simulateStateDiff(op, {
-          policy: pol,
+          policy: livePol,
           intent,
-          requireSimulation: pol.require_simulation,
+          requireSimulation: livePol.require_simulation,
           jrpcFn,
         });
         if (!diffSim.ok) throw new Error('Live submit blocked: ' + diffSim.error);
@@ -492,7 +674,43 @@ export async function submitUserOp(
           );
         }
       }
-      const held = reserveSpend(op, hash, pol, false, spendCtx);
+      if (ev.action === 'APPROVE') {
+        liveNeedsApproval = true;
+        const existingApr = getApproval(hash);
+        if (!existingApr || existingApr.status === 'pending') {
+          const enq = enqueueApproval({
+            userOpHash: hash,
+            chainId: chain,
+            op,
+            policyHash: livePol.policyHash || '',
+            triggers: ev.triggers,
+            reason: ev.reason,
+            simulationDiff: compactDiffForApproval(diffSim),
+            intent,
+            intentHash: resolvedIntentHash,
+            ttlSeconds: livePol.approval_ttl_seconds,
+          });
+          return {
+            status: 'pending_approval',
+            approval_id: enq.record.approval_id,
+            userOpHash: hash,
+            expires_at: enq.record.expires_at,
+            triggers: ev.triggers,
+            reason: ev.reason,
+          };
+        }
+        if (existingApr.status === 'expired') {
+          throw new Error(`Approval ${existingApr.approval_id} has expired. Rebuild a fresh UserOp.`);
+        }
+        if (existingApr.status === 'rejected') {
+          throw new Error(`Approval ${existingApr.approval_id} was rejected by an operator.`);
+        }
+        if (existingApr.submitted_at) {
+          throw new Error(`Approval ${existingApr.approval_id} was already used for a live submission (replay blocked).`);
+        }
+        liveApprovalId = existingApr.approval_id;
+      }
+      const held = reserveSpend(op, hash, livePol, false, { ...spendCtx, approved: liveNeedsApproval });
       if (held) throw new Error(held);
     }
     const sim = await simulateHandleOps(op, from);
@@ -517,6 +735,16 @@ export async function submitUserOp(
         });
       }
       if (diffSim && diffSim.supported && !diffSim.ok) {
+        recordAuditSafe({
+          event: 'SUBMIT_DRY_RUN',
+          chain_id: chain,
+          account: op.sender,
+          user_op_hash: hash,
+          actor: `${payer.role}:${from}`,
+          decision: 'FAIL',
+          result: 'failed',
+          details: { simulation: diffSim.error },
+        });
         return {
           dry_run: true,
           userOpHash: hash,
@@ -532,6 +760,19 @@ export async function submitUserOp(
           intentHash: resolvedIntentHash,
         });
       }
+      recordAuditSafe({
+        event: 'SUBMIT_DRY_RUN',
+        chain_id: chain,
+        account: op.sender,
+        user_op_hash: hash,
+        actor: `${payer.role}:${from}`,
+        decision: sim.ok ? 'PASS' : 'FAIL',
+        result: sim.ok ? 'ok' : 'reverted',
+        details: {
+          simulation: sim.text,
+          state_diff_hash: (diffSim && diffSim.diff && diffSim.diff.stateDiffHash) || '',
+        },
+      });
       return {
         dry_run: true,
         userOpHash: hash,
@@ -576,10 +817,37 @@ export async function submitUserOp(
       requireUnlockedOwner();
       raw = withPasswordFile((pw) => castMktx(keystorePath(), pw, txArgs));
     }
-    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true, spendCtx);
+    const localTxHash = keccak256(raw);
+    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true, { ...spendCtx, approved: liveNeedsApproval });
     if (booked) throw new Error('Live submit blocked: ' + booked);
+    if (liveNeedsApproval) {
+      const claimedApr = claimApprovalForSubmit(hash, { actor: `${payer.role}:${from}`, txHash: localTxHash });
+      if (!claimedApr) throw new Error(`Live submit blocked: approval ${liveApprovalId} is not valid.`);
+      liveApprovalId = claimedApr.approval_id;
+    }
     const txHash = await jrpc(getRpcUrl(), 'eth_sendRawTransaction', [raw]);
-    return { live: true, userOpHash: hash, txHash, tx: keccak256(raw), gasPayer: payer.role, from };
+    recordAuditSafe({
+      event: 'SUBMIT_LIVE',
+      chain_id: chain,
+      account: op.sender,
+      user_op_hash: hash,
+      approval_id: liveApprovalId || (storedMeta && storedMeta.approvalId) || '',
+      tx_hash: txHash,
+      policy_hash: (livePol && livePol.policyHash) || '',
+      actor: `${payer.role}:${from}`,
+      decision: liveNeedsApproval ? 'APPROVED' : 'ALLOW',
+      result: 'ok',
+      details: { gas_payer: payer.role, from },
+    });
+    return {
+      live: true,
+      userOpHash: hash,
+      txHash,
+      tx: localTxHash,
+      gasPayer: payer.role,
+      from,
+      ...(liveApprovalId ? { approval_id: liveApprovalId } : {}),
+    };
   } finally {
     if (releaseLive) releaseLive();
   }
