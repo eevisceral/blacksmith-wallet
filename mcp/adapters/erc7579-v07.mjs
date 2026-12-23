@@ -2,6 +2,12 @@ import { ZERO_ADDR, encodeBalanceOf, hasCode, isAddress, requiredPrefund } from 
 import { getRpcUrl, jrpc } from '../../onchain-ui/rpc.mjs';
 import { word } from '../../onchain-ui/util.mjs';
 import { keccak256 } from '../eth-crypto.mjs';
+import {
+  compilePolicyToSessionPerms,
+  encodeBatchProof,
+  encodePermissionProof,
+  sessionMerkle,
+} from '../session-merkle.mjs';
 
 export const ENTRY_POINT_V07 = '0x0000000071727De22E5E9d8BAf0edAc6f37da032';
 export const KERNEL_V3_FACTORY = '0x2577507b78c2008Ff367261CB6285d44ba5eF2E9';
@@ -49,6 +55,23 @@ export const INITIATE_RECOVERY_SEL = selectorOf('initiateRecovery(address,uint25
 export const APPROVE_RECOVERY_SEL = selectorOf('approveRecovery(bytes32)');
 export const EXECUTE_RECOVERY_SEL = selectorOf('executeRecovery(bytes32)');
 export const CANCEL_RECOVERY_SEL = selectorOf('cancelRecovery(bytes32)');
+
+// Blacksmith V2 SpendHook (src/v2/BlacksmithSpendHook.sol)
+export const SET_SPEND_LIMIT_SEL = selectorOf('setSpendLimit(address,uint128,uint64)');
+export const REMOVE_SPEND_LIMIT_SEL = selectorOf('removeSpendLimit(address)');
+export const SET_RECIPIENT_ALLOWED_SEL = selectorOf('setRecipientAllowed(address,bool)');
+export const SET_RECIPIENT_ALLOWLIST_ENABLED_SEL = selectorOf('setRecipientAllowlistEnabled(bool)');
+export const SET_TARGET_SELECTOR_ALLOWED_SEL = selectorOf('setTargetSelectorAllowed(address,bytes4,bool)');
+export const SET_TARGET_SELECTOR_ALLOWLIST_ENABLED_SEL = selectorOf('setTargetSelectorAllowlistEnabled(bool)');
+export const SET_HOOK_PAUSED_SEL = selectorOf('setPaused(bool)');
+export const REMAINING_BUDGET_SEL = selectorOf('remainingBudget(address,address)');
+
+// Blacksmith V2 SessionValidator (src/v2/BlacksmithSessionValidator.sol)
+export const ENABLE_SESSION_SEL = selectorOf('enableSession(address,bytes32,uint48,uint48)');
+export const DISABLE_SESSION_SEL = selectorOf('disableSession(address)');
+export const BUMP_EPOCH_SEL = selectorOf('bumpEpoch()');
+export const ACCOUNT_EPOCH_SEL = selectorOf('accountEpoch(address)');
+export const IS_SESSION_ACTIVE_SEL = selectorOf('isSessionActive(address,address)');
 
 function strip(h) {
   return String(h || '')
@@ -106,6 +129,16 @@ function u128(n, label) {
 
 function addrWord(a) {
   return strip(a).padStart(64, '0');
+}
+
+function boolWord(v) {
+  return u256(v ? 1n : 0n);
+}
+
+function bytes4Word(sel, label = 'selector') {
+  const s = strip(needHex(sel, label));
+  if (s.length !== 8) throw new Error(`${label} must be 4 bytes (0x + 8 hex).`);
+  return s.padEnd(64, '0');
 }
 
 function encodeBytes(hex) {
@@ -615,6 +648,99 @@ export function encodeUninstallSpendLimitHook({ hook, deInitData = '0x' }) {
   return encodeUninstallModule(ERC7579_MODULE_TYPE.HOOK, hook, deInitData);
 }
 
+export function encodeSetSpendLimit({ token = ZERO_ADDR, limitWei, windowSeconds }) {
+  const tok = needAddress(token, 'token');
+  const limit = toBigIntField(limitWei, 'limitWei', MAX_U128);
+  if (limit <= 0n) throw new Error('limitWei must be greater than zero.');
+  const win = toBigIntField(windowSeconds, 'windowSeconds', MAX_U64);
+  if (win <= 0n) throw new Error('windowSeconds must be greater than zero.');
+  return '0x' + SET_SPEND_LIMIT_SEL + addrWord(tok) + u256(limit) + u256(win);
+}
+
+export function encodeRemoveSpendLimit({ token = ZERO_ADDR } = {}) {
+  return '0x' + REMOVE_SPEND_LIMIT_SEL + addrWord(needAddress(token, 'token'));
+}
+
+export function encodeSetRecipientAllowed({ recipient, allowed = true }) {
+  return '0x' + SET_RECIPIENT_ALLOWED_SEL + addrWord(needNonZeroAddress(recipient, 'recipient')) + boolWord(allowed);
+}
+
+export function encodeSetRecipientAllowlistEnabled({ enabled }) {
+  return '0x' + SET_RECIPIENT_ALLOWLIST_ENABLED_SEL + boolWord(enabled);
+}
+
+export function encodeSetTargetSelectorAllowed({ target, selector, allowed = true }) {
+  const t = needNonZeroAddress(target, 'target');
+  const s = bytes4Word(selector, 'selector');
+  return '0x' + SET_TARGET_SELECTOR_ALLOWED_SEL + addrWord(t) + s + boolWord(allowed);
+}
+
+export function encodeSetTargetSelectorAllowlistEnabled({ enabled }) {
+  return '0x' + SET_TARGET_SELECTOR_ALLOWLIST_ENABLED_SEL + boolWord(enabled);
+}
+
+export function encodeSetHookPaused({ paused }) {
+  return '0x' + SET_HOOK_PAUSED_SEL + boolWord(paused);
+}
+
+export function encodeRemainingBudget({ account, token = ZERO_ADDR }) {
+  return '0x' + REMAINING_BUDGET_SEL + addrWord(needNonZeroAddress(account, 'account')) + addrWord(needAddress(token, 'token'));
+}
+
+/**
+ * Build an ERC-7579 execute/executeBatch call targeting `BlacksmithSpendHook` to configure
+ * rolling-window limits, recipient allowlists, (target, selector) bounds, and pause state.
+ */
+export function encodeHookConfigBatch({
+  hook,
+  limits = [],
+  removeLimits = [],
+  recipients = [],
+  recipientAllowlistEnabled,
+  targetSelectors = [],
+  targetSelectorAllowlistEnabled,
+  paused,
+  wrapExecute = true,
+}) {
+  const hookAddr = needNonZeroAddress(hook, 'hook');
+  const calls = [];
+  for (const item of limits) {
+    calls.push({ to: hookAddr, value: 0n, data: encodeSetSpendLimit(item) });
+  }
+  for (const tok of removeLimits) {
+    calls.push({ to: hookAddr, value: 0n, data: encodeRemoveSpendLimit({ token: tok }) });
+  }
+  for (const item of recipients) {
+    const rec = typeof item === 'string' ? { recipient: item, allowed: true } : item;
+    calls.push({ to: hookAddr, value: 0n, data: encodeSetRecipientAllowed(rec) });
+  }
+  if (recipientAllowlistEnabled !== undefined) {
+    calls.push({
+      to: hookAddr,
+      value: 0n,
+      data: encodeSetRecipientAllowlistEnabled({ enabled: Boolean(recipientAllowlistEnabled) }),
+    });
+  }
+  for (const item of targetSelectors) {
+    calls.push({ to: hookAddr, value: 0n, data: encodeSetTargetSelectorAllowed(item) });
+  }
+  if (targetSelectorAllowlistEnabled !== undefined) {
+    calls.push({
+      to: hookAddr,
+      value: 0n,
+      data: encodeSetTargetSelectorAllowlistEnabled({ enabled: Boolean(targetSelectorAllowlistEnabled) }),
+    });
+  }
+  if (paused !== undefined) {
+    calls.push({ to: hookAddr, value: 0n, data: encodeSetHookPaused({ paused: Boolean(paused) }) });
+  }
+  if (!calls.length) throw new Error('encodeHookConfigBatch requires at least one configuration action.');
+  if (!wrapExecute) return calls;
+  return calls.length === 1
+    ? encodeExecute(calls[0].to, 0n, calls[0].data)
+    : encodeExecuteBatch(calls);
+}
+
 /**
  * Timelocked guardian social recovery Validator (ERC-7579 moduleTypeId = 1).
  * initData = abi.encode(address[] guardians, uint256 threshold, uint64 timelockSeconds)
@@ -705,6 +831,237 @@ export function encodeSessionDisable({ validator, sessionKey, deInitData }) {
   return encodeUninstallModule(ERC7579_MODULE_TYPE.VALIDATOR, valAddr, payload);
 }
 
+/** Direct call to BlacksmithSessionValidator.enableSession (when validator is already installed). */
+export function encodeEnableSession({
+  sessionKey,
+  merkleRoot = '0x' + '00'.repeat(32),
+  validAfter = 0,
+  validUntil = 0xfffffffffffe,
+  validator,
+  wrapExecute = false,
+}) {
+  const sk = needNonZeroAddress(sessionKey, 'sessionKey');
+  const root = needBytes32(merkleRoot, 'merkleRoot');
+  const va = toBigIntField(validAfter, 'validAfter', MAX_U48);
+  const vu = toBigIntField(validUntil, 'validUntil', MAX_U48);
+  if (vu !== 0n && vu <= va) throw new Error('validUntil must be greater than validAfter.');
+  const raw = '0x' + ENABLE_SESSION_SEL + addrWord(sk) + strip(root) + u256(va) + u256(vu);
+  if (wrapExecute) {
+    return encodeExecute(needNonZeroAddress(validator, 'validator'), 0n, raw);
+  }
+  return raw;
+}
+
+/** Direct call to BlacksmithSessionValidator.disableSession (revokes one key without uninstalling). */
+export function encodeDisableSession({ sessionKey, validator, wrapExecute = false }) {
+  const raw = '0x' + DISABLE_SESSION_SEL + addrWord(needNonZeroAddress(sessionKey, 'sessionKey'));
+  if (wrapExecute) {
+    return encodeExecute(needNonZeroAddress(validator, 'validator'), 0n, raw);
+  }
+  return raw;
+}
+
+/** O(1) bulk revocation call to BlacksmithSessionValidator.bumpEpoch(). */
+export function encodeBumpEpoch({ validator, wrapExecute = true } = {}) {
+  const raw = '0x' + BUMP_EPOCH_SEL;
+  if (wrapExecute) {
+    return encodeExecute(needNonZeroAddress(validator, 'validator'), 0n, raw);
+  }
+  return raw;
+}
+
+export function encodeAccountEpoch({ account }) {
+  return '0x' + ACCOUNT_EPOCH_SEL + addrWord(needNonZeroAddress(account, 'account'));
+}
+
+export function encodeIsSessionActive({ account, sessionKey }) {
+  return (
+    '0x' +
+    IS_SESSION_ACTIVE_SEL +
+    addrWord(needNonZeroAddress(account, 'account')) +
+    addrWord(needNonZeroAddress(sessionKey, 'sessionKey'))
+  );
+}
+
+/**
+ * Encode `userOp.signature` for `BlacksmithSessionValidator.validateUserOp`:
+ *   sessionKey (20 bytes) || ecdsaSig (65 bytes) || optional Merkle proof tail.
+ */
+export function encodeSessionSignature({ sessionKey, ecdsaSig, permission, proof, permissions, proofs }) {
+  const sk = strip(needNonZeroAddress(sessionKey, 'sessionKey'));
+  const sig = strip(needHex(ecdsaSig, 'ecdsaSig'));
+  if (sig.length !== 130) {
+    throw new Error('ecdsaSig must be 65 bytes (0x + 130 hex).');
+  }
+  if (permissions !== undefined) {
+    if (!Array.isArray(permissions) || !permissions.length) {
+      throw new Error('permissions must be a non-empty array for batch proof.');
+    }
+    const tail = strip(encodeBatchProof(permissions, proofs || permissions.map(() => [])));
+    return '0x' + sk + sig + tail;
+  }
+  if (permission !== undefined) {
+    const tail = strip(encodePermissionProof(permission, proof || []));
+    return '0x' + sk + sig + tail;
+  }
+  return '0x' + sk + sig;
+}
+
+function parseWindowSeconds(label) {
+  const s = String(label || '').trim().toLowerCase();
+  const m = s.match(/^(\d+)\s*([smhd])$/);
+  if (!m) return null;
+  const n = BigInt(m[1]);
+  const mult = m[2] === 's' ? 1n : m[2] === 'm' ? 60n : m[2] === 'h' ? 3600n : 86400n;
+  return n * mult;
+}
+
+/**
+ * Compile Policy Engine v2 rules into on-chain ERC-7579 `BlacksmithSpendHook` and
+ * `BlacksmithSessionValidator` installation/config calldata, reporting dual-enforcement coverage.
+ */
+export function compilePolicyToErc7579Config(
+  policy,
+  { hook, validator, sessionKey, validAfter = 0, validUntil = 0xfffffffffffe, defaultWindowSeconds = 86400 } = {},
+) {
+  const onchainEnforced = [];
+  const localOnly = [];
+  const limits = [];
+
+  // 1. Derive rolling-window limits from policy.windows (smallest window per asset) or per-op caps.
+  const windows = (policy && policy.windows) || {};
+  let nativeLimit = null;
+  let nativeWinSec = BigInt(defaultWindowSeconds);
+  const erc20Limits = new Map();
+
+  for (const [winKey, winSpec] of Object.entries(windows)) {
+    const sec = parseWindowSeconds(winKey);
+    if (!sec || !winSpec || typeof winSpec !== 'object') continue;
+    if (winSpec.max_native_wei != null) {
+      const cap = BigInt(winSpec.max_native_wei);
+      if (cap > 0n && (nativeLimit === null || cap < nativeLimit)) {
+        nativeLimit = cap;
+        nativeWinSec = sec;
+      }
+    }
+    const erc = winSpec.max_erc20 || {};
+    for (const [tok, val] of Object.entries(erc)) {
+      const tLow = tok.toLowerCase();
+      const cap = BigInt(val);
+      if (cap <= 0n) continue;
+      const prev = erc20Limits.get(tLow);
+      if (!prev || cap < prev.limitWei) {
+        erc20Limits.set(tLow, { token: tLow, limitWei: cap, windowSeconds: sec });
+      }
+    }
+  }
+
+  if (nativeLimit === null && policy && policy.max_native_wei != null && BigInt(policy.max_native_wei) > 0n) {
+    nativeLimit = BigInt(policy.max_native_wei);
+  }
+  if (nativeLimit !== null) {
+    limits.push({ token: ZERO_ADDR, limitWei: nativeLimit, windowSeconds: nativeWinSec });
+    onchainEnforced.push(`native rolling spend limit (${nativeLimit} wei / ${nativeWinSec}s)`);
+  }
+
+  const maxErc = (policy && policy.max_erc20) || {};
+  for (const [tok, val] of Object.entries(maxErc)) {
+    const tLow = tok.toLowerCase();
+    if (!erc20Limits.has(tLow) && BigInt(val) > 0n) {
+      erc20Limits.set(tLow, { token: tLow, limitWei: BigInt(val), windowSeconds: BigInt(defaultWindowSeconds) });
+    }
+  }
+  for (const entry of erc20Limits.values()) {
+    limits.push(entry);
+    onchainEnforced.push(`ERC-20 ${entry.token} rolling spend limit (${entry.limitWei} / ${entry.windowSeconds}s)`);
+  }
+
+  const allowedRecipients = Array.isArray(policy && policy.allow_recipients)
+    ? [...new Set(policy.allow_recipients.map((a) => needNonZeroAddress(a, 'allow_recipients').toLowerCase()))]
+    : [];
+  if (allowedRecipients.length > 0) {
+    onchainEnforced.push(`recipient allowlist (${allowedRecipients.length} addresses)`);
+  }
+
+  // 2. Compile target+selector bounds and Merkle Permission tree.
+  const compiled = compilePolicyToSessionPerms(policy || {}, { validAfter });
+  const targetSelectors = [];
+  const seenTS = new Set();
+  for (const p of compiled.permissions) {
+    const k = `${p.target}:${p.sig}`;
+    if (!seenTS.has(k)) {
+      seenTS.add(k);
+      targetSelectors.push({ target: p.target, selector: p.sig, allowed: true });
+    }
+  }
+  if (targetSelectors.length > 0) {
+    onchainEnforced.push(`(target, selector) bounds (${targetSelectors.length} pairs)`);
+  }
+
+  let merkleRoot = '0x' + '00'.repeat(32);
+  let proofs = [];
+  if (compiled.permissions.length > 0) {
+    const tree = sessionMerkle({ permissions: compiled.permissions });
+    merkleRoot = tree.root;
+    proofs = tree.proofs;
+    onchainEnforced.push(`Merkle Permission tree (${compiled.permissions.length} leaves)`);
+  }
+
+  if (policy && policy.portfolio_caps) {
+    localOnly.push('portfolio_caps (enforced locally by signerd/policy.mjs)');
+  }
+  if (policy && policy.gas_limits) {
+    localOnly.push('gas_limits (enforced locally by signerd/policy.mjs)');
+  }
+
+  let hookInstallCallData = null;
+  let hookConfigCallData = null;
+  if (hook && limits.length > 0) {
+    const primary = limits[0];
+    hookInstallCallData = encodeInstallSpendLimitHook({
+      hook,
+      token: primary.token,
+      limitWei: primary.limitWei,
+      windowSeconds: primary.windowSeconds,
+      allowedRecipients,
+    });
+    const extraLimits = limits.slice(1);
+    if (extraLimits.length > 0 || targetSelectors.length > 0) {
+      hookConfigCallData = encodeHookConfigBatch({
+        hook,
+        limits: extraLimits,
+        targetSelectors,
+        targetSelectorAllowlistEnabled: targetSelectors.length > 0 ? true : undefined,
+      });
+    }
+  }
+
+  let validatorInstallCallData = null;
+  if (validator && sessionKey) {
+    validatorInstallCallData = encodeSessionEnable({
+      validator,
+      sessionKey,
+      merkleRoot,
+      validAfter,
+      validUntil,
+    });
+  }
+
+  return {
+    hookInstallCallData,
+    hookConfigCallData,
+    validatorInstallCallData,
+    merkleRoot,
+    permissions: compiled.permissions,
+    proofs,
+    limits,
+    allowedRecipients,
+    targetSelectors,
+    onchainEnforced,
+    localOnly,
+  };
+}
+
 export async function resolveAccount(accountOrOwner, opts = {}) {
   const url = opts.rpcUrl || getRpcUrl();
   if (!url) throw new Error('No RPC URL.');
@@ -766,6 +1123,22 @@ export const erc7579V07Adapter = Object.freeze({
   encodeIsModuleInstalled,
   encodeInstallSpendLimitHook,
   encodeUninstallSpendLimitHook,
+  encodeSetSpendLimit,
+  encodeRemoveSpendLimit,
+  encodeSetRecipientAllowed,
+  encodeSetRecipientAllowlistEnabled,
+  encodeSetTargetSelectorAllowed,
+  encodeSetTargetSelectorAllowlistEnabled,
+  encodeSetHookPaused,
+  encodeRemainingBudget,
+  encodeHookConfigBatch,
+  encodeEnableSession,
+  encodeDisableSession,
+  encodeBumpEpoch,
+  encodeAccountEpoch,
+  encodeIsSessionActive,
+  encodeSessionSignature,
+  compilePolicyToErc7579Config,
   encodeInstallGuardianRecovery,
   encodeUninstallGuardianRecovery,
   encodeInitiateRecovery,
