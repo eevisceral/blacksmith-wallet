@@ -157,24 +157,24 @@ export function merkle(leaves) {
   if (leaves.length === 1) return { root: leaves[0], proofs: [[]] };
   let level = leaves.slice();
   const proof = leaves.map(() => []);
-  let idx = leaves.map((_, i) => i);
+  let groups = leaves.map((_, i) => [i]);
   while (level.length > 1) {
     const next = [];
-    const nextIdx = [];
+    const nextGroups = [];
     for (let i = 0; i < level.length; i += 2) {
       if (i + 1 === level.length) {
         next.push(level[i]);
-        nextIdx.push(idx[i]);
+        nextGroups.push(groups[i]);
         continue;
       }
       const parent = pair(level[i], level[i + 1]);
-      proof[idx[i]].push(level[i + 1]);
-      proof[idx[i + 1]].push(level[i]);
+      for (const leafIdx of groups[i]) proof[leafIdx].push(level[i + 1]);
+      for (const leafIdx of groups[i + 1]) proof[leafIdx].push(level[i]);
       next.push(parent);
-      nextIdx.push(idx[i]);
+      nextGroups.push([...groups[i], ...groups[i + 1]]);
     }
     level = next;
-    idx = nextIdx;
+    groups = nextGroups;
   }
   return { root: level[0], proofs: proof };
 }

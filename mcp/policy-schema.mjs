@@ -515,11 +515,24 @@ function minBigInt(a, b) {
   return a <= b ? a : b;
 }
 
-function tightenErc20Map(parent, sub) {
-  if (!sub) return { ...(parent || {}) };
+function tightenTopErc20Map(parent, sub) {
+  const p = parent || {};
+  if (!sub) return { ...p };
   const out = {};
   for (const [tok, cap] of Object.entries(sub)) {
-    out[tok] = parent && parent[tok] != null ? minBigInt(parent[tok], cap) : cap;
+    if (p[tok] != null) {
+      out[tok] = minBigInt(p[tok], cap);
+    }
+  }
+  return out;
+}
+
+function tightenWindowErc20Map(parent, sub) {
+  const p = parent || {};
+  if (!sub) return { ...p };
+  const out = { ...p };
+  for (const [tok, cap] of Object.entries(sub)) {
+    out[tok] = p[tok] != null ? minBigInt(p[tok], cap) : cap;
   }
   return out;
 }
@@ -537,7 +550,7 @@ function tightenWindows(parentWin, subWin) {
         seconds: spec.seconds,
         max_native_wei: minBigInt(p.max_native_wei, spec.max_native_wei),
         max_prefund_wei: minBigInt(p.max_prefund_wei, spec.max_prefund_wei),
-        max_erc20: tightenErc20Map(p.max_erc20, spec.max_erc20),
+        max_erc20: tightenWindowErc20Map(p.max_erc20, spec.max_erc20),
       };
     }
   }
@@ -557,6 +570,71 @@ function tightenGasLimits(parentGas, subGas) {
   };
 }
 
+const ACTION_SEVERITY = { allow: 0, approve: 1, deny: 2 };
+
+function stricterAction(a, b) {
+  return (ACTION_SEVERITY[a] ?? 0) >= (ACTION_SEVERITY[b] ?? 0) ? a : b;
+}
+
+function tightenApprovalThreshold(parent, sub) {
+  if (!sub) return parent || null;
+  if (!parent) return sub;
+  return {
+    native_wei: minBigInt(parent.native_wei, sub.native_wei),
+    prefund_wei: minBigInt(parent.prefund_wei, sub.prefund_wei),
+    erc20: tightenWindowErc20Map(parent.erc20, sub.erc20),
+  };
+}
+
+function parentAllowedAddresses(policy) {
+  const s = new Set((policy.allow_recipients || []).map((a) => String(a).toLowerCase()));
+  for (const tier of policy.recipient_tiers || []) {
+    for (const a of tier.addresses || []) s.add(String(a).toLowerCase());
+  }
+  for (const c of Object.keys(policy.contracts || {})) s.add(c.toLowerCase());
+  return s;
+}
+
+function tightenContracts(parentContracts, subContracts, parentAllowed) {
+  const pMap = parentContracts || {};
+  if (!subContracts) return { ...pMap };
+  const out = {};
+  for (const [addr, pSpec] of Object.entries(pMap)) {
+    const sSpec = subContracts[addr];
+    const selectors = {};
+    for (const [sel, pRule] of Object.entries(pSpec.selectors || {})) {
+      const sRule = sSpec && sSpec.selectors && sSpec.selectors[sel];
+      if (!sRule) {
+        selectors[sel] = pRule;
+      } else {
+        selectors[sel] = {
+          action: stricterAction(pRule.action, sRule.action),
+          max_value_wei: minBigInt(pRule.max_value_wei, sRule.max_value_wei),
+          args: [...(pRule.args || []), ...(sRule.args || [])],
+          execution_rule: sRule.execution_rule || pRule.execution_rule,
+        };
+      }
+    }
+    if (sSpec) {
+      for (const [sel, sRule] of Object.entries(sSpec.selectors || {})) {
+        if (!selectors[sel] && sRule.action === 'deny') {
+          selectors[sel] = sRule;
+        }
+      }
+    }
+    out[addr] = { selectors };
+  }
+  for (const [addr, sSpec] of Object.entries(subContracts)) {
+    if (out[addr] || !parentAllowed.has(addr)) continue;
+    const selectors = {};
+    for (const [sel, sRule] of Object.entries(sSpec.selectors || {})) {
+      if (sRule.action === 'deny') selectors[sel] = sRule;
+    }
+    if (Object.keys(selectors).length > 0) out[addr] = { selectors };
+  }
+  return out;
+}
+
 /**
  * Resolve the effective policy for an agent namespace.
  * Sub-policies can only tighten parent treasury ceilings (never relax them).
@@ -572,28 +650,30 @@ export function resolveNamespacePolicy(policy, rawNamespace) {
   const sub = map[ns];
   if (!sub) return { ...policy, activeNamespace: ns };
 
+  const parentAllowed = parentAllowedAddresses(policy);
   let allowRecipients = policy.allow_recipients || [];
   if (sub.allow_recipients) {
-    if (allowRecipients.length > 0) {
-      const parentSet = new Set(allowRecipients);
-      allowRecipients = sub.allow_recipients.filter((a) => parentSet.has(a));
-    } else {
-      allowRecipients = sub.allow_recipients;
-    }
+    allowRecipients = sub.allow_recipients.filter((a) => parentAllowed.has(a));
   }
+  const subTiers = (sub.recipient_tiers || [])
+    .map((tier) => ({ ...tier, addresses: tier.addresses.filter((a) => parentAllowed.has(a)) }))
+    .filter((tier) => tier.addresses.length > 0);
+  const recipientTiers = sub.recipient_tiers
+    ? [...(policy.recipient_tiers || []), ...subTiers]
+    : policy.recipient_tiers;
 
   return {
     ...policy,
     activeNamespace: ns,
-    max_native_wei: minBigInt(policy.max_native_wei, sub.max_native_wei),
-    max_erc20: tightenErc20Map(policy.max_erc20, sub.max_erc20),
+    max_native_wei: policy.max_native_wei == null ? null : minBigInt(policy.max_native_wei, sub.max_native_wei),
+    max_erc20: tightenTopErc20Map(policy.max_erc20, sub.max_erc20),
     allow_recipients: allowRecipients,
     windows: tightenWindows(policy.windows, sub.windows),
     rate_limits: sub.rate_limits || policy.rate_limits,
-    contracts: sub.contracts || policy.contracts,
-    recipient_tiers: sub.recipient_tiers || policy.recipient_tiers,
+    contracts: tightenContracts(policy.contracts, sub.contracts, parentAllowed),
+    recipient_tiers: recipientTiers,
     gas_limits: tightenGasLimits(policy.gas_limits, sub.gas_limits),
-    require_approval_above: sub.require_approval_above || policy.require_approval_above,
+    require_approval_above: tightenApprovalThreshold(policy.require_approval_above, sub.require_approval_above),
     allow_arbitrary_calls:
       sub.allow_arbitrary_calls !== null
         ? Boolean(policy.allow_arbitrary_calls && sub.allow_arbitrary_calls)

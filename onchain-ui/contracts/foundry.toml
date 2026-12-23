@@ -11,6 +11,10 @@ bytecode_hash = "none"
 cbor_metadata = false
 fs_permissions = [{ access = "read", path = "../dist" }]
 
+[invariant]
+runs = 128
+depth = 64
+
 [profile.forksmoke]
 src = "src"
 out = "out"

@@ -233,4 +233,166 @@ contract SessionLeafTest is Test {
         bytes memory tail = abi.encode(ps, proofs);
         assertEq(keccak256(tail), 0xaa5943287a00ba087f211ceaadd8ececf7d70e2fcf4d44b283b873c4241b881e);
     }
+
+    function testFuzz_leafEncodingLengthAndHeader(
+        uint32 index,
+        address target,
+        bytes4 sig,
+        uint256 valueLimit,
+        uint48 validAfter,
+        uint48 interval,
+        uint48 runs,
+        bool isDelegateCall,
+        uint8 ruleCountRaw,
+        bytes32 seed
+    ) public pure {
+        uint256 ruleCount = bound(ruleCountRaw, 0, 8);
+        Permission memory p;
+        p.index = index;
+        p.target = target;
+        p.sig = sig;
+        p.valueLimit = valueLimit;
+        p.rules = new ParamRule[](ruleCount);
+        for (uint256 i; i < ruleCount; ++i) {
+            bytes32 h = keccak256(abi.encode(seed, i));
+            p.rules[i] = ParamRule({
+                offset: (uint256(h) % 16) * 32,
+                condition: ParamCondition(uint8(uint256(h) % 6)),
+                param: h
+            });
+        }
+        p.executionRule = ExecutionRule({validAfter: validAfter, interval: interval, runs: runs});
+        p.operation = isDelegateCall ? Operation.DelegateCall : Operation.Call;
+
+        bytes memory enc = abi.encode(p);
+        assertEq(enc.length, 352 + 96 * ruleCount);
+
+        uint256 outerOff;
+        uint256 rulesOff;
+        uint256 encodedRuleLen;
+        assembly {
+            outerOff := mload(add(enc, 32))
+            rulesOff := mload(add(enc, add(32, mul(5, 32))))
+            encodedRuleLen := mload(add(enc, add(32, mul(10, 32))))
+        }
+        assertEq(outerOff, 0x20);
+        assertEq(rulesOff, 0x120);
+        assertEq(encodedRuleLen, ruleCount);
+        assertEq(keccak256(enc), keccak256(abi.encode(p)));
+    }
+
+    function testFuzz_leafFieldSensitivity(
+        uint32 index,
+        address target,
+        bytes4 sig,
+        uint256 valueLimit,
+        uint48 validAfter,
+        uint48 interval,
+        uint48 runs,
+        uint8 condRaw,
+        bytes32 param
+    ) public pure {
+        ParamCondition cond = ParamCondition(uint8(bound(condRaw, 0, 5)));
+        Permission memory p;
+        p.index = index;
+        p.target = target;
+        p.sig = sig;
+        p.valueLimit = valueLimit;
+        p.rules = new ParamRule[](1);
+        p.rules[0] = ParamRule({offset: 32, condition: cond, param: param});
+        p.executionRule = ExecutionRule({validAfter: validAfter, interval: interval, runs: runs});
+        p.operation = Operation.Call;
+
+        bytes32 baseLeaf = keccak256(abi.encode(p));
+
+        p.index = uncheckedInc32(index);
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.index = index;
+
+        p.target = address(uint160(target) ^ 1);
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.target = target;
+
+        p.sig = sig ^ bytes4(0x00000001);
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.sig = sig;
+
+        p.valueLimit = valueLimit ^ 1;
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.valueLimit = valueLimit;
+
+        p.executionRule.validAfter = validAfter ^ 1;
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.executionRule.validAfter = validAfter;
+
+        p.executionRule.interval = interval ^ 1;
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.executionRule.interval = interval;
+
+        p.executionRule.runs = runs ^ 1;
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.executionRule.runs = runs;
+
+        p.operation = Operation.DelegateCall;
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.operation = Operation.Call;
+
+        p.rules[0].condition = ParamCondition((uint8(cond) + 1) % 6);
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+        p.rules[0].condition = cond;
+
+        p.rules[0].param = bytes32(uint256(param) ^ 1);
+        assertNotEq(keccak256(abi.encode(p)), baseLeaf);
+    }
+
+    function testFuzz_singleAndBatchTailRoundTrip(
+        uint32 indexA,
+        address targetA,
+        bytes4 sigA,
+        uint256 valueLimitA,
+        bytes32 proofNodeA,
+        bytes32 proofNodeB
+    ) public pure {
+        Permission memory a;
+        a.index = indexA;
+        a.target = targetA;
+        a.sig = sigA;
+        a.valueLimit = valueLimitA;
+        a.rules = new ParamRule[](1);
+        a.rules[0] = ParamRule({offset: 0, condition: ParamCondition.EQUAL, param: proofNodeA});
+        a.executionRule = ExecutionRule({validAfter: 100, interval: 60, runs: 5});
+        a.operation = Operation.Call;
+
+        bytes32[] memory proofA = new bytes32[](1);
+        proofA[0] = proofNodeA;
+        (Permission memory decA, bytes32[] memory decProofA) =
+            abi.decode(abi.encode(a, proofA), (Permission, bytes32[]));
+        assertEq(keccak256(abi.encode(decA)), keccak256(abi.encode(a)));
+        assertEq(decProofA.length, 1);
+        assertEq(decProofA[0], proofNodeA);
+
+        Permission[] memory ps = new Permission[](2);
+        ps[0] = a;
+        ps[1] = a;
+        ps[1].index = uncheckedInc32(indexA);
+        ps[1].operation = Operation.DelegateCall;
+        bytes32[][] memory proofs = new bytes32[][](2);
+        proofs[0] = proofA;
+        proofs[1] = new bytes32[](1);
+        proofs[1][0] = proofNodeB;
+
+        (Permission[] memory decPs, bytes32[][] memory decProofs) =
+            abi.decode(abi.encode(ps, proofs), (Permission[], bytes32[][]));
+        assertEq(decPs.length, 2);
+        assertEq(keccak256(abi.encode(decPs[0])), keccak256(abi.encode(ps[0])));
+        assertEq(keccak256(abi.encode(decPs[1])), keccak256(abi.encode(ps[1])));
+        assertEq(decProofs[0][0], proofNodeA);
+        assertEq(decProofs[1][0], proofNodeB);
+    }
+
+    function uncheckedInc32(uint32 x) internal pure returns (uint32) {
+        unchecked {
+            return x + 1;
+        }
+    }
 }
