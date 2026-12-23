@@ -3,8 +3,10 @@
  * Rejects unrecognized top-level keys in v2 (fail-closed). Zero npm dependencies.
  */
 import { isAddress } from '../onchain-ui/kernel.mjs';
+import { SUPPORTED_CHAIN_IDS } from '../onchain-ui/chains.mjs';
 import { OP_TO_PARAM_CONDITION } from './session-merkle.mjs';
 import { normalizeNamespace } from './namespace.mjs';
+import { parseUsdToCents } from './global-budget.mjs';
 
 const KNOWN_POLICY_KEYS = new Set([
   'version',
@@ -36,6 +38,7 @@ const KNOWN_POLICY_KEYS = new Set([
   'paymaster_policy',
   'require_integrity_manifest',
   'delegation',
+  'global_budget',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -60,6 +63,7 @@ const V2_ONLY_KEYS = new Set([
   'paymaster_policy',
   'require_integrity_manifest',
   'delegation',
+  'global_budget',
 ]);
 
 const KNOWN_NAMESPACE_KEYS = new Set([
@@ -951,9 +955,93 @@ export function emptyPolicy(path) {
     namespaces: {},
     require_integrity_manifest: false,
     delegation: null,
+    global_budget: null,
     signed: false,
     path,
     missing: true,
+  };
+}
+
+function parseGlobalBudget(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('policy: global_budget must be an object.');
+  }
+  const enabled = raw.enabled !== false;
+  let chains = [...SUPPORTED_CHAIN_IDS];
+  if (raw.chains != null) {
+    if (!Array.isArray(raw.chains) || !raw.chains.length) {
+      throw new Error('policy: global_budget.chains must be a non-empty array of chain IDs.');
+    }
+    chains = raw.chains.map((c, i) => parsePosInt(c, `global_budget.chains[${i}]`));
+  }
+  const maxEthPerOp = parseNonNegBigInt(raw.max_eth_wei_per_op, 'global_budget.max_eth_wei_per_op');
+  const maxUsdPerOp =
+    raw.max_usd_cents_per_op != null
+      ? parseNonNegBigInt(raw.max_usd_cents_per_op, 'global_budget.max_usd_cents_per_op')
+      : raw.max_usd_per_op != null
+        ? parseUsdToCents(raw.max_usd_per_op, 'global_budget.max_usd_per_op')
+        : null;
+
+  const windows = {};
+  if (raw.windows != null) {
+    if (typeof raw.windows !== 'object' || Array.isArray(raw.windows)) {
+      throw new Error('policy: global_budget.windows must be an object.');
+    }
+    for (const [durKey, spec] of Object.entries(raw.windows)) {
+      const seconds = parseDurationSeconds(durKey);
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+        throw new Error(`policy: global_budget.windows["${durKey}"] must be an object.`);
+      }
+      const wEth = parseNonNegBigInt(spec.max_eth_wei, `global_budget.windows.${durKey}.max_eth_wei`);
+      const wUsd =
+        spec.max_usd_cents != null
+          ? parseNonNegBigInt(spec.max_usd_cents, `global_budget.windows.${durKey}.max_usd_cents`)
+          : spec.max_usd != null
+            ? parseUsdToCents(spec.max_usd, `global_budget.windows.${durKey}.max_usd`)
+            : null;
+      windows[durKey] = {
+        key: durKey,
+        seconds,
+        max_eth_wei: wEth,
+        max_usd_cents: wUsd,
+      };
+    }
+  }
+
+  const prices = {};
+  const rawPrices = raw.prices_usd_cents || raw.prices_usd || null;
+  if (rawPrices != null) {
+    if (typeof rawPrices !== 'object' || Array.isArray(rawPrices)) {
+      throw new Error('policy: global_budget.prices_usd_cents must be an object.');
+    }
+    const isCentsMap = Boolean(raw.prices_usd_cents);
+    for (const [k, v] of Object.entries(rawPrices)) {
+      const key = String(k).trim().toLowerCase();
+      if (!key) continue;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const cents =
+          v.usd_cents != null
+            ? parseNonNegBigInt(v.usd_cents, `global_budget.prices[${k}].usd_cents`)
+            : parseUsdToCents(v.usd, `global_budget.prices[${k}].usd`);
+        const decimals = v.decimals != null ? parsePosInt(v.decimals, `global_budget.prices[${k}].decimals`) : 18;
+        prices[key] = { usd_cents: cents, decimals };
+      } else {
+        prices[key] = isCentsMap
+          ? parseNonNegBigInt(v, `global_budget.prices_usd_cents[${k}]`)
+          : parseUsdToCents(v, `global_budget.prices_usd[${k}]`);
+      }
+    }
+  }
+
+  return {
+    enabled,
+    chains,
+    max_eth_wei_per_op: maxEthPerOp,
+    max_usd_cents_per_op: maxUsdPerOp,
+    windows,
+    prices_usd_cents: prices,
+    fail_closed_unpriced: raw.fail_closed_unpriced !== false,
   };
 }
 
@@ -1046,6 +1134,7 @@ export function parsePolicyDocument(j) {
     namespaces: parseNamespaces(j.namespaces),
     require_integrity_manifest: j.require_integrity_manifest === true,
     delegation: parseDelegationPolicy(j.delegation),
+    global_budget: parseGlobalBudget(j.global_budget),
   };
 }
 

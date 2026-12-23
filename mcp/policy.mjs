@@ -42,6 +42,8 @@ import {
   policyV2EnvelopeHash,
 } from './integrity.mjs';
 import { attenuatePolicy, verifyDelegationChain } from './delegation.mjs';
+import { checkGlobalBudget, recordGlobalBudgetEntry } from './global-budget.mjs';
+import { recordGasSpent, recordPolicyDecision } from './telemetry.mjs';
 
 const drySeen = new Map();
 const POLICY_SIG_DOMAIN = 'blacksmith-policy-v1\n';
@@ -924,9 +926,35 @@ export function policyEvaluate(op, policy = loadPolicy(), opts = {}) {
 }
 
 export function policyCheck(op, policy = loadPolicy(), opts = {}) {
+  const t0 = Date.now();
   const ev = policyEvaluate(op, policy, opts);
-  if (ev.action === 'DENY') return ev.reason;
-  if (ev.action === 'APPROVE' && !opts.approved) return `policy: requires human approval (${ev.reason}).`;
+  const durationMs = Date.now() - t0;
+  const homeDir = opts.homeDir || blacksmithHome();
+  if (ev.action === 'DENY') {
+    if (!opts.skipTelemetry) {
+      recordPolicyDecision(
+        { decision: 'deny', reason: ev.reason, chainId: opts.chainId, stage: 'check', durationMs },
+        { homeDir },
+      );
+    }
+    return ev.reason;
+  }
+  if (ev.action === 'APPROVE' && !opts.approved) {
+    const reason = `policy: requires human approval (${ev.reason}).`;
+    if (!opts.skipTelemetry) {
+      recordPolicyDecision(
+        { decision: 'approve', reason, chainId: opts.chainId, stage: 'check', durationMs },
+        { homeDir },
+      );
+    }
+    return reason;
+  }
+  if (!opts.skipTelemetry) {
+    recordPolicyDecision(
+      { decision: 'allow', chainId: opts.chainId, stage: 'check', durationMs },
+      { homeDir },
+    );
+  }
   return '';
 }
 
@@ -1281,6 +1309,25 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
     if (globalCheck.alreadyCommitted) return '';
     if (globalCheck.error) return globalCheck.error;
 
+    const gbCheck = checkGlobalBudget({
+      homeDir,
+      move,
+      policy,
+      chainId,
+      opHash: h,
+      now,
+      prices: opts.prices || null,
+    });
+    if (!gbCheck.ok) {
+      if (!opts.skipTelemetry) {
+        recordPolicyDecision(
+          { decision: 'deny', reason: gbCheck.error, chainId, opHash: h, stage: 'global_budget' },
+          { homeDir },
+        );
+      }
+      return gbCheck.error;
+    }
+
     let nsDir = '';
     if (ns) {
       nsDir = namespaceDir(homeDir, ns);
@@ -1317,9 +1364,25 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
       session,
       ...(ns ? { namespace: ns } : {}),
       ...(delegationHops.length ? { delegation: delegationHops[delegationHops.length - 1].id } : {}),
-      ...serializeMove(move),
+      ...serializeMove(
+        gbCheck && gbCheck.valuation
+          ? { ...move, ethWei: gbCheck.valuation.ethWei, usdCents: gbCheck.valuation.usdCents }
+          : move,
+      ),
     };
     appendLedgerRecord(homeDir, record);
+    if (gbCheck && !gbCheck.skipped && gbCheck.valuation) {
+      recordGlobalBudgetEntry({
+        homeDir,
+        type: commit ? 'commit' : 'hold',
+        opHash: h,
+        chainId,
+        valuation: gbCheck.valuation,
+        ts: now,
+        session,
+        namespace: ns || '',
+      });
+    }
     if (ns && nsDir) {
       appendLedgerRecord(nsDir, record);
     }
@@ -1332,6 +1395,12 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
       const committedOnly = [...globalCheck.committed.values(), record];
       const nextBook = buildLifetimeBook(committedOnly, globalCheck.legacy);
       writeLegacySpend(homeDir, nextBook);
+      if (!opts.skipTelemetry) {
+        recordGasSpent(
+          { gasWei: move.gasWei, relayerGasWei: move.relayerGasWei, chainId, opHash: h },
+          { homeDir },
+        );
+      }
     }
 
     return '';

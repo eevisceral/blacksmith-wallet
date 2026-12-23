@@ -89,6 +89,14 @@ import {
   saveDelegation,
   verifyDelegationChain,
 } from '../delegation.mjs';
+import { executeFreezeAll } from '../freeze-all.mjs';
+import { getGlobalBudgetStatus } from '../global-budget.mjs';
+import {
+  exportOtlpJson,
+  getMetricsSnapshot,
+  readTelemetry,
+  startSpan,
+} from '../telemetry.mjs';
 
 const MAX_LINE_BYTES = 1024 * 1024;
 const DAEMON_VERSION = '0.1.0';
@@ -978,6 +986,53 @@ export async function startSignerd(opts = {}) {
           });
         });
 
+      case 'freeze.all':
+        return serialize(async () =>
+          executeFreezeAll({
+            reason: (params && params.reason) || 'Cross-chain Freeze-All kill switch triggered',
+            actor: (params && params.actor) || 'operator',
+            account: (params && params.account) || '',
+            chains: params && params.chains,
+            extraSessions: (params && params.extraSessions) || [],
+            validator: (params && params.validator) || '',
+            validators: (params && params.validators) || null,
+            spendHook: (params && params.spendHook) || '',
+            spendHooks: (params && params.spendHooks) || null,
+            invalidateNonce: params && params.invalidateNonce != null ? BigInt(params.invalidateNonce) : 1n,
+            keepSessions: Boolean(params && params.keepSessions),
+          }),
+        );
+
+      case 'budget.status': {
+        let pol = null;
+        try {
+          pol = loadPolicy(policyOpts);
+        } catch {
+        }
+        return getGlobalBudgetStatus({
+          policy: pol,
+          now: params && params.now != null ? Number(params.now) : Date.now(),
+        });
+      }
+
+      case 'telemetry.metrics':
+        return getMetricsSnapshot({ reset: Boolean(params && params.reset) });
+
+      case 'telemetry.list':
+        return readTelemetry({
+          name: (params && params.name) || '',
+          recordType: (params && params.recordType) || '',
+          sinceMs: params && params.sinceMs != null ? Number(params.sinceMs) : null,
+          untilMs: params && params.untilMs != null ? Number(params.untilMs) : null,
+          limit: params && params.limit != null ? Number(params.limit) : 200,
+        });
+
+      case 'telemetry.export':
+        return exportOtlpJson({
+          sinceMs: params && params.sinceMs != null ? Number(params.sinceMs) : null,
+          limit: params && params.limit != null ? Number(params.limit) : 500,
+        });
+
       case 'panic':
         return serialize(async () => {
           let pol = null;
@@ -1093,11 +1148,17 @@ export async function startSignerd(opts = {}) {
           socket.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32001, message: 'Unauthorized signerd client token.' } }) + '\n');
           continue;
         }
+        const reqSpan = startSpan('signerd.dispatch', {
+          kind: 'SERVER',
+          attributes: { method: msg.method },
+        });
         dispatch(msg.method, msg.params || {})
           .then((result) => {
+            reqSpan.end({ status: 'OK' });
             if (!socket.destroyed) socket.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
           })
           .catch((e) => {
+            reqSpan.end({ status: 'ERROR', message: (e && e.message) || 'signerd error' });
             const code = e && typeof e.code === 'number' ? e.code : -32000;
             if (!socket.destroyed) {
               socket.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message: (e && e.message) || 'signerd error' } }) + '\n');

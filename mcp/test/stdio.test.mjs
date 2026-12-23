@@ -74,6 +74,8 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
         'plan_userops',
         'plan_status',
         'delegation',
+        'freeze_all',
+        'telemetry',
       ],
     );
 

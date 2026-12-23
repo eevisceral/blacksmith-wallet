@@ -182,6 +182,8 @@ export function serializeMove(move) {
     relayerGasWei: relayerGasWei.toString(),
     ...(paymasterGasWei > 0n ? { paymasterGasWei: paymasterGasWei.toString() } : {}),
     ...(paymaster ? { paymaster } : {}),
+    ...(move.ethWei != null ? { ethWei: BigInt(move.ethWei).toString() } : {}),
+    ...(move.usdCents != null ? { usdCents: BigInt(move.usdCents).toString() } : {}),
     spent: (move.spent || []).map(([t, a]) => [t, a.toString()]),
     allow: (move.allow || []).map(([t, s, a, k]) => [t, s, a.toString(), k]),
     byRecipient,

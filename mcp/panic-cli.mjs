@@ -39,8 +39,9 @@ import {
   tripBreaker,
 } from './monitor.mjs';
 import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
+import { executeFreezeAll } from './freeze-all.mjs';
 
-const USAGE = `Usage: node mcp/panic-cli.mjs [panic|status|reset] [options]
+const USAGE = `Usage: node mcp/panic-cli.mjs [panic|freeze-all|status|reset] [options]
 
 Emergency kill switch (default command: panic):
   panic [--reason <text>] [--account <0x...>] [--extra-session <0x...>] [--keep-sessions] [--json]
@@ -49,6 +50,11 @@ Emergency kill switch (default command: panic):
     3. Drops local session keys from sessions.json (unless --keep-sessions)
     4. Drafts on-chain SessionKeyValidator.disable() callData for dropped/extra sessions
     5. Records PANIC in audit.jsonl and fires best-effort webhook alert
+
+One-click cross-chain Freeze-All:
+  freeze-all [--chains 1,8453,42161,10,137] [--account <0x...>] [--validator <0x...>] [--spend-hook <0x...>] [--extra-session <0x...>] [--reason <text>] [--json]
+    Atomically trips breaker across root & namespaces, tombstones all active session keys,
+    revokes active delegations, bumps epoch, and outputs per-chain bumpEpoch/pause/disable payloads.
 
 Circuit breaker management:
   status [--json]
@@ -283,6 +289,40 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       stdout.write(JSON.stringify(rec, null, 2) + '\n');
     } else {
       stdout.write(`Circuit breaker reset to ${rec.state}.\n`);
+    }
+    return 0;
+  }
+
+  if (cmd === 'freeze-all' || cmd === 'freeze') {
+    const chainArg = flags.chains ? String(flags.chains).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const res = useDaemon
+      ? await signerdCall('freeze.all', {
+          reason: flags.reason || 'Cross-chain Freeze-All kill switch triggered',
+          account: flags.account || '',
+          chains: chainArg,
+          validator: flags.validator || '',
+          spendHook: flags['spend-hook'] || '',
+          extraSessions: flags['extra-session'] || [],
+          keepSessions: Boolean(flags['keep-sessions']),
+        })
+      : await executeFreezeAll({
+          reason: flags.reason || 'Cross-chain Freeze-All kill switch triggered',
+          account: flags.account || '',
+          chains: chainArg,
+          validator: flags.validator || '',
+          spendHook: flags['spend-hook'] || '',
+          extraSessions: flags['extra-session'] || [],
+          keepSessions: Boolean(flags['keep-sessions']),
+        });
+    if (flags.json) {
+      stdout.write(JSON.stringify(res, null, 2) + '\n');
+    } else {
+      stdout.write(`FREEZE-ALL EXECUTED — breaker is now ${res.breaker.state} (epoch ${res.revocationEpoch}).\n`);
+      stdout.write(`Tombstoned ${res.tombstonedSessions.length} session key(s), revoked ${res.revokedDelegations.length} delegation(s).\n`);
+      stdout.write(`Per-chain revocation payloads prepared for chains: ${res.chains.join(', ')}.\n`);
+      for (const p of res.perChainPayloads || []) {
+        stdout.write(`- [${p.chainId} ${p.chainName}] bumpEpoch=${p.erc7579.bumpEpochCallData} invalidateNonce=${p.kernelV2.invalidateNonceCallData}\n`);
+      }
     }
     return 0;
   }

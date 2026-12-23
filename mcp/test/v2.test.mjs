@@ -55,7 +55,7 @@ function allowOwnerSession() {
   );
 }
 
-test('tool list is the original seven plus keystore session sign_userop submit_userop plan_userops plan_status delegation (14)', () => {
+test('tool list is the original seven plus keystore session sign_userop submit_userop plan_userops plan_status delegation freeze_all telemetry (16)', () => {
   assert.deepEqual(TOOLS.map((t) => t.name), [
     'resolve_account',
     'get_balances',
@@ -71,6 +71,8 @@ test('tool list is the original seven plus keystore session sign_userop submit_u
     'plan_userops',
     'plan_status',
     'delegation',
+    'freeze_all',
+    'telemetry',
   ]);
 });
 

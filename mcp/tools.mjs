@@ -64,6 +64,13 @@ import { eq, hex, word, fmtAmt, short } from '../onchain-ui/util.mjs';
 import { alchKey, alchPortfolio, alchTransfers, fmtUsd } from '../onchain-ui/alchemy.mjs';
 import { CHAINS, alchRpc, gatewayUrl, normChain } from '../onchain-ui/chains.mjs';
 import { decodeCallData as decodeCallDataInner } from './tools-decode.mjs';
+import { executeFreezeAll } from './freeze-all.mjs';
+import {
+  exportOtlpJson,
+  getMetricsSnapshot,
+  readTelemetry,
+  startSpan,
+} from './telemetry.mjs';
 import {
   keystoreStatus,
   keystoreUnlock,
@@ -2130,6 +2137,48 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: 'freeze_all',
+    description:
+      'One-click cross-chain emergency Freeze-All: atomically trips the local circuit breaker across root & namespaces, locks keystores, tombstones all active session keys, revokes active delegations, bumps the revocation epoch, and produces per-chain bumpEpoch/pause/disable revocation payloads across Ethereum, Base, Arbitrum, Optimism, and Polygon.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        reason: { type: 'string', description: 'Reason for emergency freeze.' },
+        account: ACCOUNT_SCHEMA,
+        chains: {
+          type: 'array',
+          items: { type: ['integer', 'string'] },
+          description: 'Optional subset of chain IDs/names; defaults to all configured chains [1, 8453, 42161, 10, 137].',
+        },
+        validator: { type: 'string', description: 'Optional ERC-7579 BlacksmithSessionValidator address.' },
+        spend_hook: { type: 'string', description: 'Optional ERC-7579 BlacksmithSpendHook address.' },
+        extra_sessions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Additional session key addresses to tombstone and draft disable() payloads for.',
+        },
+        keep_sessions: { type: 'boolean', description: 'Keep local session files while tombstoning keys (default false).' },
+      },
+    },
+  },
+  {
+    name: 'telemetry',
+    description:
+      'Inspect structured OpenTelemetry-compatible telemetry spans, counters, latency histograms, and OTLP JSON export (with all secrets redacted).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['metrics', 'list', 'export'], description: 'Default metrics.' },
+        name: { type: 'string', description: 'Optional span/metric name filter for list.' },
+        record_type: { type: 'string', enum: ['span', 'metric'], description: 'Optional record type filter for list.' },
+        since_ms: { type: 'integer', description: 'Optional lower timestamp bound (ms since epoch).' },
+        limit: { type: 'integer', description: 'Maximum records to return (default 100).' },
+      },
+    },
+  },
 ];
 
 async function delegationTool(a = {}) {
@@ -2254,6 +2303,57 @@ async function delegationTool(a = {}) {
   throw new Error('delegation action must be mint, verify, list, or revoke.');
 }
 
+async function freezeAllTool(a = {}) {
+  rejectSecrets(a);
+  const payload = {
+    reason: a.reason || 'Cross-chain Freeze-All triggered via MCP tool',
+    account: a.account || '',
+    chains: Array.isArray(a.chains) && a.chains.length ? a.chains : undefined,
+    validator: a.validator || '',
+    spendHook: a.spend_hook || '',
+    extraSessions: Array.isArray(a.extra_sessions) ? a.extra_sessions : [],
+    keepSessions: Boolean(a.keep_sessions),
+  };
+  const res = shouldUseSignerd()
+    ? await signerdCall('freeze.all', payload)
+    : await executeFreezeAll(payload);
+  return JSON.stringify(res, null, 2);
+}
+
+async function telemetryTool(a = {}) {
+  rejectSecrets(a);
+  const action = String(a.action || 'metrics').toLowerCase();
+  if (action === 'metrics') {
+    const snap = shouldUseSignerd()
+      ? await signerdCall('telemetry.metrics', {})
+      : getMetricsSnapshot();
+    return JSON.stringify(snap, null, 2);
+  }
+  if (action === 'list') {
+    const list = shouldUseSignerd()
+      ? await signerdCall('telemetry.list', {
+          name: a.name || '',
+          recordType: a.record_type || '',
+          sinceMs: a.since_ms,
+          limit: a.limit || 100,
+        })
+      : readTelemetry({
+          name: a.name || '',
+          recordType: a.record_type || '',
+          sinceMs: a.since_ms,
+          limit: a.limit || 100,
+        });
+    return JSON.stringify(list, null, 2);
+  }
+  if (action === 'export') {
+    const otlp = shouldUseSignerd()
+      ? await signerdCall('telemetry.export', { sinceMs: a.since_ms, limit: a.limit || 500 })
+      : exportOtlpJson({ sinceMs: a.since_ms, limit: a.limit || 500 });
+    return JSON.stringify(otlp, null, 2);
+  }
+  throw new Error('telemetry action must be metrics, list, or export.');
+}
+
 const HANDLERS = {
   resolve_account: resolveAccount,
   get_balances: getBalances,
@@ -2269,6 +2369,8 @@ const HANDLERS = {
   plan_userops: planUserOpsTool,
   plan_status: planStatusTool,
   delegation: delegationTool,
+  freeze_all: freezeAllTool,
+  telemetry: telemetryTool,
 };
 
 export function getTools(profile) {
@@ -2284,5 +2386,16 @@ export async function callTool(name, args, opts = {}) {
   }
   const profile = resolveProfile(opts.profile);
   const scopedArgs = enforceProfile(profile, name, args || {});
-  return fn(scopedArgs);
+  const span = startSpan('tool.call', {
+    kind: 'SERVER',
+    attributes: { tool: name, profile },
+  });
+  try {
+    const result = await fn(scopedArgs);
+    span.end({ status: 'OK' });
+    return result;
+  } catch (err) {
+    span.end({ status: 'ERROR', message: (err && err.message) || String(err) });
+    throw err;
+  }
 }

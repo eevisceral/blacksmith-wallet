@@ -23,6 +23,7 @@ import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import { blacksmithHome, canonicalJson, resolvePolicyOwner } from './policy.mjs';
 import { readAuditLog, recordAuditSafe, sanitizeAuditValue } from './audit.mjs';
 import { aggregateRevertedGas, readLedgerRecords, resolveActiveEntries } from './spend-ledger.mjs';
+import { recordBreakerEvent } from './telemetry.mjs';
 
 export const BREAKER_STATES = Object.freeze({
   ARMED: 'ARMED',
@@ -375,6 +376,15 @@ export function throttleBreaker({
   });
 
   if (result.transitioned) {
+    recordBreakerEvent(
+      {
+        state: result.doc.state,
+        rule: result.doc.triggered_rule,
+        reason: result.doc.reason,
+        actor: result.doc.actor,
+      },
+      { homeDir },
+    );
     void dispatchWebhookAlert(
       {
         event: 'BREAKER_THROTTLED',
@@ -447,6 +457,15 @@ export function tripBreaker({
   });
 
   if (result.transitioned) {
+    recordBreakerEvent(
+      {
+        state: result.doc.state,
+        rule: result.doc.triggered_rule,
+        reason: result.doc.reason,
+        actor: result.doc.actor,
+      },
+      { homeDir },
+    );
     void dispatchWebhookAlert(
       {
         event: 'BREAKER_TRIPPED',
@@ -573,6 +592,15 @@ export async function resetBreaker({
       },
     };
     writeBreakerAtomicUnlocked(homeDir, armed);
+    recordBreakerEvent(
+      {
+        state: BREAKER_STATES.ARMED,
+        rule: 'owner_reset',
+        reason: String(note || 'owner reset'),
+        actor: `owner:${verifiedBy}`,
+      },
+      { homeDir },
+    );
     recordAuditSafe(
       {
         event: 'BREAKER_RESET',
