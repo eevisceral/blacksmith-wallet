@@ -1,0 +1,313 @@
+/**
+ * Append-only, file-locked spend ledger (spend.jsonl) with backwards-compatible
+ * spend.json summary snapshot. Zero npm dependencies.
+ */
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+
+const LOCK_TIMEOUT_MS = 5000;
+const STALE_LOCK_MS = 30_000;
+const DEFAULT_HOLD_TTL_MS = 15 * 60 * 1000;
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(WAIT_BUF, 0, 0, ms);
+}
+
+export function spendJsonPath(homeDir) {
+  return join(homeDir, 'spend.json');
+}
+
+export function spendLedgerPath(homeDir) {
+  return join(homeDir, 'spend.jsonl');
+}
+
+function spendLockPath(homeDir) {
+  return join(homeDir, 'spend.lock');
+}
+
+/**
+ * Acquire an atomic POSIX lockfile (O_CREAT | O_EXCL) across processes.
+ */
+export function withSpendLock(homeDir, fn) {
+  mkdirSync(homeDir, { recursive: true });
+  const lockPath = spendLockPath(homeDir);
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let fd = null;
+  let delay = 5;
+
+  while (fd === null) {
+    try {
+      fd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }) + '\n');
+      closeSync(fd);
+      break;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') throw e;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+          }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`spend ledger lock timed out after ${LOCK_TIMEOUT_MS}ms (${lockPath}).`);
+      }
+      sleepSync(delay);
+      delay = Math.min(delay * 2, 40);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+    }
+  }
+}
+
+export function readLegacySpend(homeDir) {
+  const p = spendJsonPath(homeDir);
+  if (!existsSync(p)) return null;
+  try {
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    const spent = {};
+    const allow = {};
+    for (const [k, v] of Object.entries(j.spent || {})) spent[k.toLowerCase()] = BigInt(v);
+    for (const [tok, sp] of Object.entries(j.allow || {})) {
+      const t = tok.toLowerCase();
+      allow[t] = {};
+      for (const [s, v] of Object.entries(sp || {})) allow[t][s.toLowerCase()] = BigInt(v);
+    }
+    return {
+      native: BigInt(j.native || 0),
+      spent,
+      allow,
+      ops: { ...(j.ops || {}) },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeLegacySpend(homeDir, book) {
+  const spent = {};
+  const allow = {};
+  for (const [k, v] of Object.entries(book.spent)) spent[k] = v.toString();
+  for (const [tok, sp] of Object.entries(book.allow)) {
+    allow[tok] = {};
+    for (const [s, v] of Object.entries(sp)) allow[tok][s] = v.toString();
+  }
+  const p = spendJsonPath(homeDir);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(
+    p,
+    JSON.stringify({ native: book.native.toString(), spent, allow, ops: book.ops }) + '\n',
+    { mode: 0o600 },
+  );
+  chmodSync(p, 0o600);
+}
+
+export function readLedgerRecords(homeDir) {
+  const p = spendLedgerPath(homeDir);
+  if (!existsSync(p)) return [];
+  const raw = readFileSync(p, 'utf8');
+  const out = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const r = JSON.parse(trimmed);
+      if (r && typeof r === 'object' && r.opHash) out.push(r);
+    } catch {
+      // Ignore partial trailing line from an interrupted crash write.
+    }
+  }
+  return out;
+}
+
+export function appendLedgerRecord(homeDir, record) {
+  const p = spendLedgerPath(homeDir);
+  mkdirSync(dirname(p), { recursive: true });
+  const existed = existsSync(p);
+  appendFileSync(p, JSON.stringify(record) + '\n', { mode: 0o600 });
+  if (!existed) {
+    try {
+      chmodSync(p, 0o600);
+    } catch {
+    }
+  }
+}
+
+export function serializeMove(move) {
+  const byRecipient = {};
+  for (const [addr, flow] of Object.entries(move.byRecipient || {})) {
+    const erc20 = {};
+    for (const [tok, amt] of Object.entries(flow.erc20 || {})) {
+      erc20[tok] = amt.toString();
+    }
+    byRecipient[addr] = {
+      native: (flow.native || 0n).toString(),
+      erc20,
+    };
+  }
+  return {
+    native: (move.native || 0n).toString(),
+    prefund: (move.prefund || 0n).toString(),
+    spent: (move.spent || []).map(([t, a]) => [t, a.toString()]),
+    allow: (move.allow || []).map(([t, s, a, k]) => [t, s, a.toString(), k]),
+    byRecipient,
+  };
+}
+
+export function deserializeMove(rec) {
+  const byRecipient = {};
+  for (const [addr, flow] of Object.entries(rec.byRecipient || {})) {
+    const erc20 = {};
+    for (const [tok, amt] of Object.entries((flow && flow.erc20) || {})) {
+      erc20[tok.toLowerCase()] = BigInt(amt);
+    }
+    byRecipient[addr.toLowerCase()] = {
+      native: BigInt((flow && flow.native) || 0),
+      erc20,
+    };
+  }
+  return {
+    native: BigInt(rec.native || 0),
+    prefund: BigInt(rec.prefund || 0),
+    spent: (rec.spent || []).map(([t, a]) => [String(t).toLowerCase(), BigInt(a)]),
+    allow: (rec.allow || []).map(([t, s, a, k]) => [String(t).toLowerCase(), String(s).toLowerCase(), BigInt(a), k]),
+    byRecipient,
+  };
+}
+
+/**
+ * Resolve active deduplicated ledger entries:
+ * - Committed records are permanent.
+ * - Hold records are active if uncommitted and within holdTtlMs.
+ * - Optionally exclude `excludeOpHash` (used when re-checking or committing the same op).
+ */
+export function resolveActiveEntries(records, { now = Date.now(), holdTtlMs = DEFAULT_HOLD_TTL_MS, excludeOpHash = '' } = {}) {
+  const excl = String(excludeOpHash || '').toLowerCase();
+  const committed = new Map();
+  const holds = new Map();
+
+  for (const rec of records) {
+    const h = String(rec.opHash || '').toLowerCase();
+    if (!h) continue;
+    if (rec.type === 'commit') {
+      if (!committed.has(h)) committed.set(h, rec);
+      holds.delete(h);
+    } else if (rec.type === 'hold') {
+      if (!committed.has(h)) holds.set(h, rec);
+    }
+  }
+
+  const active = [];
+  for (const [h, rec] of committed) {
+    if (h !== excl) active.push(rec);
+  }
+  for (const [h, rec] of holds) {
+    if (h === excl) continue;
+    const ts = Number(rec.ts || 0);
+    if (now - ts <= holdTtlMs) active.push(rec);
+  }
+  active.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+  return { committed, holds, active };
+}
+
+function addMoveToAgg(agg, move) {
+  agg.native += move.native;
+  agg.prefund += move.prefund;
+  for (const [tok, amt] of move.spent) {
+    agg.spent[tok] = (agg.spent[tok] || 0n) + amt;
+  }
+  for (const [tok, spender, amt, kind] of move.allow) {
+    if (!agg.allow[tok]) agg.allow[tok] = {};
+    const cur = agg.allow[tok][spender] || 0n;
+    agg.allow[tok][spender] = kind === 'set' ? amt : cur + amt;
+  }
+  for (const [addr, flow] of Object.entries(move.byRecipient || {})) {
+    if (!agg.byRecipient[addr]) agg.byRecipient[addr] = { native: 0n, erc20: {} };
+    agg.byRecipient[addr].native += flow.native || 0n;
+    for (const [tok, amt] of Object.entries(flow.erc20 || {})) {
+      agg.byRecipient[addr].erc20[tok] = (agg.byRecipient[addr].erc20[tok] || 0n) + amt;
+    }
+  }
+}
+
+export function emptyAgg() {
+  return { native: 0n, prefund: 0n, spent: {}, allow: {}, byRecipient: {}, ops: {}, opCount: 0, lastOpTs: 0 };
+}
+
+/**
+ * Compute lifetime book combining spend.jsonl active entries + legacy spend.json floor.
+ */
+export function buildLifetimeBook(activeEntries, legacy) {
+  const agg = emptyAgg();
+  for (const rec of activeEntries) {
+    const h = String(rec.opHash).toLowerCase();
+    addMoveToAgg(agg, deserializeMove(rec));
+    agg.ops[h] = true;
+    agg.opCount += 1;
+    const ts = Number(rec.ts || 0);
+    if (ts > agg.lastOpTs) agg.lastOpTs = ts;
+  }
+  if (legacy) {
+    if (legacy.native > agg.native) agg.native = legacy.native;
+    for (const [tok, amt] of Object.entries(legacy.spent || {})) {
+      if ((agg.spent[tok] || 0n) < amt) agg.spent[tok] = amt;
+    }
+    for (const [tok, sp] of Object.entries(legacy.allow || {})) {
+      if (!agg.allow[tok]) agg.allow[tok] = {};
+      for (const [s, amt] of Object.entries(sp || {})) {
+        if ((agg.allow[tok][s] || 0n) < amt) agg.allow[tok][s] = amt;
+      }
+    }
+    for (const [h, v] of Object.entries(legacy.ops || {})) {
+      if (v) agg.ops[h.toLowerCase()] = true;
+    }
+  }
+  return agg;
+}
+
+/**
+ * Aggregate active entries within [now - windowMs, now], optionally filtered by chainId/session.
+ */
+export function aggregateWindow(activeEntries, { now = Date.now(), windowMs, chainId = null, session = '' } = {}) {
+  const cutoff = now - windowMs;
+  const agg = emptyAgg();
+  const wantChain = chainId != null ? Number(chainId) : null;
+  const wantSession = session ? String(session).toLowerCase() : '';
+
+  for (const rec of activeEntries) {
+    const ts = Number(rec.ts || 0);
+    if (ts < cutoff) continue;
+    if (wantChain != null && Number(rec.chainId) !== wantChain) continue;
+    if (wantSession && String(rec.session || '').toLowerCase() !== wantSession) continue;
+    addMoveToAgg(agg, deserializeMove(rec));
+    agg.ops[String(rec.opHash).toLowerCase()] = true;
+    agg.opCount += 1;
+    if (ts > agg.lastOpTs) agg.lastOpTs = ts;
+  }
+  return agg;
+}

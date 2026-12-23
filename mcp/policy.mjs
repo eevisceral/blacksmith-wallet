@@ -4,7 +4,33 @@ import { dirname, join } from 'node:path';
 import { ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp, requiredPrefund } from '../onchain-ui/kernel.mjs';
 import { keccak256 } from './eth-crypto.mjs';
 import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
-import { decodeCallData } from './tools-decode.mjs';
+import {
+  DISABLE_SEL,
+  decodeCallData,
+  decodeKnownInnerCall,
+} from './tools-decode.mjs';
+import {
+  permissionMatchesCall,
+  sessionPermissions,
+} from './session-merkle.mjs';
+import {
+  emptyPolicy,
+  parseDurationSeconds,
+  parsePolicyDocument,
+} from './policy-schema.mjs';
+
+export { parseDurationSeconds };
+import {
+  aggregateWindow,
+  appendLedgerRecord,
+  buildLifetimeBook,
+  readLedgerRecords,
+  readLegacySpend,
+  resolveActiveEntries,
+  serializeMove,
+  withSpendLock,
+  writeLegacySpend,
+} from './spend-ledger.mjs';
 
 const drySeen = new Set();
 const POLICY_SIG_DOMAIN = 'blacksmith-policy-v1\n';
@@ -135,18 +161,7 @@ export function loadPolicy(opts = {}) {
     if (requireSigned) {
       throw new Error('policy: no policy.json. Create and sign policy.json with the owner key before running signerd.');
     }
-    return {
-      max_native_wei: null,
-      max_erc20: {},
-      allow_recipients: [],
-      require_dry_run_first: true,
-      allow_arbitrary_calls: false,
-      allow_unrestricted_session: false,
-      require_signed_policy: false,
-      signed: false,
-      path: p,
-      missing: true,
-    };
+    return emptyPolicy(p);
   }
   let j;
   try {
@@ -154,8 +169,10 @@ export function loadPolicy(opts = {}) {
   } catch {
     throw new Error('policy.json is not valid JSON.');
   }
+  const parsed = parsePolicyDocument(j);
+
   const sigFile = opts.sigFile || policySigPath(p);
-  const mustVerify = requireSigned || j.require_signed_policy === true || existsSync(sigFile);
+  const mustVerify = requireSigned || parsed.require_signed_policy === true || existsSync(sigFile);
   let verified = null;
   if (mustVerify) {
     verified = verifyPolicySignature(j, {
@@ -164,21 +181,9 @@ export function loadPolicy(opts = {}) {
       expectedOwner: opts.expectedOwner,
     });
   }
-  const allow = Array.isArray(j.allow_recipients) ? j.allow_recipients.map((a) => String(a).toLowerCase()).filter(isAddress) : [];
-  const maxErc = {};
-  if (j.max_erc20 && typeof j.max_erc20 === 'object') {
-    for (const [k, v] of Object.entries(j.max_erc20)) {
-      if (isAddress(k)) maxErc[k.toLowerCase()] = BigInt(v);
-    }
-  }
+
   return {
-    max_native_wei: j.max_native_wei == null || j.max_native_wei === '' ? null : BigInt(j.max_native_wei),
-    max_erc20: maxErc,
-    allow_recipients: allow,
-    require_dry_run_first: j.require_dry_run_first !== false,
-    allow_arbitrary_calls: j.allow_arbitrary_calls === true,
-    allow_unrestricted_session: j.allow_unrestricted_session === true,
-    require_signed_policy: j.require_signed_policy === true,
+    ...parsed,
     signed: !!verified,
     policySigner: verified ? verified.signer : '',
     policyHash: verified ? verified.hash : policyCanonicalHash(j),
@@ -198,6 +203,7 @@ export function policyStatus(opts = {}) {
     return {
       path: p,
       sigPath: sigFile,
+      version: pol.version,
       missing: pol.missing,
       sigPresent,
       requireSignedPolicy: requireSignedPolicy || pol.require_signed_policy,
@@ -211,6 +217,7 @@ export function policyStatus(opts = {}) {
     return {
       path: p,
       sigPath: sigFile,
+      version: 0,
       missing,
       sigPresent,
       requireSignedPolicy,
@@ -265,100 +272,409 @@ export function sawDryRun(userOpHash) {
   return h in loadDryDisk();
 }
 
-const TRANSFER_SEL = 'a9059cbb';
-const APPROVE_SEL = '095ea7b3';
-const INCREASE_SEL = '39509351';
-const WITHDRAW_SEL = '205c2878';
-const DISABLE_SEL = '8fc925aa';
-
-function wordAmt(h, at) {
-  return BigInt('0x' + h.slice(at, at + 64));
-}
-
-function innerRecipients(call) {
-  const h = String(call.data || '0x').replace(/^0x/i, '');
-  const sel = h.slice(0, 8);
-  if ((sel === TRANSFER_SEL || sel === APPROVE_SEL || sel === INCREASE_SEL) && h.length >= 136) {
-    return ['0x' + h.slice(32, 72), call.to];
-  }
-  if (sel === WITHDRAW_SEL && h.length >= 136) return ['0x' + h.slice(32, 72)];
-  return [call.to];
-}
-
 function bi(v) {
   if (v == null || v === '') return 0n;
   return BigInt(v);
 }
 
-export function policyCheck(op, policy = loadPolicy()) {
+function evalArgConstraints(argsHex, constraints, label) {
+  for (const c of constraints || []) {
+    const start = c.offset * 2;
+    if (start + 64 > argsHex.length) {
+      return `policy: ${label} calldata too short for argument constraint at byte offset ${c.offset}.`;
+    }
+    const wordHex = argsHex.slice(start, start + 64);
+    if (c.type === 'address' && wordHex.slice(0, 24) !== '0'.repeat(24)) {
+      return `policy: ${label} argument at offset ${c.offset} has non-zero upper bits in address word.`;
+    }
+    const got = BigInt('0x' + wordHex);
+    const toBig = (val) => (c.type === 'address' ? BigInt(val) : BigInt(val));
+    if (c.op === 'in') {
+      const ok = c.value.some((v) => got === toBig(v));
+      if (!ok) return `policy: ${label} argument at offset ${c.offset} is not in allowed set.`;
+      continue;
+    }
+    const want = toBig(c.value);
+    if (c.op === 'eq' && got !== want) return `policy: ${label} argument at offset ${c.offset} must equal ${c.value}.`;
+    if (c.op === 'neq' && got === want) return `policy: ${label} argument at offset ${c.offset} must not equal ${c.value}.`;
+    if (c.op === 'gt' && !(got > want)) return `policy: ${label} argument at offset ${c.offset} must be > ${c.value}.`;
+    if (c.op === 'lt' && !(got < want)) return `policy: ${label} argument at offset ${c.offset} must be < ${c.value}.`;
+    if (c.op === 'gte' && !(got >= want)) return `policy: ${label} argument at offset ${c.offset} must be >= ${c.value}.`;
+    if (c.op === 'lte' && !(got <= want)) return `policy: ${label} argument at offset ${c.offset} exceeds max ${c.value}.`;
+  }
+  return '';
+}
+
+function hasRecipientArgConstraint(rule, offset) {
+  return Boolean(
+    rule &&
+      Array.isArray(rule.args) &&
+      rule.args.some((a) => a.offset === offset && (a.op === 'eq' || a.op === 'in')),
+  );
+}
+
+function buildAllowedSet(policy) {
+  const allowed = new Set((policy.allow_recipients || []).map((a) => String(a).toLowerCase()));
+  for (const tier of policy.recipient_tiers || []) {
+    for (const a of tier.addresses || []) allowed.add(String(a).toLowerCase());
+  }
+  for (const c of Object.keys(policy.contracts || {})) allowed.add(c.toLowerCase());
+  return allowed;
+}
+
+function addRecipientFlow(byRecipient, addr, { native = 0n, token = '', amount = 0n }) {
+  const k = String(addr).toLowerCase();
+  if (!byRecipient[k]) byRecipient[k] = { native: 0n, erc20: {} };
+  if (native > 0n) byRecipient[k].native += native;
+  if (token && amount > 0n) {
+    const t = token.toLowerCase();
+    byRecipient[k].erc20[t] = (byRecipient[k].erc20[t] || 0n) + amount;
+  }
+}
+
+/**
+ * Inspect all call legs (including recursive nested execute/executeBatch) and compute
+ * structured asset movement + policy errors.
+ */
+function inspectUserOp(op, policy) {
+  const sender = String(op.sender || '').toLowerCase();
+  if (!isAddress(sender)) return { error: 'policy: UserOp sender is missing.' };
+
+  let decoded;
+  try {
+    decoded = decodeCallData(op.callData);
+  } catch (e) {
+    return { error: `policy: malformed callData — ${(e && e.message) || e}` };
+  }
+  if (decoded.kind !== 'execute' && decoded.kind !== 'executeBatch') {
+    return { error: `policy: callData ${decoded.selector || '0x'} is not execute or executeBatch.` };
+  }
+  if (decoded.kind === 'execute' && decoded.operation !== 0) {
+    return { error: 'policy: execute operation must be 0. Delegatecall is refused.' };
+  }
+  const calls = decoded.calls || [];
+  if (!calls.length) return { error: 'policy: the UserOp has no calls.' };
+
+  const allowedSet = buildAllowedSet(policy);
+  const contracts = policy.contracts || {};
+  const enable = isEnableOp(op);
+
+  let native = 0n;
+  const ercTotals = new Map();
+  const spent = [];
+  const allow = [];
+  const byRecipient = {};
+
+  function walkCalls(list, depth) {
+    for (const c of list) {
+      const val = BigInt(c.value || 0n);
+      native += val;
+      const to = String(c.to || '').toLowerCase();
+      if (to === sender) return 'policy: a call to the Kernel itself is refused.';
+      if (to === ECDSA_VALIDATOR.toLowerCase()) return 'policy: a call to the owner validator is refused.';
+
+      const rawHex = String(c.data || '0x').replace(/^0x/i, '').toLowerCase();
+      const sel = rawHex.slice(0, 8);
+
+      // Session enable bare 4-byte selector call (runs before strict known-selector length checks).
+      if (depth === 0 && enable && rawHex.length === 8 && val === 0n) {
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        continue;
+      }
+
+      let inner;
+      try {
+        inner = decodeKnownInnerCall(c.data, depth);
+      } catch (e) {
+        return `policy: malformed inner call to ${to} — ${(e && e.message) || e}`;
+      }
+
+      if (inner.kind === 'disable' && to === SESSION_KEY_VALIDATOR.toLowerCase()) {
+        if (val !== 0n) return 'policy: session disable must send no ETH.';
+        continue;
+      }
+
+      // Check v2 selector/argument rule tree if configured for (to, sel).
+      const contractSpec = contracts[to];
+      const selRule = contractSpec && contractSpec.selectors && sel ? contractSpec.selectors[sel] : null;
+      if (selRule) {
+        if (selRule.max_value_wei != null && val > selRule.max_value_wei) {
+          return `policy: call value ${val} wei to ${to} selector 0x${sel} exceeds max_value_wei ${selRule.max_value_wei}.`;
+        }
+        const argErr = evalArgConstraints(rawHex.slice(8), selRule.args, `${to}:0x${sel}`);
+        if (argErr) return argErr;
+      }
+
+      if (inner.kind === 'empty') {
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+        continue;
+      }
+
+      if (inner.kind === 'nested') {
+        if (!selRule && !policy.allow_arbitrary_calls) {
+          return `policy: nested ${inner.nested.kind} call (0x${sel}) requires allow_arbitrary_calls or an explicit contracts rule.`;
+        }
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+        if (inner.nested.kind === 'execute' && inner.nested.operation !== 0) {
+          return 'policy: nested execute operation must be 0. Delegatecall is refused.';
+        }
+        const nestedCalls = inner.nested.calls || [];
+        if (!nestedCalls.length) return 'policy: nested executeBatch has no calls.';
+        const nestedErr = walkCalls(nestedCalls, depth + 1);
+        if (nestedErr) return nestedErr;
+        continue;
+      }
+
+      if (inner.kind === 'transfer') {
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        const recipOk = allowedSet.has(inner.to) || hasRecipientArgConstraint(selRule, 0);
+        if (!recipOk) return `policy: recipient ${inner.to} is not on the allowlist.`;
+        if (policy.max_erc20[to] == null && !selRule) {
+          return `policy: token ${to} has no max_erc20. Set a cap before transfer, approve, or increaseAllowance.`;
+        }
+        ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
+        spent.push([to, inner.amount]);
+        addRecipientFlow(byRecipient, inner.to, { token: to, amount: inner.amount });
+        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+        continue;
+      }
+
+      if (inner.kind === 'approve' || inner.kind === 'increaseAllowance') {
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        const recipOk = allowedSet.has(inner.spender) || hasRecipientArgConstraint(selRule, 0);
+        if (!recipOk) return `policy: recipient ${inner.spender} is not on the allowlist.`;
+        if (policy.max_erc20[to] == null && !selRule) {
+          return `policy: token ${to} has no max_erc20. Set a cap before transfer, approve, or increaseAllowance.`;
+        }
+        ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
+        allow.push([to, inner.spender, inner.amount, inner.kind === 'approve' ? 'set' : 'add']);
+        addRecipientFlow(byRecipient, inner.spender, { token: to, amount: inner.amount });
+        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+        continue;
+      }
+
+      if (inner.kind === 'transferFrom') {
+        if (!selRule && !policy.allow_arbitrary_calls) {
+          return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls or add a contracts rule.`;
+        }
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        const recipOk = allowedSet.has(inner.to) || hasRecipientArgConstraint(selRule, 32);
+        if (!recipOk) return `policy: recipient ${inner.to} is not on the allowlist.`;
+        if (policy.max_erc20[to] == null && !selRule) {
+          return `policy: token ${to} has no max_erc20. Set a cap before transferFrom.`;
+        }
+        ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
+        spent.push([to, inner.amount]);
+        addRecipientFlow(byRecipient, inner.to, { token: to, amount: inner.amount });
+        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+        continue;
+      }
+
+      if (inner.kind === 'permit') {
+        if (!selRule && !policy.allow_arbitrary_calls) {
+          return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls or add a contracts rule.`;
+        }
+        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+        const recipOk = allowedSet.has(inner.spender) || hasRecipientArgConstraint(selRule, 32);
+        if (!recipOk) return `policy: recipient ${inner.spender} is not on the allowlist.`;
+        if (policy.max_erc20[to] == null && !selRule) {
+          return `policy: token ${to} has no max_erc20. Set a cap before permit.`;
+        }
+        ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
+        allow.push([to, inner.spender, inner.amount, 'set']);
+        addRecipientFlow(byRecipient, inner.spender, { token: to, amount: inner.amount });
+        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+        continue;
+      }
+
+      if (inner.kind === 'withdrawTo') {
+        if (!allowedSet.has(inner.to)) return `policy: recipient ${inner.to} is not on the allowlist.`;
+        native += inner.amount;
+        addRecipientFlow(byRecipient, inner.to, { native: inner.amount });
+        continue;
+      }
+
+      // Unknown / custom selector.
+      if (!selRule && !policy.allow_arbitrary_calls) {
+        return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls to permit other calls to an allowlisted contract.`;
+      }
+      if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
+      if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
+    }
+    return '';
+  }
+
+  const walkErr = walkCalls(calls, 0);
+  if (walkErr) return { error: walkErr };
+
+  const prefund = requiredPrefund(
+    bi(op.callGasLimit),
+    bi(op.verificationGasLimit),
+    bi(op.preVerificationGas),
+    bi(op.maxFeePerGas),
+  );
+  native += prefund;
+
+  return {
+    error: '',
+    move: { native, prefund, spent, allow, byRecipient },
+    ercTotals,
+  };
+}
+
+function checkPortfolioCap(move, baseAgg, pct, snapshot, label, failClosed) {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return failClosed ? `policy: ${label} requires a balance snapshot (fail-closed).` : '';
+  }
+  const totalNative = (baseAgg ? baseAgg.native : 0n) + move.native;
+  const totalTokens = new Map();
+  if (baseAgg) {
+    for (const [tok, amt] of Object.entries(baseAgg.spent || {})) {
+      totalTokens.set(tok, amt);
+    }
+  }
+  for (const [tok, amt] of move.spent) {
+    totalTokens.set(tok, (totalTokens.get(tok) || 0n) + amt);
+  }
+
+  if (snapshot.usd && typeof snapshot.usd.totalUsd === 'number' && snapshot.usd.totalUsd > 0) {
+    const totalUsd = snapshot.usd.totalUsd;
+    let spendUsd = 0;
+    if (totalNative > 0n) {
+      const natBal = BigInt(snapshot.nativeWei || 0);
+      if (natBal <= 0n || typeof snapshot.usd.nativeUsd !== 'number') {
+        if (failClosed) return `policy: ${label} cannot price native ETH outflow (fail-closed).`;
+      } else {
+        spendUsd += (Number(totalNative) / Number(natBal)) * snapshot.usd.nativeUsd;
+      }
+    }
+    for (const [tok, amt] of totalTokens) {
+      if (amt <= 0n) continue;
+      const tokBal = BigInt((snapshot.tokens && snapshot.tokens[tok]) || 0);
+      const tokUsd = snapshot.usd.tokensUsd && snapshot.usd.tokensUsd[tok];
+      if (tokBal <= 0n || typeof tokUsd !== 'number') {
+        if (failClosed) return `policy: ${label} cannot price token ${tok} outflow (fail-closed).`;
+      } else {
+        spendUsd += (Number(amt) / Number(tokBal)) * tokUsd;
+      }
+    }
+    const usedPct = (spendUsd / totalUsd) * 100;
+    if (usedPct > pct) {
+      return `policy: ${label} USD outflow (${usedPct.toFixed(2)}%) exceeds ${pct}% portfolio cap.`;
+    }
+    return '';
+  }
+
+  // Exact integer basis-point ratio check per asset when USD marks are not provided.
+  const bps = BigInt(Math.round(pct * 100));
+  if (totalNative > 0n) {
+    const natBal = snapshot.nativeWei != null ? BigInt(snapshot.nativeWei) : 0n;
+    if (natBal <= 0n) {
+      if (failClosed) return `policy: ${label} missing nativeWei balance in snapshot (fail-closed).`;
+    } else if (totalNative * 10000n > natBal * bps) {
+      return `policy: ${label} native outflow ${totalNative} wei exceeds ${pct}% of balance ${natBal} wei.`;
+    }
+  }
+  for (const [tok, amt] of totalTokens) {
+    if (amt <= 0n) continue;
+    const tokBal = snapshot.tokens && snapshot.tokens[tok] != null ? BigInt(snapshot.tokens[tok]) : 0n;
+    if (tokBal <= 0n) {
+      if (failClosed) return `policy: ${label} missing token ${tok} balance in snapshot (fail-closed).`;
+    } else if (amt * 10000n > tokBal * bps) {
+      return `policy: ${label} token ${tok} outflow ${amt} exceeds ${pct}% of balance ${tokBal}.`;
+    }
+  }
+  return '';
+}
+
+function checkRecipientTierPerOp(move, policy) {
+  const tiers = policy.recipient_tiers || [];
+  if (!tiers.length) return '';
+  for (const [addr, flow] of Object.entries(move.byRecipient || {})) {
+    for (const tier of tiers) {
+      if (!tier.addresses.includes(addr)) continue;
+      if (tier.max_native_per_op_wei != null && flow.native > tier.max_native_per_op_wei) {
+        return `policy: native send ${flow.native} wei to ${addr} exceeds recipient tier "${tier.name}" per-op cap ${tier.max_native_per_op_wei}.`;
+      }
+      for (const [tok, amt] of Object.entries(flow.erc20 || {})) {
+        if (tier.max_erc20_per_op[tok] != null && amt > tier.max_erc20_per_op[tok]) {
+          return `policy: token ${tok} send ${amt} to ${addr} exceeds recipient tier "${tier.name}" per-op cap ${tier.max_erc20_per_op[tok]}.`;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+export function policyCheck(op, policy = loadPolicy(), opts = {}) {
   if (!policy || policy.missing) return 'policy: no policy.json. Copy mcp/policy.example.json and set allow_recipients before signing.';
-  if (!policy.allow_recipients.length) return 'policy: allow_recipients is empty. Name every address this agent may pay.';
+  const allowedSet = buildAllowedSet(policy);
+  if (!allowedSet.size) return 'policy: allow_recipients is empty. Name every address this agent may pay.';
   if (policy.max_native_wei == null) {
     return 'policy: set max_native_wei. It caps ETH out, EntryPoint withdrawTo, and the UserOp prefund.';
   }
-  const sender = String(op.sender || '').toLowerCase();
-  if (!isAddress(sender)) return 'policy: UserOp sender is missing.';
-  const decoded = decodeCallData(op.callData);
-  if (decoded.kind !== 'execute' && decoded.kind !== 'executeBatch') {
-    return `policy: callData ${decoded.selector || '0x'} is not execute or executeBatch.`;
-  }
-  if (decoded.kind === 'execute' && decoded.operation !== 0) {
-    return 'policy: execute operation must be 0. Delegatecall is refused.';
-  }
-  const calls = decoded.calls || [];
-  if (!calls.length) return 'policy: the UserOp has no calls.';
-  const recips = new Set();
-  const enable = isEnableOp(op);
-  let native = 0n;
-  const erc = new Map();
-  for (const c of calls) {
-    native += BigInt(c.value || 0n);
-    const to = String(c.to || '').toLowerCase();
-    if (to === sender) return 'policy: a call to the Kernel itself is refused.';
-    if (to === ECDSA_VALIDATOR.toLowerCase()) return 'policy: a call to the owner validator is refused.';
-    const h = String(c.data || '').replace(/^0x/i, '');
-    const sel = h.slice(0, 8);
-    if (sel === DISABLE_SEL && to === SESSION_KEY_VALIDATOR.toLowerCase()) {
-      if (BigInt(c.value || 0n) !== 0n) return 'policy: session disable must send no ETH.';
-      continue;
+
+  // Gas limits check (v2).
+  if (policy.gas_limits) {
+    const maxFee = bi(op.maxFeePerGas);
+    const maxPrio = bi(op.maxPriorityFeePerGas);
+    if (policy.gas_limits.max_fee_per_gas_wei != null && maxFee > policy.gas_limits.max_fee_per_gas_wei) {
+      return `policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${policy.gas_limits.max_fee_per_gas_wei}.`;
     }
-    if (enable && h.length === 8 && BigInt(c.value || 0n) === 0n) {
-      if (!policy.allow_recipients.includes(to)) return `policy: recipient ${to} is not on the allowlist.`;
-      continue;
+    if (policy.gas_limits.max_priority_fee_per_gas_wei != null && maxPrio > policy.gas_limits.max_priority_fee_per_gas_wei) {
+      return `policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${policy.gas_limits.max_priority_fee_per_gas_wei}.`;
     }
-    if (
-      sel &&
-      sel !== TRANSFER_SEL &&
-      sel !== APPROVE_SEL &&
-      sel !== INCREASE_SEL &&
-      sel !== WITHDRAW_SEL &&
-      !policy.allow_arbitrary_calls
-    ) {
-      return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls to permit other calls to an allowlisted contract.`;
-    }
-    for (const r of innerRecipients(c)) if (r) recips.add(String(r).toLowerCase());
-    if ((sel === TRANSFER_SEL || sel === APPROVE_SEL || sel === INCREASE_SEL) && h.length >= 136) {
-      const amt = wordAmt(h, 72);
-      const tok = String(c.to).toLowerCase();
-      if (policy.max_erc20[tok] == null) {
-        return `policy: token ${tok} has no max_erc20. Set a cap before transfer, approve, or increaseAllowance.`;
-      }
-      erc.set(tok, (erc.get(tok) || 0n) + amt);
-    }
-    if (sel === WITHDRAW_SEL && h.length >= 136) native += wordAmt(h, 72);
   }
-  for (const r of recips) {
-    if (!policy.allow_recipients.includes(r)) return `policy: recipient ${r} is not on the allowlist.`;
+
+  const res = inspectUserOp(op, policy);
+  if (res.error) return res.error;
+  const { move, ercTotals } = res;
+
+  if (policy.gas_limits && policy.gas_limits.max_prefund_wei != null && move.prefund > policy.gas_limits.max_prefund_wei) {
+    return `policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${policy.gas_limits.max_prefund_wei}.`;
   }
-  native += requiredPrefund(bi(op.callGasLimit), bi(op.verificationGasLimit), bi(op.preVerificationGas), bi(op.maxFeePerGas));
-  if (native > policy.max_native_wei) {
-    return `policy: native+deposit+prefund ${native} wei exceeds max_native_wei ${policy.max_native_wei}.`;
+
+  if (move.native > policy.max_native_wei) {
+    return `policy: native+deposit+prefund ${move.native} wei exceeds max_native_wei ${policy.max_native_wei}.`;
   }
-  for (const [t, amt] of erc) {
+  for (const [t, amt] of ercTotals) {
     if (policy.max_erc20[t] != null && amt > policy.max_erc20[t]) {
       return `policy: token ${t} amount ${amt} exceeds max_erc20.`;
     }
   }
+
+  // Single-op sanity against rolling windows.
+  for (const [durKey, win] of Object.entries(policy.windows || {})) {
+    if (win.max_native_wei != null && move.native > win.max_native_wei) {
+      return `policy: native+prefund ${move.native} wei exceeds ${durKey} window cap ${win.max_native_wei}.`;
+    }
+    if (win.max_prefund_wei != null && move.prefund > win.max_prefund_wei) {
+      return `policy: prefund ${move.prefund} wei exceeds ${durKey} window prefund cap ${win.max_prefund_wei}.`;
+    }
+    for (const [t, amt] of ercTotals) {
+      if (win.max_erc20[t] != null && amt > win.max_erc20[t]) {
+        return `policy: token ${t} amount ${amt} exceeds ${durKey} window cap ${win.max_erc20[t]}.`;
+      }
+    }
+  }
+
+  const tierErr = checkRecipientTierPerOp(move, policy);
+  if (tierErr) return tierErr;
+
+  if (policy.portfolio_caps && policy.portfolio_caps.max_pct_per_op != null) {
+    const pErr = checkPortfolioCap(
+      move,
+      null,
+      policy.portfolio_caps.max_pct_per_op,
+      opts.balanceSnapshot,
+      'portfolio_caps.max_pct_per_op',
+      policy.portfolio_caps.fail_closed,
+    );
+    if (pErr) return pErr;
+  }
+
   return '';
 }
 
@@ -369,18 +685,32 @@ export function sessionCovers(op, session) {
   if (session.validUntil && Number(session.validUntil) < 0xfffffffffffe && now > Number(session.validUntil)) {
     return 'session expired';
   }
+  let decoded;
+  try {
+    decoded = decodeCallData(op.callData);
+  } catch (e) {
+    return `session: malformed callData (${(e && e.message) || e})`;
+  }
   if (session.unrestricted) {
-    const decoded = decodeCallData(op.callData);
     if (decoded.kind === 'execute' && decoded.operation !== 0) return 'session: execute operation must be 0';
     return '';
   }
-  const decoded = decodeCallData(op.callData);
   if (decoded.kind !== 'execute' && decoded.kind !== 'executeBatch') {
     return 'session: calldata is not execute or executeBatch';
   }
   if (decoded.kind === 'execute' && decoded.operation !== 0) return 'session: execute operation must be 0';
   const calls = decoded.calls || [];
   if (!calls.length) return 'session: no calls';
+
+  if (Array.isArray(session.permissions) && session.permissions.length > 0) {
+    const perms = sessionPermissions(session);
+    for (const c of calls) {
+      const ok = perms.some((p) => permissionMatchesCall(p, c));
+      if (!ok) return `session: no compiled permission matches call to ${c.to}`;
+    }
+    return '';
+  }
+
   const targets = (session.targets || []).map((t) => String(t).toLowerCase());
   const sels = (session.selectors || []).map((s) => String(s).replace(/^0x/i, '').toLowerCase().padEnd(8, '0').slice(0, 8));
   const maxVal = session.valueLimit == null ? null : BigInt(session.valueLimit);
@@ -395,107 +725,18 @@ export function sessionCovers(op, session) {
   return '';
 }
 
-function spendPath() {
-  return join(blacksmithHome(), 'spend.json');
-}
-
-function loadSpend() {
-  try {
-    const j = JSON.parse(readFileSync(spendPath(), 'utf8'));
-    const spent = {};
-    const allow = {};
-    for (const [k, v] of Object.entries(j.spent || {})) spent[k] = BigInt(v);
-    for (const [tok, sp] of Object.entries(j.allow || {})) {
-      allow[tok] = {};
-      for (const [s, v] of Object.entries(sp || {})) allow[tok][s] = BigInt(v);
-    }
-    return { native: BigInt(j.native || 0), spent, allow, ops: { ...(j.ops || {}) } };
-  } catch {
-    return { native: 0n, spent: {}, allow: {}, ops: {} };
-  }
-}
-
-function saveSpend(book) {
-  const spent = {};
-  const allow = {};
-  for (const [k, v] of Object.entries(book.spent)) spent[k] = v.toString();
-  for (const [tok, sp] of Object.entries(book.allow)) {
-    allow[tok] = {};
-    for (const [s, v] of Object.entries(sp)) allow[tok][s] = v.toString();
-  }
-  const path = spendPath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ native: book.native.toString(), spent, allow, ops: book.ops }) + '\n', { mode: 0o600 });
-  chmodSync(path, 0o600);
-}
-
-function movement(op) {
-  const decoded = decodeCallData(op.callData);
-  let native = 0n;
-  const spent = [];
-  const allow = [];
-  for (const c of decoded.calls || []) {
-    native += BigInt(c.value || 0n);
-    const h = String(c.data || '').replace(/^0x/i, '');
-    const sel = h.slice(0, 8);
-    if (sel === TRANSFER_SEL && h.length >= 136) spent.push([String(c.to).toLowerCase(), wordAmt(h, 72)]);
-    if ((sel === APPROVE_SEL || sel === INCREASE_SEL) && h.length >= 136) {
-      allow.push([
-        String(c.to).toLowerCase(),
-        ('0x' + h.slice(32, 72)).toLowerCase(),
-        wordAmt(h, 72),
-        sel === APPROVE_SEL ? 'set' : 'add',
-      ]);
-    }
-    if (sel === WITHDRAW_SEL && h.length >= 136) native += wordAmt(h, 72);
-  }
-  native += requiredPrefund(bi(op.callGasLimit), bi(op.verificationGasLimit), bi(op.preVerificationGas), bi(op.maxFeePerGas));
-  return { native, spent, allow };
-}
-
-/** Signed-but-unsent moves per spend.json path. Only this process can broadcast them, since the signature never leaves it. */
-const heldBy = new Map();
-
-function openBook() {
-  const key = spendPath();
-  if (!heldBy.has(key)) heldBy.set(key, {});
-  return { base: loadSpend(), held: heldBy.get(key) };
-}
-
-function applyMove(book, h, move) {
-  if (book.ops[h]) return;
-  book.native += move.native;
-  for (const [tok, amt] of move.spent) book.spent[tok] = (book.spent[tok] || 0n) + amt;
-  for (const [tok, spender, amt, kind] of move.allow) {
-    if (!book.allow[tok]) book.allow[tok] = {};
-    const cur = book.allow[tok][spender] || 0n;
-    book.allow[tok][spender] = kind === 'set' ? amt : cur + amt;
-  }
-  book.ops[h] = true;
-}
-
-function viewSpend(row) {
-  const book = {
-    native: row.base.native,
-    spent: { ...row.base.spent },
-    allow: {},
-    ops: { ...row.base.ops },
-  };
-  for (const [tok, sp] of Object.entries(row.base.allow)) book.allow[tok] = { ...sp };
-  for (const [h, move] of Object.entries(row.held)) applyMove(book, h, move);
-  return book;
-}
-
-function overCap(book, move, policy) {
+function overLifetimeCap(book, move, policy) {
   const nextNative = book.native + move.native;
   if (nextNative > policy.max_native_wei) {
     return `policy: lifetime native+prefund ${nextNative} wei exceeds max_native_wei ${policy.max_native_wei}. spend.json holds the running total.`;
   }
   for (const [tok, amt] of move.spent) {
+    if (policy.max_erc20[tok] == null) continue;
     const next = (book.spent[tok] || 0n) + amt;
     if (next > policy.max_erc20[tok]) return `policy: lifetime transfer of ${tok} would be ${next}, above max_erc20.`;
   }
   for (const [tok, spender, amt, kind] of move.allow) {
+    if (policy.max_erc20[tok] == null) continue;
     const cur = (book.allow[tok] && book.allow[tok][spender]) || 0n;
     const next = kind === 'set' ? amt : cur + amt;
     if (next > policy.max_erc20[tok]) return `policy: allowance of ${tok} for ${spender} would be ${next}, above max_erc20.`;
@@ -503,25 +744,211 @@ function overCap(book, move, policy) {
   return '';
 }
 
-/** Lifetime ceiling, read fresh from spend.json on every call. Signing holds the amount in this process.
- * commit writes it to spend.json, and a live submit commits before broadcast: a failed broadcast still counts,
- * so a crash cannot lose a spend. The same userOpHash is counted once, so a retry does not spend the cap twice. */
-export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = false) {
-  const denied = policyCheck(op, policy);
+function checkRollingWindows(activeEntries, move, policy, now) {
+  for (const [durKey, win] of Object.entries(policy.windows || {})) {
+    const agg = aggregateWindow(activeEntries, { now, windowMs: win.seconds * 1000 });
+    if (win.max_native_wei != null && agg.native + move.native > win.max_native_wei) {
+      return `policy: rolling ${durKey} native+prefund ${agg.native + move.native} wei exceeds window cap ${win.max_native_wei}.`;
+    }
+    if (win.max_prefund_wei != null && agg.prefund + move.prefund > win.max_prefund_wei) {
+      return `policy: rolling ${durKey} prefund ${agg.prefund + move.prefund} wei exceeds window cap ${win.max_prefund_wei}.`;
+    }
+    for (const [tok, amt] of move.spent) {
+      if (win.max_erc20[tok] != null && (agg.spent[tok] || 0n) + amt > win.max_erc20[tok]) {
+        return `policy: rolling ${durKey} transfer of ${tok} would be ${(agg.spent[tok] || 0n) + amt}, above window cap ${win.max_erc20[tok]}.`;
+      }
+    }
+    for (const [tok, spender, amt, kind] of move.allow) {
+      if (win.max_erc20[tok] == null) continue;
+      const cur = (agg.allow[tok] && agg.allow[tok][spender]) || 0n;
+      const next = kind === 'set' ? amt : cur + amt;
+      if (next > win.max_erc20[tok]) {
+        return `policy: rolling ${durKey} allowance of ${tok} for ${spender} would be ${next}, above window cap ${win.max_erc20[tok]}.`;
+      }
+    }
+  }
+  return '';
+}
+
+function checkRecipientTierWindows(activeEntries, move, policy, now) {
+  const tiers = policy.recipient_tiers || [];
+  if (!tiers.length) return '';
+  for (const [addr, flow] of Object.entries(move.byRecipient || {})) {
+    for (const tier of tiers) {
+      if (!tier.addresses.includes(addr)) continue;
+      for (const [durKey, spec] of Object.entries(tier.max_native_window_wei || {})) {
+        if (flow.native <= 0n) continue;
+        const agg = aggregateWindow(activeEntries, { now, windowMs: spec.seconds * 1000 });
+        const prev = (agg.byRecipient[addr] && agg.byRecipient[addr].native) || 0n;
+        if (prev + flow.native > spec.limit) {
+          return `policy: rolling ${durKey} native send ${prev + flow.native} wei to ${addr} exceeds recipient tier "${tier.name}" cap ${spec.limit}.`;
+        }
+      }
+      for (const [durKey, spec] of Object.entries(tier.max_erc20_window || {})) {
+        for (const [tok, amt] of Object.entries(flow.erc20 || {})) {
+          if (spec.tokens[tok] == null) continue;
+          const agg = aggregateWindow(activeEntries, { now, windowMs: spec.seconds * 1000 });
+          const prev = (agg.byRecipient[addr] && agg.byRecipient[addr].erc20 && agg.byRecipient[addr].erc20[tok]) || 0n;
+          if (prev + amt > spec.tokens[tok]) {
+            return `policy: rolling ${durKey} token ${tok} send ${prev + amt} to ${addr} exceeds recipient tier "${tier.name}" cap ${spec.tokens[tok]}.`;
+          }
+        }
+      }
+    }
+  }
+  return '';
+}
+
+function checkRateBucket(activeEntries, bucket, { now, chainId, session, label }) {
+  if (!bucket) return '';
+  const filter = {
+    now,
+    chainId: chainId != null ? chainId : null,
+    session: session || '',
+  };
+  if (bucket.max_ops_per_hour != null) {
+    const agg = aggregateWindow(activeEntries, { ...filter, windowMs: 3600 * 1000 });
+    if (agg.opCount >= bucket.max_ops_per_hour) {
+      return `policy: rate limit exceeded (${label}: ${agg.opCount}/${bucket.max_ops_per_hour} ops in 1h).`;
+    }
+  }
+  if (bucket.max_ops_per_day != null) {
+    const agg = aggregateWindow(activeEntries, { ...filter, windowMs: 86400 * 1000 });
+    if (agg.opCount >= bucket.max_ops_per_day) {
+      return `policy: rate limit exceeded (${label}: ${agg.opCount}/${bucket.max_ops_per_day} ops in 24h).`;
+    }
+  }
+  if (bucket.interval_seconds != null && bucket.max_ops != null) {
+    const agg = aggregateWindow(activeEntries, { ...filter, windowMs: bucket.interval_seconds * 1000 });
+    if (agg.opCount >= bucket.max_ops) {
+      return `policy: rate limit exceeded (${label}: ${agg.opCount}/${bucket.max_ops} ops in ${bucket.interval_seconds}s).`;
+    }
+  }
+  if (bucket.min_seconds_between_ops != null) {
+    const agg = aggregateWindow(activeEntries, { ...filter, windowMs: bucket.min_seconds_between_ops * 1000 });
+    if (agg.lastOpTs && now - agg.lastOpTs < bucket.min_seconds_between_ops * 1000) {
+      return `policy: rate limit cooldown (${label}: wait at least ${bucket.min_seconds_between_ops}s between UserOps).`;
+    }
+  }
+  return '';
+}
+
+function checkRateLimits(activeEntries, policy, { now, chainId, session }) {
+  const rl = policy.rate_limits;
+  if (!rl) return '';
+
+  const globalErr = checkRateBucket(activeEntries, rl, { now, label: 'global' });
+  if (globalErr) return globalErr;
+
+  if (rl.per_chain && chainId != null) {
+    const chainBucket = rl.per_chain[String(Number(chainId))];
+    if (chainBucket) {
+      const err = checkRateBucket(activeEntries, chainBucket, {
+        now,
+        chainId: Number(chainId),
+        label: `chain ${chainId}`,
+      });
+      if (err) return err;
+    }
+  }
+
+  if (rl.per_session && session) {
+    const err = checkRateBucket(activeEntries, rl.per_session, {
+      now,
+      session,
+      label: `session ${session}`,
+    });
+    if (err) return err;
+  }
+
+  for (const rule of rl.custom || []) {
+    const err = checkRateBucket(activeEntries, rule, {
+      now,
+      chainId: rule.scope === 'chain' ? chainId : null,
+      session: rule.scope === 'session' ? session : '',
+      label: `${rule.scope} ${rule.interval_seconds}s`,
+    });
+    if (err) return err;
+  }
+
+  return '';
+}
+
+/**
+ * Atomic, file-locked spend reservation and commit against spend.jsonl (+ spend.json snapshot).
+ * Both commit=false (holds) and commit=true (commits) are serialized across processes via spend.lock.
+ * The same userOpHash is counted once, so retries and hold->commit transitions never double-count.
+ */
+export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = false, opts = {}) {
+  const denied = policyCheck(op, policy, opts);
   if (denied) return denied;
   const h = String(userOpHash || '').toLowerCase();
   if (!/^0x[0-9a-f]{64}$/.test(h)) return 'policy: userOpHash is missing.';
-  const row = openBook();
-  const move = row.held[h] || movement(op);
-  delete row.held[h];
-  if (row.base.ops[h]) return '';
-  const deniedCap = overCap(viewSpend(row), move, policy);
-  if (deniedCap) return deniedCap;
-  if (!commit) {
-    row.held[h] = move;
+
+  const inspected = inspectUserOp(op, policy);
+  if (inspected.error) return inspected.error;
+  const move = inspected.move;
+
+  const homeDir = blacksmithHome();
+  const now = opts.now != null ? Number(opts.now) : Date.now();
+  const chainId = opts.chainId != null ? Number(opts.chainId) : null;
+  const session = opts.session ? String(opts.session).toLowerCase() : '';
+
+  return withSpendLock(homeDir, () => {
+    const records = readLedgerRecords(homeDir);
+    const legacy = readLegacySpend(homeDir);
+    const { committed, active } = resolveActiveEntries(records, { now, excludeOpHash: h });
+
+    // Idempotent retry for an already-committed userOpHash.
+    if (committed.has(h) || (legacy && legacy.ops && legacy.ops[h])) {
+      return '';
+    }
+
+    const lifetimeBook = buildLifetimeBook(active, legacy);
+    const deniedLifetime = overLifetimeCap(lifetimeBook, move, policy);
+    if (deniedLifetime) return deniedLifetime;
+
+    const deniedWindow = checkRollingWindows(active, move, policy, now);
+    if (deniedWindow) return deniedWindow;
+
+    const deniedTierWin = checkRecipientTierWindows(active, move, policy, now);
+    if (deniedTierWin) return deniedTierWin;
+
+    const deniedRate = checkRateLimits(active, policy, { now, chainId, session });
+    if (deniedRate) return deniedRate;
+
+    if (policy.portfolio_caps && policy.portfolio_caps.max_pct_window) {
+      for (const [durKey, spec] of Object.entries(policy.portfolio_caps.max_pct_window)) {
+        const agg = aggregateWindow(active, { now, windowMs: spec.seconds * 1000 });
+        const pErr = checkPortfolioCap(
+          move,
+          agg,
+          spec.pct,
+          opts.balanceSnapshot,
+          `portfolio_caps.max_pct_window.${durKey}`,
+          policy.portfolio_caps.fail_closed,
+        );
+        if (pErr) return pErr;
+      }
+    }
+
+    const record = {
+      type: commit ? 'commit' : 'hold',
+      opHash: h,
+      ts: now,
+      chainId,
+      session,
+      ...serializeMove(move),
+    };
+    appendLedgerRecord(homeDir, record);
+
+    if (commit) {
+      // Update backwards-compatible spend.json snapshot from committed entries + legacy floor.
+      const committedOnly = [...committed.values(), record];
+      const nextBook = buildLifetimeBook(committedOnly, legacy);
+      writeLegacySpend(homeDir, nextBook);
+    }
+
     return '';
-  }
-  applyMove(row.base, h, move);
-  saveSpend(row.base);
-  return '';
+  });
 }

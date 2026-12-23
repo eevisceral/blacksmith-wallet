@@ -5,6 +5,7 @@ import { encryptKeystore, privateToAddress, randomPrivateKeyBytes } from './eth-
 import { blacksmithHome, loadPolicy } from './policy.mjs';
 import { castKeyAddress } from './cast-sign.mjs';
 import { readPassphrase, withPasswordFile } from './keystore.mjs';
+import { compilePolicyToSessionPerms, sessionPermissions } from './session-merkle.mjs';
 
 let sessionMem = null;
 
@@ -41,11 +42,38 @@ export function sessionStatus() {
 export function sessionCreate(opts = {}) {
   const pass = opts.pass || readPassphrase();
   if (!pass) throw new Error('Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).');
-  if (opts.unrestricted === true && !loadPolicy(opts.policyOpts).allow_unrestricted_session) {
+  const pol = opts.unrestricted === true || opts.fromPolicy === true ? loadPolicy(opts.policyOpts) : null;
+  if (opts.unrestricted === true && !pol.allow_unrestricted_session) {
     throw new Error('An unrestricted session key is owner-equivalent on chain. Set allow_unrestricted_session true in policy.json to create one.');
   }
-  const targets = Array.isArray(opts.targets) ? opts.targets : [];
-  const sels = Array.isArray(opts.selectors) ? opts.selectors : [];
+
+  let compiled = null;
+  let permissions = Array.isArray(opts.permissions) && opts.permissions.length ? opts.permissions : null;
+  if (opts.fromPolicy === true && !permissions) {
+    compiled = compilePolicyToSessionPerms(pol, { validAfter: opts.validAfter || 0 });
+    permissions = compiled.permissions;
+    if (!permissions.length) {
+      throw new Error('policy.json has no compilable on-chain session permissions (add contracts.<addr>.selectors or max_erc20 + allow_recipients).');
+    }
+  }
+
+  let normalizedPerms = null;
+  let targets = Array.isArray(opts.targets) ? opts.targets : [];
+  let sels = Array.isArray(opts.selectors) ? opts.selectors : [];
+  if (permissions) {
+    normalizedPerms = sessionPermissions({ permissions }).map((p) => ({
+      index: p.index,
+      target: p.target,
+      sig: p.sig,
+      valueLimit: p.valueLimit.toString(),
+      rules: p.rules,
+      executionRule: p.executionRule,
+      operation: p.operation,
+    }));
+    if (!targets.length) targets = [...new Set(normalizedPerms.map((p) => p.target))];
+    if (!sels.length) sels = [...new Set(normalizedPerms.map((p) => p.sig))];
+  }
+
   if (!targets.length || !sels.length) {
     throw new Error('Pass targets and selectors. Session enable runs a call to a target with its selector, so even an unrestricted session needs one.');
   }
@@ -65,10 +93,12 @@ export function sessionCreate(opts = {}) {
     raw.fill(0);
   }
   const rec = {
+    schemaVersion: normalizedPerms ? 2 : 1,
     keystore,
     unrestricted: opts.unrestricted === true,
-    targets: opts.targets || [],
-    selectors: opts.selectors || [],
+    targets,
+    selectors: sels,
+    ...(normalizedPerms ? { permissions: normalizedPerms } : {}),
     valueLimit: opts.valueLimit != null ? String(opts.valueLimit) : null,
     validAfter: opts.validAfter || 0,
     validUntil: opts.validUntil || 0xfffffffffffe,
@@ -78,7 +108,13 @@ export function sessionCreate(opts = {}) {
   doc.keys = doc.keys || [];
   doc.keys.push(rec);
   saveDisk(doc);
-  return { address, unrestricted: rec.unrestricted, validUntil: rec.validUntil };
+  return {
+    address,
+    unrestricted: rec.unrestricted,
+    validUntil: rec.validUntil,
+    ...(normalizedPerms ? { permissionsCount: normalizedPerms.length } : {}),
+    ...(compiled ? { warnings: compiled.warnings } : {}),
+  };
 }
 
 export function sessionUnlock(address) {
@@ -93,6 +129,7 @@ export function sessionUnlock(address) {
     unrestricted: rec.unrestricted,
     targets: rec.targets,
     selectors: rec.selectors,
+    ...(rec.permissions ? { permissions: rec.permissions } : {}),
     valueLimit: rec.valueLimit,
     validAfter: rec.validAfter,
     validUntil: rec.validUntil,
@@ -108,6 +145,7 @@ export function unlockedSession() {
     unrestricted: sessionMem.unrestricted,
     targets: sessionMem.targets,
     selectors: sessionMem.selectors,
+    ...(sessionMem.permissions ? { permissions: sessionMem.permissions } : {}),
     valueLimit: sessionMem.valueLimit,
     validAfter: sessionMem.validAfter,
     validUntil: sessionMem.validUntil,

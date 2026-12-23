@@ -1,0 +1,361 @@
+/**
+ * Strict Policy Engine v1 / v2 schema parser and validator.
+ * Rejects unrecognized top-level keys in v2 (fail-closed). Zero npm dependencies.
+ */
+import { isAddress } from '../onchain-ui/kernel.mjs';
+import { OP_TO_PARAM_CONDITION } from './session-merkle.mjs';
+
+const KNOWN_POLICY_KEYS = new Set([
+  'version',
+  'max_native_wei',
+  'max_erc20',
+  'allow_recipients',
+  'require_dry_run_first',
+  'allow_arbitrary_calls',
+  'allow_unrestricted_session',
+  'require_signed_policy',
+  'windows',
+  'rate_limits',
+  'contracts',
+  'recipient_tiers',
+  'portfolio_caps',
+  'gas_limits',
+]);
+
+const V2_ONLY_KEYS = new Set([
+  'windows',
+  'rate_limits',
+  'contracts',
+  'recipient_tiers',
+  'portfolio_caps',
+  'gas_limits',
+]);
+
+export function parseDurationSeconds(dur) {
+  const s = String(dur || '').trim().toLowerCase();
+  const m = /^(\d+)(s|m|h|d)$/.exec(s);
+  if (!m) throw new Error(`policy: invalid duration "${dur}" (use e.g. "60s", "15m", "1h", "24h", "7d").`);
+  const n = Number(m[1]);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`policy: duration "${dur}" must be positive.`);
+  const mult = m[2] === 's' ? 1 : m[2] === 'm' ? 60 : m[2] === 'h' ? 3600 : 86400;
+  return n * mult;
+}
+
+function parseNonNegBigInt(v, label) {
+  if (v == null || v === '') return null;
+  let b;
+  try {
+    b = BigInt(v);
+  } catch {
+    throw new Error(`policy: ${label} must be an integer string or number.`);
+  }
+  if (b < 0n) throw new Error(`policy: ${label} must be non-negative.`);
+  return b;
+}
+
+function parsePosInt(v, label) {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`policy: ${label} must be a positive integer.`);
+  return n;
+}
+
+function parseErc20Map(obj, label) {
+  const out = {};
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (!isAddress(k)) throw new Error(`policy: ${label} contains invalid token address "${k}".`);
+    out[k.toLowerCase()] = parseNonNegBigInt(v, `${label}[${k}]`);
+  }
+  return out;
+}
+
+function parseWindows(raw) {
+  const out = {};
+  if (!raw) return out;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: windows must be an object.');
+  for (const [durKey, spec] of Object.entries(raw)) {
+    const seconds = parseDurationSeconds(durKey);
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      throw new Error(`policy: windows["${durKey}"] must be an object.`);
+    }
+    out[durKey] = {
+      key: durKey,
+      seconds,
+      max_native_wei: parseNonNegBigInt(spec.max_native_wei, `windows.${durKey}.max_native_wei`),
+      max_prefund_wei: parseNonNegBigInt(spec.max_prefund_wei, `windows.${durKey}.max_prefund_wei`),
+      max_erc20: parseErc20Map(spec.max_erc20, `windows.${durKey}.max_erc20`),
+    };
+  }
+  return out;
+}
+
+function parseRateBucket(raw, label) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`policy: ${label} must be an object.`);
+  }
+  const out = {};
+  if (raw.max_ops_per_hour != null) out.max_ops_per_hour = parsePosInt(raw.max_ops_per_hour, `${label}.max_ops_per_hour`);
+  if (raw.max_ops_per_day != null) out.max_ops_per_day = parsePosInt(raw.max_ops_per_day, `${label}.max_ops_per_day`);
+  if (raw.min_seconds_between_ops != null) {
+    out.min_seconds_between_ops = parsePosInt(raw.min_seconds_between_ops, `${label}.min_seconds_between_ops`);
+  }
+  if (raw.interval_seconds != null || raw.max_ops != null) {
+    out.interval_seconds = parsePosInt(raw.interval_seconds, `${label}.interval_seconds`);
+    out.max_ops = parsePosInt(raw.max_ops, `${label}.max_ops`);
+  }
+  return out;
+}
+
+function parseRateLimits(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: rate_limits must be an object.');
+  const out = parseRateBucket(raw, 'rate_limits');
+  if (raw.per_chain) {
+    if (typeof raw.per_chain !== 'object' || Array.isArray(raw.per_chain)) {
+      throw new Error('policy: rate_limits.per_chain must be an object.');
+    }
+    out.per_chain = {};
+    for (const [cid, spec] of Object.entries(raw.per_chain)) {
+      const n = Number(cid);
+      if (!Number.isInteger(n) || n <= 0) throw new Error(`policy: invalid chainId "${cid}" in rate_limits.per_chain.`);
+      out.per_chain[String(n)] = parseRateBucket(spec, `rate_limits.per_chain[${cid}]`);
+    }
+  }
+  if (raw.per_session) {
+    out.per_session = parseRateBucket(raw.per_session, 'rate_limits.per_session');
+  }
+  if (raw.custom) {
+    if (!Array.isArray(raw.custom)) throw new Error('policy: rate_limits.custom must be an array.');
+    out.custom = raw.custom.map((item, i) => {
+      const b = parseRateBucket(item, `rate_limits.custom[${i}]`);
+      if (!b.interval_seconds || !b.max_ops) {
+        throw new Error(`policy: rate_limits.custom[${i}] requires interval_seconds and max_ops.`);
+      }
+      const scope = String(item.scope || 'global').toLowerCase();
+      if (scope !== 'global' && scope !== 'chain' && scope !== 'session') {
+        throw new Error(`policy: rate_limits.custom[${i}].scope must be global, chain, or session.`);
+      }
+      return { interval_seconds: b.interval_seconds, max_ops: b.max_ops, scope };
+    });
+  }
+  return out;
+}
+
+function parseArgConstraint(arg, label) {
+  if (!arg || typeof arg !== 'object' || Array.isArray(arg)) {
+    throw new Error(`policy: ${label} must be an object.`);
+  }
+  const offset = Number(arg.offset);
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error(`policy: ${label}.offset must be a non-negative integer.`);
+  }
+  const type = arg.type ? String(arg.type).toLowerCase() : 'bytes32';
+  if (type !== 'address' && type !== 'uint256' && type !== 'bytes32') {
+    throw new Error(`policy: ${label}.type must be address, uint256, or bytes32.`);
+  }
+  const op = String(arg.op || '').toLowerCase();
+  if (op !== 'in' && !(op in OP_TO_PARAM_CONDITION)) {
+    throw new Error(`policy: ${label}.op "${arg.op}" must be eq, neq, gt, lt, gte, lte, or in.`);
+  }
+  const normOne = (val) => {
+    if (type === 'address') {
+      if (!isAddress(String(val || ''))) throw new Error(`policy: ${label} has invalid address "${val}".`);
+      return String(val).toLowerCase();
+    }
+    if (type === 'uint256') {
+      return parseNonNegBigInt(val, `${label}.value`).toString();
+    }
+    const s = String(val ?? '').trim();
+    if (/^0x[0-9a-fA-F]{1,64}$/.test(s)) return '0x' + s.slice(2).toLowerCase().padStart(64, '0');
+    return parseNonNegBigInt(s, `${label}.value`).toString();
+  };
+  if (op === 'in') {
+    if (!Array.isArray(arg.value) || !arg.value.length) {
+      throw new Error(`policy: ${label} with op "in" requires a non-empty array value.`);
+    }
+    return { offset, type, op, value: arg.value.map(normOne) };
+  }
+  return { offset, type, op, value: normOne(arg.value) };
+}
+
+function parseContracts(raw) {
+  const out = {};
+  if (!raw) return out;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: contracts must be an object.');
+  for (const [addr, spec] of Object.entries(raw)) {
+    if (!isAddress(addr)) throw new Error(`policy: contracts has invalid address "${addr}".`);
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      throw new Error(`policy: contracts["${addr}"] must be an object.`);
+    }
+    const selectors = {};
+    const rawSels = spec.selectors || {};
+    if (typeof rawSels !== 'object' || Array.isArray(rawSels)) {
+      throw new Error(`policy: contracts["${addr}"].selectors must be an object.`);
+    }
+    for (const [selKey, rule] of Object.entries(rawSels)) {
+      const cleanSel = String(selKey).replace(/^0x/i, '').toLowerCase();
+      if (!/^[0-9a-f]{8}$/.test(cleanSel)) {
+        throw new Error(`policy: contracts["${addr}"].selectors has invalid 4-byte selector "${selKey}".`);
+      }
+      if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+        throw new Error(`policy: contracts["${addr}"].selectors["${selKey}"] must be an object.`);
+      }
+      const args = Array.isArray(rule.args)
+        ? rule.args.map((a, i) => parseArgConstraint(a, `contracts[${addr}].selectors[${selKey}].args[${i}]`))
+        : [];
+      selectors[cleanSel] = {
+        max_value_wei: parseNonNegBigInt(rule.max_value_wei, `contracts[${addr}].selectors[${selKey}].max_value_wei`),
+        args,
+        execution_rule: rule.execution_rule || null,
+      };
+    }
+    out[addr.toLowerCase()] = { selectors };
+  }
+  return out;
+}
+
+function parseRecipientTiers(raw) {
+  if (!raw) return [];
+  if (!Array.isArray(raw)) throw new Error('policy: recipient_tiers must be an array.');
+  return raw.map((tier, i) => {
+    if (!tier || typeof tier !== 'object' || Array.isArray(tier)) {
+      throw new Error(`policy: recipient_tiers[${i}] must be an object.`);
+    }
+    if (!Array.isArray(tier.addresses) || !tier.addresses.length) {
+      throw new Error(`policy: recipient_tiers[${i}].addresses must be a non-empty array.`);
+    }
+    const addresses = tier.addresses.map((a) => {
+      if (!isAddress(a)) throw new Error(`policy: recipient_tiers[${i}] has invalid address "${a}".`);
+      return String(a).toLowerCase();
+    });
+    const maxNativeWin = {};
+    if (tier.max_native_window_wei) {
+      for (const [dur, amt] of Object.entries(tier.max_native_window_wei)) {
+        maxNativeWin[dur] = {
+          seconds: parseDurationSeconds(dur),
+          limit: parseNonNegBigInt(amt, `recipient_tiers[${i}].max_native_window_wei.${dur}`),
+        };
+      }
+    }
+    const maxErcWin = {};
+    if (tier.max_erc20_window) {
+      for (const [dur, tokMap] of Object.entries(tier.max_erc20_window)) {
+        maxErcWin[dur] = {
+          seconds: parseDurationSeconds(dur),
+          tokens: parseErc20Map(tokMap, `recipient_tiers[${i}].max_erc20_window.${dur}`),
+        };
+      }
+    }
+    return {
+      name: String(tier.name || `tier-${i}`),
+      addresses,
+      max_native_per_op_wei: parseNonNegBigInt(tier.max_native_per_op_wei, `recipient_tiers[${i}].max_native_per_op_wei`),
+      max_native_window_wei: maxNativeWin,
+      max_erc20_per_op: parseErc20Map(tier.max_erc20_per_op, `recipient_tiers[${i}].max_erc20_per_op`),
+      max_erc20_window: maxErcWin,
+    };
+  });
+}
+
+function parsePct(v, label) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0 || n > 100) {
+    throw new Error(`policy: ${label} must be a number in (0, 100].`);
+  }
+  return n;
+}
+
+function parsePortfolioCaps(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: portfolio_caps must be an object.');
+  const maxPctWindow = {};
+  if (raw.max_pct_window) {
+    for (const [dur, pct] of Object.entries(raw.max_pct_window)) {
+      maxPctWindow[dur] = {
+        seconds: parseDurationSeconds(dur),
+        pct: parsePct(pct, `portfolio_caps.max_pct_window.${dur}`),
+      };
+    }
+  }
+  return {
+    max_pct_per_op: raw.max_pct_per_op != null ? parsePct(raw.max_pct_per_op, 'portfolio_caps.max_pct_per_op') : null,
+    max_pct_window: maxPctWindow,
+    fail_closed: raw.fail_closed !== false,
+  };
+}
+
+function parseGasLimits(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: gas_limits must be an object.');
+  return {
+    max_fee_per_gas_wei: parseNonNegBigInt(raw.max_fee_per_gas_wei, 'gas_limits.max_fee_per_gas_wei'),
+    max_priority_fee_per_gas_wei: parseNonNegBigInt(raw.max_priority_fee_per_gas_wei, 'gas_limits.max_priority_fee_per_gas_wei'),
+    max_prefund_wei: parseNonNegBigInt(raw.max_prefund_wei, 'gas_limits.max_prefund_wei'),
+  };
+}
+
+export function emptyPolicy(path) {
+  return {
+    version: 1,
+    max_native_wei: null,
+    max_erc20: {},
+    allow_recipients: [],
+    require_dry_run_first: true,
+    allow_arbitrary_calls: false,
+    allow_unrestricted_session: false,
+    require_signed_policy: false,
+    windows: {},
+    rate_limits: null,
+    contracts: {},
+    recipient_tiers: [],
+    portfolio_caps: null,
+    gas_limits: null,
+    signed: false,
+    path,
+    missing: true,
+  };
+}
+
+export function parsePolicyDocument(j) {
+  if (!j || typeof j !== 'object' || Array.isArray(j)) {
+    throw new Error('policy.json must be a JSON object.');
+  }
+  const hasV2Field = Object.keys(j).some((k) => V2_ONLY_KEYS.has(k));
+  const version = j.version != null ? Number(j.version) : hasV2Field ? 2 : 1;
+  if (version !== 1 && version !== 2) {
+    throw new Error(`policy: unsupported version ${j.version} (expected 1 or 2).`);
+  }
+  if (version === 2) {
+    for (const k of Object.keys(j)) {
+      if (!KNOWN_POLICY_KEYS.has(k)) {
+        throw new Error(`policy: unrecognized key "${k}" in v2 policy.json (fail-closed).`);
+      }
+    }
+  }
+  const allow = Array.isArray(j.allow_recipients)
+    ? j.allow_recipients.map((a) => String(a).toLowerCase()).filter(isAddress)
+    : [];
+  const maxErc = {};
+  if (j.max_erc20 && typeof j.max_erc20 === 'object') {
+    for (const [k, v] of Object.entries(j.max_erc20)) {
+      if (isAddress(k)) maxErc[k.toLowerCase()] = BigInt(v);
+    }
+  }
+  return {
+    version,
+    max_native_wei: j.max_native_wei == null || j.max_native_wei === '' ? null : BigInt(j.max_native_wei),
+    max_erc20: maxErc,
+    allow_recipients: allow,
+    require_dry_run_first: j.require_dry_run_first !== false,
+    allow_arbitrary_calls: j.allow_arbitrary_calls === true,
+    allow_unrestricted_session: j.allow_unrestricted_session === true,
+    require_signed_policy: j.require_signed_policy === true,
+    windows: parseWindows(j.windows),
+    rate_limits: parseRateLimits(j.rate_limits),
+    contracts: parseContracts(j.contracts),
+    recipient_tiers: parseRecipientTiers(j.recipient_tiers),
+    portfolio_caps: parsePortfolioCaps(j.portfolio_caps),
+    gas_limits: parseGasLimits(j.gas_limits),
+  };
+}

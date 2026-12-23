@@ -94,7 +94,7 @@ function runChild(script, env) {
 // 1. ABI / CALLDATA BYPASSES (tools-decode.mjs + policy.mjs)
 // ============================================================================
 
-test('ABI: truncated calldata hard-rejects short headers, but silently truncates inner bytes (Phase 1B baseline)', () => {
+test('ABI: truncated calldata hard-rejects short headers and short inner bytes (Phase 1B enforced)', () => {
   assert.throws(() => decodeCallData('0x'), /too short/);
   assert.throws(() => decodeCallData('0x5194'), /too short/);
   assert.throws(() => decodeCallData('0x' + EXECUTE_SEL + '00'.repeat(96)), /truncated execute/);
@@ -103,9 +103,7 @@ test('ABI: truncated calldata hard-rejects short headers, but silently truncates
   const oobOffset = '0x' + EXECUTE_SEL + addrWord(DEST) + word(0) + word(0x400) + word(0);
   assert.throws(() => decodeCallData(oobOffset), /truncated execute/);
 
-  // Phase 1B flip target: declared bytes length (68) exceeds remaining body (4 bytes).
-  // Baseline decodeCallData silently slices short data instead of throwing, which lets a
-  // truncated ERC-20 transfer skip max_erc20 and inner recipient checks in policyCheck.
+  // Declared bytes length (68) exceeds remaining body (4 bytes) is strictly rejected.
   const declaredShortTransfer =
     '0x' +
     EXECUTE_SEL +
@@ -115,18 +113,14 @@ test('ABI: truncated calldata hard-rejects short headers, but silently truncates
     word(0) +
     word(68) + // claims 68 bytes of transfer calldata
     'a9059cbb'; // only 4 bytes present
-  const decoded = decodeCallData(declaredShortTransfer);
-  assert.equal(decoded.kind, 'execute');
-  assert.equal(decoded.calls[0].data, '0xa9059cbb');
-  assert.equal(
+  assert.throws(() => decodeCallData(declaredShortTransfer), /truncated execute.*exceeds body/);
+  assert.match(
     policyCheck({ sender: AA, callData: declaredShortTransfer }, basePolicy({ max_erc20: {} })),
-    '',
-    'baseline: truncated transfer bypasses max_erc20 because h.length < 136',
+    /malformed callData|truncated execute/,
   );
 
-  // Phase 1B flip target: executeBatch with truncated header throws raw SyntaxError on BigInt("0x")
-  // instead of a structured decoder error, and short inner data silently truncates.
-  assert.throws(() => decodeCallData('0x' + EXECUTE_BATCH_SEL), SyntaxError);
+  // executeBatch with truncated header throws structured decoder error (never raw SyntaxError).
+  assert.throws(() => decodeCallData('0x' + EXECUTE_BATCH_SEL), /truncated executeBatch/);
   const shortBatch =
     '0x' +
     EXECUTE_BATCH_SEL +
@@ -138,12 +132,11 @@ test('ABI: truncated calldata hard-rejects short headers, but silently truncates
     word(0x60) + // dOff
     word(68) + // claims 68 bytes
     'a9059cbb'; // only 4 bytes present
-  const decodedBatch = decodeCallData(shortBatch);
-  assert.equal(decodedBatch.kind, 'executeBatch');
-  assert.equal(decodedBatch.calls[0].data, '0xa9059cbb');
+  assert.throws(() => decodeCallData(shortBatch), /truncated executeBatch.*exceeds body/);
+  assert.match(policyCheck({ sender: AA, callData: shortBatch }, basePolicy()), /malformed callData|truncated executeBatch/);
 });
 
-test('ABI: non-canonical offsets and overlapping slices are accepted in baseline (Phase 1B flip target)', () => {
+test('ABI: non-canonical offsets, overlapping slices, and aliased batch offsets are strictly rejected (Phase 1B enforced)', () => {
   const pol = basePolicy();
 
   // Canonical execute has bOff = 0x80. Using bOff = 0xa0 hides a 32-byte uninspected gap.
@@ -154,21 +147,17 @@ test('ABI: non-canonical offsets and overlapping slices are accepted in baseline
     word(1n) +
     word(0xa0) + // non-canonical offset (canonical is 0x80)
     word(0) +
-    'ff'.repeat(32) + // hidden gap word ignored by decoder
+    'ff'.repeat(32) + // hidden gap word
     word(0); // bytes length = 0
-  const decPadded = decodeCallData(paddedOffset);
-  assert.equal(decPadded.kind, 'execute');
-  assert.equal(decPadded.calls[0].to, DEST.toLowerCase());
-  assert.equal(policyCheck({ sender: AA, callData: paddedOffset }, pol), '', 'baseline accepts padded bOff');
+  assert.throws(() => decodeCallData(paddedOffset), /non-canonical execute/);
+  assert.match(policyCheck({ sender: AA, callData: paddedOffset }, pol), /non-canonical execute/);
 
-  // Overlapping offset: bOff = 0x60 points into the operation word (value 0 -> length 0).
+  // Overlapping offset: bOff = 0x60 points into the operation word.
   const overlappingOffset = '0x' + EXECUTE_SEL + addrWord(DEST) + word(1n) + word(0x60) + word(0);
-  const decOverlap = decodeCallData(overlappingOffset);
-  assert.equal(decOverlap.calls[0].data, '0x');
-  assert.equal(policyCheck({ sender: AA, callData: overlappingOffset }, pol), '', 'baseline accepts overlapping bOff');
+  assert.throws(() => decodeCallData(overlappingOffset), /non-canonical execute/);
+  assert.match(policyCheck({ sender: AA, callData: overlappingOffset }, pol), /non-canonical execute/);
 
-  // Non-canonical executeBatch arrOff (0x40 instead of 0x20) and aliased element offsets
-  // where calls[0] and calls[1] both point to the exact same struct offset (0x40).
+  // Non-canonical executeBatch arrOff (0x40 instead of 0x20) and aliased element offsets.
   const aliasedBatch =
     '0x' +
     EXECUTE_BATCH_SEL +
@@ -181,22 +170,33 @@ test('ABI: non-canonical offsets and overlapping slices are accepted in baseline
     word(1n) +
     word(0x60) +
     word(0);
-  const decAliased = decodeCallData(aliasedBatch);
-  assert.equal(decAliased.calls.length, 2);
-  assert.equal(decAliased.calls[0].to, DEST.toLowerCase());
-  assert.equal(decAliased.calls[1].to, DEST.toLowerCase());
-  assert.equal(policyCheck({ sender: AA, callData: aliasedBatch }, pol), '', 'baseline accepts aliased batch offsets');
+  assert.throws(() => decodeCallData(aliasedBatch), /non-canonical executeBatch/);
+  assert.match(policyCheck({ sender: AA, callData: aliasedBatch }, pol), /non-canonical executeBatch/);
+
+  // Canonical arrOff (0x20) but aliased element offsets (both 0x40).
+  const aliasedElements =
+    '0x' +
+    EXECUTE_BATCH_SEL +
+    word(0x20) +
+    word(2) +
+    word(0x40) +
+    word(0x40) +
+    addrWord(DEST) +
+    word(1n) +
+    word(0x60) +
+    word(0);
+  assert.throws(() => decodeCallData(aliasedElements), /non-canonical or aliased executeBatch/);
+  assert.match(policyCheck({ sender: AA, callData: aliasedElements }, pol), /non-canonical or aliased executeBatch/);
 });
 
-test('ABI: dirty high bits on address words are silently masked in baseline (Phase 1B flip target)', () => {
+test('ABI: dirty high bits on address words are strictly rejected (Phase 1B enforced)', () => {
   const pol = basePolicy();
   const dirtyDestWord = 'ffffffffffffffffffffffff' + DEST.slice(2).toLowerCase();
 
   // 1. Dirty high bits on execute.to
   const dirtyExec = '0x' + EXECUTE_SEL + dirtyDestWord + word(1n) + word(0x80) + word(0) + word(0);
-  const decExec = decodeCallData(dirtyExec);
-  assert.equal(decExec.calls[0].to, DEST.toLowerCase(), 'baseline masks upper 12 bytes via slice(24)');
-  assert.equal(policyCheck({ sender: AA, callData: dirtyExec }, pol), '', 'baseline allows dirty execute.to');
+  assert.throws(() => decodeCallData(dirtyExec), /non-zero upper bits/);
+  assert.match(policyCheck({ sender: AA, callData: dirtyExec }, pol), /non-zero upper bits/);
 
   // 2. Dirty high bits on executeBatch[0].to
   const dirtyBatch =
@@ -209,17 +209,16 @@ test('ABI: dirty high bits on address words are silently masked in baseline (Pha
     word(1n) +
     word(0x60) +
     word(0);
-  const decBatch = decodeCallData(dirtyBatch);
-  assert.equal(decBatch.calls[0].to, DEST.toLowerCase());
-  assert.equal(policyCheck({ sender: AA, callData: dirtyBatch }, pol), '', 'baseline allows dirty executeBatch.to');
+  assert.throws(() => decodeCallData(dirtyBatch), /non-zero upper bits/);
+  assert.match(policyCheck({ sender: AA, callData: dirtyBatch }, pol), /non-zero upper bits/);
 
   // 3. Dirty high bits on inner ERC-20 transfer(address,uint256) recipient word
   const dirtyTransferData = '0xa9059cbb' + 'deadbeefdeadbeefdeadbeef' + DEST.slice(2).toLowerCase() + word(500n);
   const dirtyTransferOp = { sender: AA, callData: encodeExecute(USDC, 0n, dirtyTransferData) };
-  assert.equal(policyCheck(dirtyTransferOp, pol), '', 'baseline ignores upper 12 bytes on inner transfer recipient');
+  assert.match(policyCheck(dirtyTransferOp, pol), /non-zero upper bits/);
 });
 
-test('ABI: unknown selectors, allow_arbitrary_calls blind spots, and non-canonical known-selector lengths', () => {
+test('ABI: unknown selectors, transferFrom/permit inspection, and strict known-selector lengths (Phase 1B enforced)', () => {
   const pol = basePolicy();
 
   // Outer unknown / foreign selectors are rejected.
@@ -233,30 +232,28 @@ test('ABI: unknown selectors, allow_arbitrary_calls blind spots, and non-canonic
   const transferFromOp = { sender: AA, callData: encodeExecute(USDC, 0n, transferFromData) };
   assert.match(policyCheck(transferFromOp, pol), /allow_arbitrary_calls/);
 
-  // Phase 1B flip target: with allow_arbitrary_calls: true, policyCheck does not inspect
-  // transferFrom/permit arguments, so ATTACKER and over-cap amount pass unchecked.
+  // Even with allow_arbitrary_calls: true, transferFrom inspects recipient and max_erc20.
   const arbPol = basePolicy({ allow_arbitrary_calls: true });
-  assert.equal(
-    policyCheck(transferFromOp, arbPol),
-    '',
-    'baseline: allow_arbitrary_calls allows transferFrom to ATTACKER above max_erc20',
-  );
+  assert.match(policyCheck(transferFromOp, arbPol), /allowlist/);
+  const overCapTransferFrom = {
+    sender: AA,
+    callData: encodeExecute(USDC, 0n, '0x23b872dd' + addrWord(AA) + addrWord(DEST) + word(999_999n)),
+  };
+  assert.match(policyCheck(overCapTransferFrom, arbPol), /exceeds max_erc20/);
 
-  // Phase 1B flip target: known selector (transfer) with short calldata (< 68 bytes)
-  // passes selector check AND skips max_erc20 and inner recipient checks.
+  // Known selector (transfer) with short calldata (< 68 bytes) is strictly rejected.
   const shortTransferOp = { sender: AA, callData: encodeExecute(USDC, 0n, '0xa9059cbb' + addrWord(ATTACKER)) };
-  assert.equal(
+  assert.match(
     policyCheck(shortTransferOp, basePolicy({ max_erc20: {} })),
-    '',
-    'baseline: short transfer calldata skips inner recipient and max_erc20',
+    /invalid transfer calldata length/,
   );
 
-  // Phase 1B flip target: known selector (transfer) with trailing garbage bytes (> 68 bytes) is accepted.
+  // Known selector (transfer) with trailing garbage bytes (> 68 bytes) is strictly rejected.
   const trailingTransferOp = {
     sender: AA,
     callData: encodeExecute(USDC, 0n, encodeTransfer(DEST, 100n) + 'ff'.repeat(32)),
   };
-  assert.equal(policyCheck(trailingTransferOp, pol), '', 'baseline accepts trailing bytes on transfer');
+  assert.match(policyCheck(trailingTransferOp, pol), /invalid transfer calldata length/);
 });
 
 test('ABI: nested execute/executeBatch and batch accounting edge cases', () => {
@@ -304,17 +301,16 @@ test('ABI: nested execute/executeBatch and batch accounting edge cases', () => {
     /exceeds max_native_wei/,
   );
 
-  // Phase 1B flip target: nested executeBatch sent to an allowlisted external contract
-  // with allow_arbitrary_calls: true is only decoded one level deep, hiding ATTACKER + over-cap value.
+  // Nested executeBatch sent to an allowlisted external contract is recursively decoded
+  // and rejected when its inner leg targets ATTACKER or exceeds caps (Phase 1B enforced).
   const nestedExternal = encodeExecute(
     DEST,
     0n,
     encodeExecuteBatch([{ to: ATTACKER, value: 999_999n, data: '0x' }]),
   );
-  assert.equal(
+  assert.match(
     policyCheck({ sender: AA, callData: nestedExternal }, basePolicy({ allow_arbitrary_calls: true })),
-    '',
-    'baseline: nested executeBatch on allowlisted contract is opaque to policyCheck',
+    /allowlist/,
   );
 });
 
@@ -368,7 +364,7 @@ test('Phase 1A tamper defense: overwriting signed policy.json or removing policy
   assert.throws(() => loadPolicy({ requireSignedPolicy: true }), /missing.*policy\.json\.sig/);
 });
 
-test('Same-UID tamper baseline: deleting spend.json in-process resets lifetime spend cap (isolated when using signerd)', (t) => {
+test('Phase 1B ledger defense: deleting spend.json in-process no longer resets lifetime cap because spend.jsonl retains history', (t) => {
   const dir = withTempHome(t);
   const pol = basePolicy({ max_native_wei: 1000n });
   const op = { sender: AA, callData: encodeExecute(DEST, 1000n, '0x') };
@@ -378,9 +374,9 @@ test('Same-UID tamper baseline: deleting spend.json in-process resets lifetime s
   assert.equal(reserveSpend(op, h1, pol, true), '');
   assert.match(reserveSpend(op, h2, pol, true), /lifetime native/);
 
-  // Without daemon OS-user isolation, deleting spend.json resets disk state.
+  // Deleting legacy spend.json does not erase the append-only spend.jsonl ledger.
   unlinkSync(join(dir, 'spend.json'));
-  assert.equal(reserveSpend(op, h2, pol, true), '');
+  assert.match(reserveSpend(op, h2, pol, true), /lifetime native/);
 });
 
 test('Same-UID tamper baseline: forging dry-runs.json in-process satisfies sawDryRun (isolated when using signerd)', (t) => {
@@ -420,6 +416,11 @@ test('Phase 1A concurrency defense: signerd serializes concurrent sign requests 
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      if (!body.trim()) {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
       const m = JSON.parse(body);
       const result = m.method === 'eth_chainId' ? '0x1' : '0x0';
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -467,7 +468,7 @@ test('Phase 1A concurrency defense: signerd serializes concurrent sign requests 
   assert.match(failed[0].reason.message, /lifetime native/);
 });
 
-test('Concurrency baseline: two processes signing (commit=false) both pass 100% cap because heldBy is in-memory (Phase 1A/1B flip target)', async (t) => {
+test('Phase 1B concurrency defense: two processes signing (commit=false) serialize via locked spend.jsonl holds', async (t) => {
   const dir = withTempHome(t);
   writeFileSync(
     process.env.BLACKSMITH_POLICY,
@@ -491,11 +492,15 @@ test('Concurrency baseline: two processes signing (commit=false) both pass 100% 
 
   assert.equal(r1.code, 0, r1.stderr);
   assert.equal(r2.code, 0, r2.stderr);
-  assert.equal(JSON.parse(r1.stdout).denied, '', 'process 1 allowed to hold 100% of cap');
-  assert.equal(JSON.parse(r2.stdout).denied, '', 'baseline: process 2 also allowed to hold 100% of cap (2x cap)');
+  const outcomes = [JSON.parse(r1.stdout).denied, JSON.parse(r2.stdout).denied];
+  const allowed = outcomes.filter((d) => d === '');
+  const denied = outcomes.filter((d) => d !== '');
+  assert.equal(allowed.length, 1, 'exactly one process may hold 100% of cap');
+  assert.equal(denied.length, 1, 'second process is rejected by persisted hold in spend.jsonl');
+  assert.match(denied[0], /lifetime native/);
 });
 
-test('Concurrency baseline: barrier-synchronized commit=true race on unlocked spend.json (Phase 1A/1B flip target)', async (t) => {
+test('Phase 1B concurrency defense: barrier-synchronized commit=true race serializes cleanly with zero lost updates', async (t) => {
   const dir = withTempHome(t);
   writeFileSync(
     process.env.BLACKSMITH_POLICY,
@@ -538,18 +543,15 @@ test('Concurrency baseline: barrier-synchronized commit=true race on unlocked sp
 
   const parsed = results.map((r) => JSON.parse(r.stdout));
   const allowed = parsed.filter((r) => r.denied === '');
-  assert.ok(allowed.length >= 1, 'at least one commit must succeed');
+  const rejected = parsed.filter((r) => r.denied !== '');
+  assert.equal(allowed.length, 1, 'exactly one of 4 barrier-synchronized 100%-cap commits may succeed');
+  assert.equal(rejected.length, 3, 'the other 3 concurrent commits must be rejected');
+  for (const r of rejected) assert.match(r.denied, /lifetime native/);
 
-  // Verify spend.json was written and check for lost updates if multiple writers raced.
   const disk = JSON.parse(readFileSync(join(dir, 'spend.json'), 'utf8'));
-  assert.equal(disk.native, '1000', 'each writer commits 1000 wei on top of its own read of spend.json');
-  if (allowed.length > 1) {
-    // Lost-update proof: >1 process authorized 1000 wei each, yet disk records only 1000 wei total.
-    assert.ok(
-      BigInt(disk.native) < BigInt(allowed.length) * 1000n,
-      'lost update: disk native total is less than sum of authorized commits',
-    );
-  }
+  assert.equal(disk.native, '1000', 'spend.json matches the single authorized commit');
+  const lines = readFileSync(join(dir, 'spend.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1, 'spend.jsonl records exactly one commit');
 });
 
 function readFileSafe(path) {
@@ -707,21 +709,30 @@ test('SessionLeaf parity: ParamRule[] and ExecutionRule ABI layout matches Solid
   );
   assert.equal(keccakHex(batchTailVar), GOLDEN.batchTailVariableRules);
 
-  // Phase 1B flip target: current mcp/session-merkle.mjs ignores rules, executionRule, and operation,
-  // collapsing all of them onto the zeroed base leaf hash.
+  // Phase 1B enforced: mcp/session-merkle.mjs directly matches EVERY SessionLeaf.t.sol golden hash.
+  assert.equal(permissionLeaf(singleParamRule), GOLDEN.singleParamRule);
+  assert.equal(permissionLeaf(transferRecipientAndCap), GOLDEN.transferRecipientAndCap);
+  assert.equal(permissionLeaf(allParamConditions), GOLDEN.allParamConditions);
+  assert.equal(permissionLeaf(executionRule), GOLDEN.executionRule);
+  assert.equal(permissionLeaf(paramRulesAndExecutionRule), GOLDEN.paramRulesAndExecutionRule);
+  assert.equal(permissionLeaf(delegateCallOperation), GOLDEN.delegateCallOperation);
   assert.equal(
-    permissionLeaf(singleParamRule),
-    GOLDEN.baseLeaf,
-    'baseline: session-merkle.mjs ignores rules[] (flip to GOLDEN.singleParamRule in Phase 1B)',
-  );
-  assert.equal(
-    permissionLeaf(executionRule),
-    GOLDEN.baseLeaf,
-    'baseline: session-merkle.mjs ignores executionRule (flip to GOLDEN.executionRule in Phase 1B)',
-  );
-  assert.equal(
-    permissionLeaf(delegateCallOperation),
-    GOLDEN.baseLeaf,
-    'baseline: session-merkle.mjs ignores operation (flip to GOLDEN.delegateCallOperation in Phase 1B)',
+    keccakHex(
+      encodeBatchProof(
+        [
+          paramRulesAndExecutionRule,
+          {
+            index: 3,
+            target: USDC,
+            sig: '0x095ea7b3',
+            valueLimit: 0n,
+            rules: [{ offset: 32, condition: 4, param: word(500_000n) }],
+            executionRule: { validAfter: 0, interval: 0, runs: 0 },
+          },
+        ],
+        [[word(0xabc)], [word(0xdef)]],
+      ),
+    ),
+    GOLDEN.batchTailVariableRules,
   );
 });

@@ -1050,6 +1050,8 @@ async function sessionTool(a) {
       const rec = await signerdCall('session.create', {
         targets: a.targets,
         selectors: a.selectors,
+        permissions: a.permissions,
+        from_policy: a.from_policy === true,
         value_limit: a.value_limit,
         valid_until: a.valid_until,
         unrestricted: a.unrestricted,
@@ -1058,7 +1060,8 @@ async function sessionTool(a) {
         `Created session key ${rec.address} (encrypted on disk via signerd). Private key is not returned.`,
         rec.unrestricted
           ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
-          : 'Enable installs a merkle root of these target and selector permissions. Day-to-day sends carry the matching proof.',
+          : `Enable installs a merkle root of these target and selector permissions${rec.permissionsCount ? ` (${rec.permissionsCount} compiled on-chain rules)` : ''}. Day-to-day sends carry the matching proof.`,
+        ...(rec.warnings && rec.warnings.length ? ['', 'Local-only policy rules (not enforced on-chain):', ...rec.warnings.map((w) => `- ${w}`)] : []),
         'Enable on-chain with session action enable (owner unlocked). Kernel 0.2.1 signs execute only. 0.2.2 and later sign execute, then executeBatch after the first is in a block. Day-to-day sends use plugin mode 0x00000001.',
       ].join('\n');
     }
@@ -1100,6 +1103,8 @@ async function sessionTool(a) {
     const rec = sessionCreate({
       targets: a.targets,
       selectors: a.selectors,
+      permissions: a.permissions,
+      fromPolicy: a.from_policy === true,
       valueLimit: a.value_limit,
       validUntil: a.valid_until,
       unrestricted: a.unrestricted,
@@ -1108,7 +1113,8 @@ async function sessionTool(a) {
       `Created session key ${rec.address} (encrypted on disk). Private key is not returned.`,
       rec.unrestricted
         ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
-        : 'Enable installs a merkle root of these target and selector permissions. Day-to-day sends carry the matching proof.',
+        : `Enable installs a merkle root of these target and selector permissions${rec.permissionsCount ? ` (${rec.permissionsCount} compiled on-chain rules)` : ''}. Day-to-day sends carry the matching proof.`,
+      ...(rec.warnings && rec.warnings.length ? ['', 'Local-only policy rules (not enforced on-chain):', ...rec.warnings.map((w) => `- ${w}`)] : []),
       'Enable on-chain with session action enable (owner unlocked). Kernel 0.2.1 signs execute only. 0.2.2 and later sign execute, then executeBatch after the first is in a block. Day-to-day sends use plugin mode 0x00000001.',
     ].join('\n');
   }
@@ -1480,6 +1486,10 @@ export const TOOLS = [
         alchemy: ALCH_SCHEMA,
         targets: { type: 'array', items: { type: 'string' }, description: 'MCP-side target allowlist.' },
         selectors: { type: 'array', items: { type: 'string' } },
+        from_policy: {
+          type: 'boolean',
+          description: 'Compile on-chain SessionKeyValidator ParamRule[] and ExecutionRule leaves directly from policy.json.',
+        },
         value_limit: { type: 'string' },
         valid_until: { type: 'integer' },
         unrestricted: { type: 'boolean' },

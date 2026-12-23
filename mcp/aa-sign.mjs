@@ -35,7 +35,7 @@ import {
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
 import { loadPolicy, policyCheck, reserveSpend, sessionCovers, markDryRun, sawDryRun } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
-import { encodeBatchProof, encodePermissionProof, sessionMerkle } from './session-merkle.mjs';
+import { encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -60,6 +60,7 @@ export function rememberSigned(op, userOpHash, meta = {}) {
   signedHold.set(String(userOpHash).toLowerCase(), {
     op,
     signer: meta.signer || inferSigner(op),
+    session: meta.session || '',
   });
   return op;
 }
@@ -213,7 +214,11 @@ export async function signUserOp(draft, opts = {}) {
   if (prefer === 'session' && sessionMiss) throw new Error('Session key cannot sign this UserOp: ' + sessionMiss);
   if (useSession) {
     const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
-    const held = reserveSpend(op, hash, pol);
+    const held = reserveSpend(op, hash, pol, false, {
+      chainId: opts.chainId,
+      session: session.address,
+      balanceSnapshot: opts.balanceSnapshot,
+    });
     if (held) throw new Error(held);
     const sig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
     let packed = packSessionPluginSignature(session.address, sig);
@@ -223,10 +228,7 @@ export async function signUserOp(draft, opts = {}) {
       const match = (call) => {
         const raw = String(call.data || '0x').replace(/^0x/i, '');
         if (raw.length < 8) throw new Error('A limited session cannot sign calldata shorter than 4 bytes. The on-chain checker reads data[0:4] and reverts.');
-        const sel = raw.slice(0, 8).padEnd(8, '0');
-        return tree.perms.findIndex(
-          (p) => p.target.toLowerCase() === String(call.to).toLowerCase() && p.sig.replace(/^0x/i, '').toLowerCase() === sel,
-        );
+        return tree.perms.findIndex((p) => permissionMatchesCall(p, call));
       };
       if (decoded.kind === 'execute' && decoded.calls.length === 1) {
         const i = match(decoded.calls[0]);
@@ -241,7 +243,7 @@ export async function signUserOp(draft, opts = {}) {
       }
     }
     const signed = { ...op, signature: packed };
-    rememberSigned(signed, hash, { signer: 'session' });
+    rememberSigned(signed, hash, { signer: 'session', session: session.address });
     return { op: signed, signer: 'session', session: session.address, userOpHash: hash };
   }
   if (!owner) {
@@ -252,7 +254,10 @@ export async function signUserOp(draft, opts = {}) {
     );
   }
   const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
-  const held = reserveSpend(op, hash, pol);
+  const held = reserveSpend(op, hash, pol, false, {
+    chainId: opts.chainId,
+    balanceSnapshot: opts.balanceSnapshot,
+  });
   if (held) throw new Error(held);
   requireUnlockedOwner();
   const sig = withPasswordFile((pw) => castSign(keystorePath(), pw, hash, { personal: true }));
@@ -304,7 +309,7 @@ export async function attachEnableSignature(op, chainId, kernel, session, nonce,
   if (denied) throw new Error(denied);
   const pack = signEnableMode({ op, chainId, kernel, session, nonce, version });
   const hash = await userOpHashOf({ ...op, signature: '0x' }, chainId);
-  const held = reserveSpend(asEnable, hash, pol);
+  const held = reserveSpend(asEnable, hash, pol, false, { chainId, session: session.address });
   if (held) throw new Error(held);
   const sessionSig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
   let validatorSig = session.address.replace(/^0x/i, '').toLowerCase() + strip(sessionSig);
@@ -314,10 +319,7 @@ export async function attachEnableSignature(op, chainId, kernel, session, nonce,
     const match = (c) => {
       const raw = String(c.data || '0x').replace(/^0x/i, '');
       if (raw.length < 8) throw new Error('A limited session cannot sign calldata shorter than 4 bytes. The on-chain checker reads data[0:4] and reverts.');
-      const sel = raw.slice(0, 8).padEnd(8, '0');
-      return tree.perms.findIndex(
-        (p) => p.target.toLowerCase() === String(c.to).toLowerCase() && p.sig.replace(/^0x/i, '').toLowerCase() === sel,
-      );
+      return tree.perms.findIndex((p) => permissionMatchesCall(p, c, { allowBareSelector: true }));
     };
     if (decoded.kind === 'execute' && decoded.calls.length === 1) {
       const i = match(decoded.calls[0]);
@@ -413,6 +415,7 @@ export async function submitUserOp(
   }
   const hash = await userOpHashOf(op, chain);
   const releaseLive = isLive ? claimLiveSubmit() : null;
+  const spendCtx = { chainId: chain, session: (storedMeta && storedMeta.session) || '' };
   try {
     if (isLive) {
       const pol = loadPolicy(policyOpts);
@@ -421,7 +424,7 @@ export async function submitUserOp(
       if (pol.require_dry_run_first && !sawDryRun(hash)) {
         throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
       }
-      const held = reserveSpend(op, hash, pol, false);
+      const held = reserveSpend(op, hash, pol, false, spendCtx);
       if (held) throw new Error(held);
     }
     const sim = await simulateHandleOps(op, from);
@@ -464,7 +467,7 @@ export async function submitUserOp(
       requireUnlockedOwner();
       raw = withPasswordFile((pw) => castMktx(keystorePath(), pw, txArgs));
     }
-    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true);
+    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true, spendCtx);
     if (booked) throw new Error('Live submit blocked: ' + booked);
     const txHash = await jrpc(getRpcUrl(), 'eth_sendRawTransaction', [raw]);
     return { live: true, userOpHash: hash, txHash, tx: keccak256(raw), gasPayer: payer.role, from };

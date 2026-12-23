@@ -276,6 +276,8 @@ export async function startSignerd(opts = {}) {
           sessionCreate({
             targets: params && params.targets,
             selectors: params && params.selectors,
+            permissions: params && params.permissions,
+            fromPolicy: params && params.from_policy === true,
             valueLimit: params && params.value_limit,
             validUntil: params && params.valid_until,
             unrestricted: params && params.unrestricted,
