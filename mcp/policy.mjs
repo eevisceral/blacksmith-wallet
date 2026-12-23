@@ -36,6 +36,12 @@ import {
   writeLegacySpend,
 } from './spend-ledger.mjs';
 import { validatePaymasterPolicy } from './paymaster.mjs';
+import {
+  assertIntegrityManifest,
+  computeIntegrityManifest,
+  policyV2EnvelopeHash,
+} from './integrity.mjs';
+import { attenuatePolicy, verifyDelegationChain } from './delegation.mjs';
 
 const drySeen = new Map();
 const POLICY_SIG_DOMAIN = 'blacksmith-policy-v1\n';
@@ -90,6 +96,10 @@ export function signPolicyFile({
   sigFile = policySigPath(policyFile),
   keystoreFile = process.env.BLACKSMITH_KEYSTORE || join(blacksmithHome(), 'keystore.json'),
   passwordFile,
+  version = 1,
+  pinIntegrity = false,
+  rootDir,
+  files,
 } = {}) {
   if (!existsSync(policyFile)) throw new Error(`policy: ${policyFile} does not exist.`);
   let parsed;
@@ -98,22 +108,67 @@ export function signPolicyFile({
   } catch {
     throw new Error('policy.json is not valid JSON.');
   }
+  const sigVersion = pinIntegrity || Number(version) === 2 ? 2 : 1;
   const hash = policyCanonicalHash(parsed);
   const signer = castKeyAddress(keystoreFile, passwordFile).toLowerCase();
-  const signature = castSign(keystoreFile, passwordFile, hash, { personal: true });
-  const doc = {
-    version: 1,
-    signer,
-    hash,
-    signature,
-  };
+
+  let doc;
+  let manifestHash = '';
+  let envelopeHash = '';
+  let fileCount = 0;
+
+  if (sigVersion === 2) {
+    const manifest = computeIntegrityManifest({ rootDir, files });
+    manifestHash = manifest.manifestHash;
+    fileCount = manifest.fileCount;
+    envelopeHash = policyV2EnvelopeHash(hash, manifestHash);
+    const signature = castSign(keystoreFile, passwordFile, envelopeHash, { personal: true });
+    doc = {
+      version: 2,
+      signer,
+      hash,
+      manifestHash,
+      envelopeHash,
+      integrity: {
+        version: manifest.version,
+        algorithm: manifest.algorithm,
+        files: manifest.files,
+      },
+      signature,
+    };
+  } else {
+    const signature = castSign(keystoreFile, passwordFile, hash, { personal: true });
+    doc = {
+      version: 1,
+      signer,
+      hash,
+      signature,
+    };
+  }
+
   mkdirSync(dirname(sigFile), { recursive: true });
   writeFileSync(sigFile, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
   chmodSync(sigFile, 0o600);
-  return { sigPath: sigFile, signer, hash };
+  return {
+    sigPath: sigFile,
+    version: sigVersion,
+    signer,
+    hash,
+    ...(sigVersion === 2 ? { manifestHash, envelopeHash, fileCount } : {}),
+  };
 }
 
-export function verifyPolicySignature(parsed, { policyFile = policyPath(), sigFile = policySigPath(policyFile), expectedOwner } = {}) {
+export function verifyPolicySignature(
+  parsed,
+  {
+    policyFile = policyPath(),
+    sigFile = policySigPath(policyFile),
+    expectedOwner,
+    rootDir,
+    requireIntegrityManifest = false,
+    skipIntegrityCheck = false,
+  } = {},
+) {
   const owner = resolvePolicyOwner(expectedOwner);
   if (!owner) {
     throw new Error('policy: signature verification requires an owner address (owner keystore or BLACKSMITH_POLICY_OWNER).');
@@ -127,15 +182,20 @@ export function verifyPolicySignature(parsed, { policyFile = policyPath(), sigFi
   } catch {
     throw new Error(`policy: unable to read ${sigFile}.`);
   }
+  let doc = null;
   let signature = '';
   let declaredHash = '';
   let declaredSigner = '';
+  let sigVersion = 1;
   if (raw.startsWith('{')) {
-    let doc;
     try {
       doc = JSON.parse(raw);
     } catch {
       throw new Error('policy: policy.json.sig is not valid JSON.');
+    }
+    sigVersion = doc.version != null ? Number(doc.version) : 1;
+    if (sigVersion !== 1 && sigVersion !== 2) {
+      throw new Error(`policy: unsupported policy.json.sig version ${doc.version} (expected 1 or 2).`);
     }
     signature = String(doc.signature || '').trim();
     declaredHash = String(doc.hash || '').trim().toLowerCase();
@@ -153,17 +213,78 @@ export function verifyPolicySignature(parsed, { policyFile = policyPath(), sigFi
   if (declaredSigner && declaredSigner !== owner) {
     throw new Error(`policy: policy.json.sig signer ${declaredSigner} does not match expected owner ${owner}.`);
   }
+
+  const mustPin =
+    requireIntegrityManifest === true ||
+    (parsed && parsed.require_integrity_manifest === true) ||
+    process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST === '1';
+
+  if (sigVersion === 2) {
+    const manifestHash = String((doc && doc.manifestHash) || '').trim().toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/.test(manifestHash)) {
+      const err = new Error('INTEGRITY_MISMATCH: policy.json.sig v2 is missing a valid manifestHash.');
+      err.code = 'INTEGRITY_MISMATCH';
+      throw err;
+    }
+    const expectedEnvelope = policyV2EnvelopeHash(hash, manifestHash);
+    const declaredEnvelope = String((doc && doc.envelopeHash) || '').trim().toLowerCase();
+    if (declaredEnvelope && declaredEnvelope !== expectedEnvelope) {
+      const err = new Error('INTEGRITY_MISMATCH: policy.json.sig v2 envelopeHash mismatch.');
+      err.code = 'INTEGRITY_MISMATCH';
+      throw err;
+    }
+    if (!castVerify(owner, expectedEnvelope, signature, { personal: true })) {
+      throw new Error('policy: policy.json.sig v2 signature verification failed — policy.json or integrity manifest may have been tampered with.');
+    }
+    let integrityRes = null;
+    if (!skipIntegrityCheck) {
+      const pinned = doc && doc.integrity && typeof doc.integrity === 'object' ? doc.integrity : null;
+      integrityRes = assertIntegrityManifest(
+        { manifestHash, files: pinned ? pinned.files : null },
+        { rootDir },
+      );
+    }
+    return {
+      version: 2,
+      signer: owner,
+      hash,
+      manifestHash,
+      envelopeHash: expectedEnvelope,
+      integrityVerified: !skipIntegrityCheck,
+      fileCount: integrityRes ? integrityRes.fileCount : 0,
+      sigPath: sigFile,
+    };
+  }
+
+  if (mustPin) {
+    const err = new Error(
+      'INTEGRITY_MISMATCH: policy.json.sig is v1, but require_integrity_manifest requires a v2 integrity-pinned signature (node mcp/keystore-cli.mjs sign-policy --v2).',
+    );
+    err.code = 'INTEGRITY_MISMATCH';
+    throw err;
+  }
+
   if (!castVerify(owner, hash, signature, { personal: true })) {
     throw new Error('policy: policy.json.sig signature verification failed — policy.json may have been tampered with.');
   }
-  return { signer: owner, hash, sigPath: sigFile };
+  return {
+    version: 1,
+    signer: owner,
+    hash,
+    manifestHash: '',
+    integrityVerified: false,
+    fileCount: 0,
+    sigPath: sigFile,
+  };
 }
 
 export function loadPolicy(opts = {}) {
   const p = opts.policyFile || policyPath();
   const requireSigned = opts.requireSignedPolicy === true || process.env.BLACKSMITH_REQUIRE_SIGNED_POLICY === '1';
+  const requireIntegrity =
+    opts.requireIntegrityManifest === true || process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST === '1';
   if (!existsSync(p)) {
-    if (requireSigned) {
+    if (requireSigned || requireIntegrity) {
       throw new Error('policy: no policy.json. Create and sign policy.json with the owner key before running signerd.');
     }
     return emptyPolicy(p);
@@ -177,21 +298,33 @@ export function loadPolicy(opts = {}) {
   const parsed = parsePolicyDocument(j);
 
   const sigFile = opts.sigFile || policySigPath(p);
-  const mustVerify = requireSigned || parsed.require_signed_policy === true || existsSync(sigFile);
+  const mustVerify =
+    requireSigned ||
+    requireIntegrity ||
+    parsed.require_signed_policy === true ||
+    parsed.require_integrity_manifest === true ||
+    existsSync(sigFile);
   let verified = null;
   if (mustVerify) {
     verified = verifyPolicySignature(j, {
       policyFile: p,
       sigFile,
       expectedOwner: opts.expectedOwner,
+      rootDir: opts.rootDir,
+      requireIntegrityManifest: requireIntegrity || parsed.require_integrity_manifest === true,
+      skipIntegrityCheck: opts.skipIntegrityCheck === true,
     });
   }
 
   return {
     ...parsed,
     signed: !!verified,
+    sigVersion: verified ? verified.version : 0,
     policySigner: verified ? verified.signer : '',
     policyHash: verified ? verified.hash : policyCanonicalHash(j),
+    manifestHash: verified ? verified.manifestHash || '' : '',
+    integrityVerified: Boolean(verified && verified.integrityVerified),
+    integrityFileCount: verified ? verified.fileCount || 0 : 0,
     path: p,
     missing: false,
   };
@@ -209,13 +342,18 @@ export function policyStatus(opts = {}) {
       path: p,
       sigPath: sigFile,
       version: pol.version,
+      sigVersion: pol.sigVersion || 0,
       missing: pol.missing,
       sigPresent,
       requireSignedPolicy: requireSignedPolicy || pol.require_signed_policy,
+      requireIntegrityManifest: Boolean(opts.requireIntegrityManifest || pol.require_integrity_manifest),
       valid: !pol.missing,
       signed: pol.signed,
       signer: pol.policySigner || '',
       hash: pol.policyHash || '',
+      manifestHash: pol.manifestHash || '',
+      integrityVerified: Boolean(pol.integrityVerified),
+      integrityFileCount: pol.integrityFileCount || 0,
       error: '',
     };
   } catch (e) {
@@ -223,13 +361,18 @@ export function policyStatus(opts = {}) {
       path: p,
       sigPath: sigFile,
       version: 0,
+      sigVersion: 0,
       missing,
       sigPresent,
       requireSignedPolicy,
+      requireIntegrityManifest: Boolean(opts.requireIntegrityManifest),
       valid: false,
       signed: false,
       signer: '',
       hash: '',
+      manifestHash: '',
+      integrityVerified: false,
+      integrityFileCount: 0,
       error: (e && e.message) || String(e),
     };
   }
@@ -658,6 +801,24 @@ export function policyEvaluate(op, policy = loadPolicy(), opts = {}) {
       return deny((e && e.message) || String(e));
     }
   }
+  const rawDelegation = opts.delegationChain || opts.delegation;
+  let delegationResult = null;
+  if (rawDelegation) {
+    try {
+      delegationResult = verifyDelegationChain(rawDelegation, {
+        policy: effective,
+        expectedOwner: opts.expectedOwner || effective.policySigner || '',
+        now: opts.now != null ? Number(opts.now) : Date.now(),
+        homeDir: opts.homeDir || blacksmithHome(),
+        account: op && op.sender ? op.sender : '',
+        chainId: opts.chainId != null ? Number(opts.chainId) : null,
+        checkTombstones: opts.checkTombstones !== false,
+      });
+      effective = delegationResult.effectivePolicy;
+    } catch (e) {
+      return deny((e && e.message) || String(e));
+    }
+  }
   const allowedSet = buildAllowedSet(effective);
   if (!allowedSet.size) return deny('policy: allow_recipients is empty. Name every address this agent may pay.');
   if (effective.max_native_wei == null) {
@@ -1067,14 +1228,45 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
     }
   }
 
-  const inspected = inspectUserOp(op, effectivePolicy, opts);
-  if (inspected.error) return inspected.error;
-  const move = inspected.move;
-
-  const homeDir = blacksmithHome();
+  const homeDir = opts.homeDir || blacksmithHome();
   const now = opts.now != null ? Number(opts.now) : Date.now();
   const chainId = opts.chainId != null ? Number(opts.chainId) : null;
   const session = opts.session ? String(opts.session).toLowerCase() : '';
+
+  const rawDelegation = opts.delegationChain || opts.delegation;
+  const delegationHops = [];
+  if (rawDelegation) {
+    let verified;
+    try {
+      verified = verifyDelegationChain(rawDelegation, {
+        policy: effectivePolicy,
+        expectedOwner: opts.expectedOwner || effectivePolicy.policySigner || '',
+        now,
+        homeDir,
+        account: op && op.sender ? op.sender : '',
+        chainId,
+        checkTombstones: opts.checkTombstones !== false,
+      });
+    } catch (e) {
+      return (e && e.message) || String(e);
+    }
+    // Build per-hop attenuated policies so every ancestor sub-budget is enforced atomically.
+    let hopPol = effectivePolicy;
+    for (const tok of verified.chain) {
+      hopPol = attenuatePolicy(hopPol, tok.caveats || {});
+      delegationHops.push({
+        id: tok.id,
+        hash: tok.token_hash,
+        dir: join(homeDir, 'delegations', tok.token_hash.replace(/^0x/i, '').slice(0, 16)),
+        policy: hopPol,
+      });
+    }
+    effectivePolicy = verified.effectivePolicy;
+  }
+
+  const inspected = inspectUserOp(op, effectivePolicy, opts);
+  if (inspected.error) return inspected.error;
+  const move = inspected.move;
 
   return withSpendLock(homeDir, () => {
     const globalCheck = checkLedgerAgainstPolicy(homeDir, move, policy, {
@@ -1104,6 +1296,19 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
       if (nsCheck.error) return `namespace "${ns}": ${nsCheck.error}`;
     }
 
+    for (const hop of delegationHops) {
+      const hopCheck = checkLedgerAgainstPolicy(hop.dir, move, hop.policy, {
+        op,
+        now,
+        chainId,
+        session,
+        excludeOpHash: h,
+        balanceSnapshot: opts.balanceSnapshot,
+        includeLegacy: false,
+      });
+      if (hopCheck.error) return `delegation "${hop.id}": ${hopCheck.error}`;
+    }
+
     const record = {
       type: commit ? 'commit' : 'hold',
       opHash: h,
@@ -1111,11 +1316,15 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
       chainId,
       session,
       ...(ns ? { namespace: ns } : {}),
+      ...(delegationHops.length ? { delegation: delegationHops[delegationHops.length - 1].id } : {}),
       ...serializeMove(move),
     };
     appendLedgerRecord(homeDir, record);
     if (ns && nsDir) {
       appendLedgerRecord(nsDir, record);
+    }
+    for (const hop of delegationHops) {
+      appendLedgerRecord(hop.dir, record);
     }
 
     if (commit) {

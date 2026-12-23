@@ -73,6 +73,7 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
         'submit_userop',
         'plan_userops',
         'plan_status',
+        'delegation',
       ],
     );
 

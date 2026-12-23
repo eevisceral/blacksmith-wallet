@@ -21,6 +21,7 @@ const SESSION_AGENT_TOOLS = new Set([
   'keystore',
   'session',
   'sign_userop',
+  'delegation',
 ]);
 
 export function resolveProfile(name) {
@@ -152,6 +153,14 @@ export function enforceProfile(profileName, toolName, args = {}) {
     if (action === 'status' || action === 'unlock') return args;
     throw new Error(
       `profile "session-agent": session action "${action}" is disabled. Only status and unlock are permitted.`,
+    );
+  }
+
+  if (toolName === 'delegation') {
+    const action = String(args.action || 'list').toLowerCase();
+    if (action === 'list' || action === 'verify' || action === 'mint') return args;
+    throw new Error(
+      `profile "session-agent": delegation action "${action}" is disabled. Only list, verify, and mint (sub-attenuation) are permitted.`,
     );
   }
 

@@ -32,6 +32,7 @@ import {
   relayerStatus,
   relayerUnlock,
   requireUnlockedOwner,
+  unlockedOwner,
   withPasswordFile,
 } from '../keystore.mjs';
 import {
@@ -66,6 +67,7 @@ import {
   sessionStatus,
   sessionUnlock,
   unlockedSession,
+  withUnlockedSession,
 } from '../session.mjs';
 import {
   attachEnableSignature,
@@ -75,10 +77,18 @@ import {
   signUserOp,
   submitUserOp,
 } from '../aa-sign.mjs';
-import { blacksmithHome, loadPolicy, policyStatus } from '../policy.mjs';
+import { blacksmithHome, loadPolicy, policyPath, policySigPath, policyStatus } from '../policy.mjs';
 import { bumpRevocationEpoch, getRevocationEpoch, listTombstones } from '../tombstone.mjs';
 import { buildWysiwysSummary } from '../wysiwys.mjs';
 import { abortPlan, createPlan, getPlan, listPlans, runPlan } from '../plan-dag.mjs';
+import { isIntegrityError } from '../integrity.mjs';
+import {
+  listDelegations,
+  mintDelegationToken,
+  revokeDelegation,
+  saveDelegation,
+  verifyDelegationChain,
+} from '../delegation.mjs';
 
 const MAX_LINE_BYTES = 1024 * 1024;
 const DAEMON_VERSION = '0.1.0';
@@ -201,10 +211,51 @@ export async function startSignerd(opts = {}) {
       ? Boolean(opts.requireSignedPolicy)
       : process.env.BLACKSMITH_SIGNERD_ALLOW_UNSIGNED_POLICY !== '1';
   const expectedOwner = opts.expectedOwner || process.env.BLACKSMITH_POLICY_OWNER || '';
+  const requireIntegrityManifest =
+    opts.requireIntegrityManifest !== undefined
+      ? Boolean(opts.requireIntegrityManifest)
+      : process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST === '1';
+  const skipIntegrityCheck =
+    opts.skipIntegrityCheck === true || process.env.BLACKSMITH_DEV_UNPINNED === '1';
+  const rootDir = opts.rootDir || opts.integrityRootDir || undefined;
   const policyOpts = {
     requireSignedPolicy,
+    requireIntegrityManifest,
+    skipIntegrityCheck,
+    ...(rootDir ? { rootDir } : {}),
     ...(expectedOwner ? { expectedOwner } : {}),
   };
+
+  // Startup supply-chain integrity verification (fails closed if v2 manifest is tampered).
+  const startupPolicyFile = policyPath();
+  const startupSigFile = policySigPath(startupPolicyFile);
+  if (!skipIntegrityCheck && (requireIntegrityManifest || (existsSync(startupPolicyFile) && existsSync(startupSigFile)))) {
+    try {
+      loadPolicy(policyOpts);
+    } catch (e) {
+      if (isIntegrityError(e)) {
+        const reason = (e && e.message) || String(e);
+        recordAuditSafe({
+          event: 'INTEGRITY_MISMATCH',
+          actor: 'signerd_startup',
+          decision: 'TRIPPED',
+          result: 'startup_refused',
+          details: { reason, mismatches: Array.isArray(e.mismatches) ? e.mismatches : [] },
+        });
+        try {
+          tripBreaker({
+            reason,
+            rule: 'integrity_mismatch',
+            actor: 'signerd_startup',
+            details: { mismatches: e.mismatches || [] },
+          });
+        } catch {
+        }
+        throw e;
+      }
+      if (requireIntegrityManifest) throw e;
+    }
+  }
   const sockMode = opts.sockMode != null ? Number(opts.sockMode) : Number.parseInt(process.env.BLACKSMITH_SIGNERD_SOCK_MODE || '600', 8);
   if (sockMode !== 0o600 && sockMode !== 0o660) {
     throw new Error('signerd socket mode must be 0600 or 0660.');
@@ -252,6 +303,153 @@ export async function startSignerd(opts = {}) {
 
       case 'policy.status':
         return policyStatus(policyOpts);
+
+      case 'integrity.status': {
+        const st = policyStatus(policyOpts);
+        return {
+          sigVersion: st.sigVersion || 0,
+          manifestHash: st.manifestHash || '',
+          integrityVerified: Boolean(st.integrityVerified),
+          integrityFileCount: st.integrityFileCount || 0,
+          requireIntegrityManifest: Boolean(st.requireIntegrityManifest),
+          valid: st.valid,
+          error: st.error || '',
+        };
+      }
+
+      case 'delegation.mint':
+        return serialize(async () => {
+          const pol = loadPolicy(policyOpts);
+          if (pol.missing) throw new Error('policy: policy.json is required before minting a delegation.');
+          const delegate = needAddress(params && params.delegate, 'delegate');
+          const caveats = (params && params.caveats) || {};
+          const nowMs = params && params.now != null ? Number(params.now) : Date.now();
+          const nowSec = Math.floor(nowMs / 1000);
+          const ttl = params && params.ttl_seconds != null ? Number(params.ttl_seconds) : 3600;
+          const validAfter = params && params.valid_after != null ? Number(params.valid_after) : nowSec;
+          const validUntil = params && params.valid_until != null ? Number(params.valid_until) : validAfter + ttl;
+          const maxDepth = params && params.max_depth != null ? Number(params.max_depth) : 0;
+          const account = params && params.account ? needAddress(params.account, 'account') : '';
+          const chainId = params && params.chain_id != null ? Number(params.chain_id) : null;
+          const epoch = getRevocationEpoch({ account });
+          const ns = params && params.namespace;
+
+          let token;
+          const parentRef = (params && (params.parent_chain || params.parent_token || params.parent_id)) || null;
+          if (parentRef) {
+            const parentRes = verifyDelegationChain(parentRef, {
+              policy: pol,
+              expectedOwner: expectedOwner || pol.policySigner || '',
+              now: nowMs,
+              account,
+              chainId,
+            });
+            const sess = unlockedSession(ns);
+            if (!sess) throw new Error('Unlock the parent session key before minting a sub-delegation.');
+            if (String(sess.address).toLowerCase() !== String(parentRes.leaf.delegate).toLowerCase()) {
+              throw new Error(
+                `DELEGATION_CHAIN_BROKEN: unlocked session ${sess.address} does not match parent delegate ${parentRes.leaf.delegate}.`,
+              );
+            }
+            token = withUnlockedSession(
+              (file, pw) =>
+                mintDelegationToken({
+                  issuer: sess.address,
+                  delegate,
+                  caveats,
+                  validAfter,
+                  validUntil,
+                  maxDepth,
+                  parentToken: parentRes.leaf,
+                  parentPolicy: parentRes.effectivePolicy,
+                  account,
+                  chainId,
+                  epoch: Math.max(epoch, Number(sess.epoch || 0)),
+                  keystoreFile: file,
+                  passwordFile: pw,
+                  now: nowMs,
+                }),
+              ns,
+            );
+          } else {
+            requireUnlockedOwner();
+            const owner = unlockedOwner();
+            token = withPasswordFile((pw) =>
+              mintDelegationToken({
+                issuer: owner.address,
+                delegate,
+                caveats,
+                validAfter,
+                validUntil,
+                maxDepth,
+                rootPolicyHash: pol.policyHash,
+                parentPolicy: pol,
+                account,
+                chainId,
+                epoch,
+                keystoreFile: keystorePath(),
+                passwordFile: pw,
+                now: nowMs,
+              }),
+            );
+          }
+          saveDelegation(token);
+          recordAuditSafe({
+            event: 'DELEGATION_MINTED',
+            account: token.account || '',
+            chain_id: token.chain_id,
+            policy_hash: pol.policyHash || '',
+            actor: token.issuer,
+            namespace: ns || '',
+            decision: 'ALLOW',
+            result: 'minted',
+            details: {
+              delegation_id: token.id,
+              token_hash: token.token_hash,
+              delegate: token.delegate,
+              depth: token.depth,
+              max_depth: token.max_depth,
+              valid_until: token.valid_until,
+            },
+          });
+          return token;
+        });
+
+      case 'delegation.verify': {
+        const pol = loadPolicy(policyOpts);
+        const ref = params && (params.chain || params.delegation || params.id || params.token_hash);
+        const res = verifyDelegationChain(ref, {
+          policy: pol,
+          expectedOwner: expectedOwner || pol.policySigner || '',
+          now: params && params.now != null ? Number(params.now) : Date.now(),
+          account: (params && params.account) || '',
+          chainId: params && params.chain_id != null ? Number(params.chain_id) : null,
+        });
+        return {
+          ok: true,
+          depth: res.depth,
+          leaf: res.leaf,
+          delegates: res.delegates,
+          tokenHashes: res.tokenHashes,
+        };
+      }
+
+      case 'delegation.list':
+        return listDelegations({
+          delegate: (params && params.delegate) || '',
+          issuer: (params && params.issuer) || '',
+          includeRevoked: !(params && params.includeRevoked === false),
+        });
+
+      case 'delegation.revoke':
+        return serialize(async () => {
+          const ref = params && (params.id || params.token_hash || params.delegation);
+          if (!ref) throw new Error('delegation.revoke requires id or token_hash.');
+          return revokeDelegation(ref, {
+            reason: (params && params.reason) || 'manual_revoke',
+            actor: (params && params.actor) || 'operator',
+          });
+        });
 
       case 'keystore.status':
         return {
@@ -481,6 +679,7 @@ export async function startSignerd(opts = {}) {
               expectedSummaryHash:
                 (params && (params.expectedSummaryHash || params.summaryHash || params.summary_hash)) || '',
               planGraph: (params && params.planGraph) || null,
+              delegation: (params && (params.delegationChain || params.delegation)) || null,
               namespace: params && params.namespace,
               policyOpts,
             });
@@ -535,6 +734,7 @@ export async function startSignerd(opts = {}) {
               expectedSummaryHash:
                 (params && (params.expectedSummaryHash || params.summaryHash || params.summary_hash)) || '',
               planGraph: (params && params.planGraph) || null,
+              delegation: (params && (params.delegationChain || params.delegation)) || null,
               namespace: params && params.namespace,
               exclusiveRpc: s.custom,
               policyOpts,
@@ -957,6 +1157,9 @@ function parseCliArgs(argv) {
       opts.allowedUids = opts.allowedUids || [];
       opts.allowedUids.push(Number(argv[++i]));
     } else if (arg === '--allow-unsigned-policy') opts.requireSignedPolicy = false;
+    else if (arg === '--require-integrity') opts.requireIntegrityManifest = true;
+    else if (arg === '--dev-unpinned') opts.skipIntegrityCheck = true;
+    else if (arg === '--root-dir' && argv[i + 1]) opts.rootDir = argv[++i];
   }
   return opts;
 }

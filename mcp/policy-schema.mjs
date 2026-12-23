@@ -34,6 +34,8 @@ const KNOWN_POLICY_KEYS = new Set([
   'alerts',
   'namespaces',
   'paymaster_policy',
+  'require_integrity_manifest',
+  'delegation',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -56,6 +58,8 @@ const V2_ONLY_KEYS = new Set([
   'alerts',
   'namespaces',
   'paymaster_policy',
+  'require_integrity_manifest',
+  'delegation',
 ]);
 
 const KNOWN_NAMESPACE_KEYS = new Set([
@@ -945,9 +949,26 @@ export function emptyPolicy(path) {
     circuit_breaker: null,
     alerts: null,
     namespaces: {},
+    require_integrity_manifest: false,
+    delegation: null,
     signed: false,
     path,
     missing: true,
+  };
+}
+
+function parseDelegationPolicy(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('policy: delegation must be an object.');
+  }
+  const maxDepth = raw.max_depth != null ? parsePosInt(raw.max_depth, 'delegation.max_depth') : 5;
+  if (maxDepth > 5) {
+    throw new Error('policy: delegation.max_depth cannot exceed 5.');
+  }
+  return {
+    enabled: raw.enabled !== false,
+    max_depth: maxDepth,
   };
 }
 
@@ -1023,6 +1044,8 @@ export function parsePolicyDocument(j) {
     circuit_breaker: parseCircuitBreaker(j.circuit_breaker),
     alerts: parseAlerts(j.alerts),
     namespaces: parseNamespaces(j.namespaces),
+    require_integrity_manifest: j.require_integrity_manifest === true,
+    delegation: parseDelegationPolicy(j.delegation),
   };
 }
 

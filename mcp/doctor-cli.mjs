@@ -164,10 +164,14 @@ function checkPermissions(homeDir, ns) {
   };
 }
 
-function checkPolicy(homeDir) {
+function checkPolicy(homeDir, opts = {}) {
   const p = join(homeDir, 'policy.json');
   const sig = policySigPath(p);
-  const st = policyStatus({ policyFile: p, sigFile: sig });
+  const st = policyStatus({
+    policyFile: p,
+    sigFile: sig,
+    ...(opts.rootDir ? { rootDir: opts.rootDir } : {}),
+  });
   if (st.missing) {
     return {
       id: 'policy',
@@ -184,11 +188,51 @@ function checkPolicy(homeDir) {
       meta: st,
     };
   }
-  const sigNote = st.signed ? `signed by ${st.signer}` : 'unsigned';
+  const sigNote = st.signed ? `signed v${st.sigVersion || 1} by ${st.signer}` : 'unsigned';
   return {
     id: 'policy',
     status: 'ok',
     detail: `Policy v${st.version} valid (${sigNote}, hash ${st.hash.slice(0, 14)}…).`,
+    meta: st,
+  };
+}
+
+function checkIntegrity(homeDir, opts = {}) {
+  const p = join(homeDir, 'policy.json');
+  const sig = policySigPath(p);
+  const st = policyStatus({
+    policyFile: p,
+    sigFile: sig,
+    ...(opts.rootDir ? { rootDir: opts.rootDir } : {}),
+  });
+  if (st.missing || !st.sigPresent) {
+    return {
+      id: 'integrity',
+      status: 'warn',
+      detail: 'No policy.json.sig v2 integrity pin present. Run `node mcp/keystore-cli.mjs sign-policy --v2` to pin mcp/ and SKILL.md.',
+      meta: st,
+    };
+  }
+  if (!st.valid && String(st.error || '').includes('INTEGRITY_MISMATCH')) {
+    return {
+      id: 'integrity',
+      status: 'fail',
+      detail: st.error,
+      meta: st,
+    };
+  }
+  if (st.sigVersion === 2 && st.integrityVerified) {
+    return {
+      id: 'integrity',
+      status: 'ok',
+      detail: `policy.json.sig v2 integrity verified (${st.integrityFileCount} pinned files, manifest ${st.manifestHash.slice(0, 14)}…).`,
+      meta: st,
+    };
+  }
+  return {
+    id: 'integrity',
+    status: 'warn',
+    detail: 'policy.json.sig is v1 (policy-only). Upgrade with `node mcp/keystore-cli.mjs sign-policy --v2` to pin mcp/ and SKILL.md.',
     meta: st,
   };
 }
@@ -291,7 +335,8 @@ export async function runDoctor(opts = {}) {
     checkNodeVersion(),
     checkSignerBackend(),
     checkPermissions(homeDir, ns),
-    checkPolicy(homeDir),
+    checkPolicy(homeDir, { rootDir: opts.rootDir }),
+    checkIntegrity(homeDir, { rootDir: opts.rootDir }),
     checkBreaker(homeDir),
     checkAudit(homeDir),
     await checkRpc({

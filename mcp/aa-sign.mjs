@@ -53,11 +53,48 @@ import {
   verifyWysiwysSummary,
 } from './wysiwys.mjs';
 import { recordAuditSafe } from './audit.mjs';
-import { checkBreakerGate, evaluateAnomalies } from './monitor.mjs';
+import { checkBreakerGate, evaluateAnomalies, tripBreaker } from './monitor.mjs';
 import { activeNamespace } from './namespace.mjs';
 import { parsePaymasterAndData, validatePaymasterPolicy, verifyPaymasterOnChain } from './paymaster.mjs';
 import { assertKeyNotRevoked } from './tombstone.mjs';
 import { recordRevertedGas } from './spend-ledger.mjs';
+import { isIntegrityError } from './integrity.mjs';
+import { verifyDelegationChain } from './delegation.mjs';
+
+function loadPolicyChecked(policyOpts, ctx = {}) {
+  try {
+    return loadPolicy(policyOpts);
+  } catch (e) {
+    if (isIntegrityError(e)) {
+      const reason = (e && e.message) || String(e);
+      recordAuditSafe({
+        event: 'INTEGRITY_MISMATCH',
+        chain_id: ctx.chainId ?? null,
+        account: ctx.account || '',
+        actor: ctx.actor || 'system',
+        namespace: ctx.namespace || '',
+        decision: 'TRIPPED',
+        result: 'integrity_mismatch',
+        details: {
+          stage: ctx.stage || 'load_policy',
+          reason,
+          mismatches: Array.isArray(e.mismatches) ? e.mismatches : [],
+        },
+      });
+      try {
+        tripBreaker({
+          reason,
+          rule: 'integrity_mismatch',
+          actor: ctx.actor || 'system',
+          details: { stage: ctx.stage || 'load_policy', mismatches: e.mismatches || [] },
+          now: ctx.now,
+        });
+      } catch {
+      }
+    }
+    throw e;
+  }
+}
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -288,7 +325,15 @@ function compactDiffForApproval(diffSim) {
 export async function signUserOp(draft, opts = {}) {
   const op = { ...draft, signature: '0x' };
   const ns = activeNamespace(opts.namespace);
-  const pol = loadPolicy(opts.policyOpts);
+  const rawDelegation = opts.delegationChain || opts.delegation || null;
+  const pol = loadPolicyChecked(opts.policyOpts, {
+    stage: 'sign',
+    account: op.sender,
+    chainId: opts.chainId,
+    actor: opts.signer || 'auto',
+    namespace: ns,
+    now: opts.now,
+  });
   const empty = emptyOpFields(op, { policy: pol, now: opts.now });
   if (empty) throw new Error(empty);
   const gate = checkBreakerGate({
@@ -303,6 +348,8 @@ export async function signUserOp(draft, opts = {}) {
   const ev = policyEvaluate(op, pol, {
     balanceSnapshot: opts.balanceSnapshot,
     namespace: ns,
+    delegation: rawDelegation,
+    chainId: opts.chainId,
     now: opts.now,
     baseFeePerGas: opts.baseFeePerGas,
     relayerGasWei: opts.relayerGasWei,
@@ -537,6 +584,21 @@ export async function signUserOp(draft, opts = {}) {
   if (prefer === 'session' && sessionMiss) throw new Error('Session key cannot sign this UserOp: ' + sessionMiss);
 
   if (useSession) {
+    let verifiedDelegation = null;
+    if (rawDelegation) {
+      verifiedDelegation = verifyDelegationChain(rawDelegation, {
+        policy: pol,
+        expectedOwner: pol.policySigner || '',
+        now: opts.now != null ? Number(opts.now) : Date.now(),
+        account: op.sender,
+        chainId: opts.chainId,
+      });
+      if (String(session.address).toLowerCase() !== String(verifiedDelegation.leaf.delegate).toLowerCase()) {
+        throw new Error(
+          `DELEGATION_DELEGATE_MISMATCH: unlocked session ${session.address} does not match leaf delegate ${verifiedDelegation.leaf.delegate}.`,
+        );
+      }
+    }
     try {
       assertKeyNotRevoked(session.address, { sessionEpoch: session.epoch ?? 0, account: op.sender });
     } catch (e) {
@@ -559,6 +621,7 @@ export async function signUserOp(draft, opts = {}) {
       chainId: opts.chainId,
       session: session.address,
       namespace: ns,
+      delegation: rawDelegation,
       balanceSnapshot: opts.balanceSnapshot,
       approved: needsApproval,
       now: opts.now,
@@ -649,8 +712,10 @@ export async function signUserOp(draft, opts = {}) {
   const held = reserveSpend(op, hash, pol, false, {
     chainId: opts.chainId,
     namespace: ns,
+    delegation: rawDelegation,
     balanceSnapshot: opts.balanceSnapshot,
     approved: needsApproval,
+    now: opts.now,
   });
   if (held) throw new Error(held);
   requireUnlockedOwner();
@@ -835,15 +900,25 @@ export async function submitUserOp(
     jrpcFn,
     now,
     namespace,
+    delegation = null,
+    delegationChain = null,
   } = {},
 ) {
   const isLive = live === true && dry_run !== true;
   const ns = activeNamespace(namespace);
+  const rawDelegation = delegationChain || delegation || null;
   let submitPol = null;
   try {
-    submitPol = loadPolicy(policyOpts);
+    submitPol = loadPolicyChecked(policyOpts, {
+      stage: isLive ? 'submit_live' : 'submit_dry_run',
+      account: op.sender,
+      chainId: chain != null ? Number(chain) : null,
+      actor: gasPayer || 'auto',
+      namespace: ns,
+      now,
+    });
   } catch (e) {
-    if (isLive) throw e;
+    if (isLive || isIntegrityError(e)) throw e;
   }
   const empty = emptyOpFields(op, { policy: submitPol, now });
   if (empty) throw new Error(empty);
@@ -912,7 +987,12 @@ export async function submitUserOp(
   }
   const hash = await userOpHashOf(op, chain);
   const releaseLive = isLive ? claimLiveSubmit() : null;
-  const spendCtx = { chainId: chain, session: (storedMeta && storedMeta.session) || '', namespace: ns };
+  const spendCtx = {
+    chainId: chain,
+    session: (storedMeta && storedMeta.session) || '',
+    namespace: ns,
+    ...(rawDelegation ? { delegation: rawDelegation } : {}),
+  };
   try {
     let diffSim = null;
     let resolvedIntentHash = '';
@@ -920,8 +1000,20 @@ export async function submitUserOp(
     let liveNeedsApproval = false;
     let liveApprovalId = '';
     if (isLive) {
-      livePol = loadPolicy(policyOpts);
-      const ev = policyEvaluate(op, livePol, { namespace: ns });
+      livePol = loadPolicyChecked(policyOpts, {
+        stage: 'submit_live',
+        account: op.sender,
+        chainId: chain != null ? Number(chain) : null,
+        actor: `${payer.role}:${from}`,
+        namespace: ns,
+        now,
+      });
+      const ev = policyEvaluate(op, livePol, {
+        namespace: ns,
+        delegation: rawDelegation,
+        chainId: chain != null ? Number(chain) : null,
+        now,
+      });
       recordAuditSafe({
         event: 'POLICY_DECISION',
         chain_id: chain,
@@ -1254,14 +1346,27 @@ export async function submitUserOp(
       raw = withPasswordFile((pw) => castMktx(keystorePath(), pw, txArgs));
     }
     const localTxHash = keccak256(raw);
-    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true, {
-      ...spendCtx,
-      approved: liveNeedsApproval,
-      relayerGasWei: outerGasWei,
-      baseFeePerGas,
-      relayerBalanceWei,
-      now,
-    });
+    const booked = reserveSpend(
+      op,
+      hash,
+      loadPolicyChecked(policyOpts, {
+        stage: 'submit_live_commit',
+        account: op.sender,
+        chainId: chain != null ? Number(chain) : null,
+        actor: `${payer.role}:${from}`,
+        namespace: ns,
+        now,
+      }),
+      true,
+      {
+        ...spendCtx,
+        approved: liveNeedsApproval,
+        relayerGasWei: outerGasWei,
+        baseFeePerGas,
+        relayerBalanceWei,
+        now,
+      },
+    );
     if (booked) throw new Error('Live submit blocked: ' + booked);
     if (liveNeedsApproval) {
       const claimedApr = claimApprovalForSubmit(hash, {

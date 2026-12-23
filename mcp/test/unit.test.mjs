@@ -18,7 +18,7 @@ const DEST = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
 const AA = '0x2222222222222222222222222222222222222222';
 
-test('exactly 13 tools, original seven first', () => {
+test('exactly 14 tools, original seven first', () => {
   assert.deepEqual(
     TOOLS.map((t) => t.name),
     [
@@ -35,6 +35,7 @@ test('exactly 13 tools, original seven first', () => {
       'submit_userop',
       'plan_userops',
       'plan_status',
+      'delegation',
     ],
   );
   for (const t of TOOLS) {

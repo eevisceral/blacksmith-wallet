@@ -60,15 +60,21 @@ if (cmd === 'import' || cmd === 'relayer-import') {
   console.log('address', r.address);
   process.exit(0);
 }
-if (cmd === 'sign-policy') {
+if (cmd === 'sign-policy' || cmd === 'sign-policy-v2') {
+  const v2 = cmd === 'sign-policy-v2' || process.argv.includes('--v2') || process.argv.includes('--pin-integrity');
   const r = withPasswordFile(
-    (pwFile) => signPolicyFile({ keystoreFile: keystorePath(), passwordFile: pwFile }),
+    (pwFile) => signPolicyFile({ keystoreFile: keystorePath(), passwordFile: pwFile, version: v2 ? 2 : 1, pinIntegrity: v2 }),
     pass,
   );
   console.log('wrote', r.sigPath);
+  console.log('version', r.version);
   console.log('signer', r.signer);
   console.log('hash', r.hash);
+  if (r.manifestHash) {
+    console.log('manifestHash', r.manifestHash);
+    console.log('pinnedFiles', r.fileCount);
+  }
   process.exit(0);
 }
-console.error('Usage: generate | import | path | relayer-generate | relayer-import | relayer-path | sign-policy');
+console.error('Usage: generate | import | path | relayer-generate | relayer-import | relayer-path | sign-policy [--v2]');
 process.exit(1);

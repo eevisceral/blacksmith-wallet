@@ -68,15 +68,26 @@ import {
   keystoreStatus,
   keystoreUnlock,
   keystoreLock,
+  keystorePath,
+  requireUnlockedOwner,
+  unlockedOwner,
+  withPasswordFile,
   relayerStatus,
   relayerUnlock,
   relayerLock,
 } from './keystore.mjs';
-import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, reconcileSessions } from './session.mjs';
+import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, withUnlockedSession, reconcileSessions } from './session.mjs';
 import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall, purgeSignedForSession } from './aa-sign.mjs';
 import { loadPolicy, policyStatus } from './policy.mjs';
 import { parsePaymasterAndData, validatePaymasterPolicy } from './paymaster.mjs';
-import { listTombstones } from './tombstone.mjs';
+import { getRevocationEpoch, listTombstones } from './tombstone.mjs';
+import {
+  listDelegations,
+  mintDelegationToken,
+  revokeDelegation,
+  saveDelegation,
+  verifyDelegationChain,
+} from './delegation.mjs';
 import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
 import { enforceProfile, resolveProfile, toolsForProfile } from './profiles.mjs';
 import { formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
@@ -1530,6 +1541,7 @@ async function signUserOpTool(a) {
       signer: a.signer,
       intent: a.intent,
       expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
     });
     if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
@@ -1548,6 +1560,7 @@ async function signUserOpTool(a) {
       chainId: chain,
       intent: a.intent,
       expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
     });
     if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
@@ -1578,6 +1591,7 @@ async function submitUserOpTool(a) {
       gasPayer: a.gas_payer,
       intent: a.intent,
       expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
     });
     if (r.status === 'pending_approval') return formatPendingApproval(r);
     if (r.dry_run) {
@@ -1594,6 +1608,7 @@ async function submitUserOpTool(a) {
       gasPayer: a.gas_payer,
       intent: a.intent,
       expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
       exclusiveRpc: s.custom,
     });
     if (r.status === 'pending_approval') return formatPendingApproval(r);
@@ -2003,6 +2018,9 @@ export const TOOLS = [
           type: 'string',
           description: 'Optional SHA-256 WYSIWYS summaryHash to verify before signing (fails closed on mismatch).',
         },
+        delegation: {
+          description: 'Optional sub-agent delegation ID (dlg_...), token object, or full delegation chain array to enforce monotonic attenuation.',
+        },
       },
     },
   },
@@ -2031,6 +2049,9 @@ export const TOOLS = [
         summary_hash: {
           type: 'string',
           description: 'Optional SHA-256 WYSIWYS summaryHash to verify before live broadcast (fails closed on mismatch).',
+        },
+        delegation: {
+          description: 'Optional sub-agent delegation ID (dlg_...), token object, or full delegation chain array to enforce monotonic attenuation.',
         },
       },
     },
@@ -2080,7 +2101,158 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: 'delegation',
+    description:
+      'Monotonic UCAN/Macaroon-style sub-agent capability delegation: mint a strictly narrower signed capability token, verify a delegation chain back to the owner-signed root policy, list delegations, or revoke a delegation tombstone.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['mint', 'verify', 'list', 'revoke'], description: 'Default list.' },
+        delegate: { type: 'string', description: 'Child sub-agent address (0x + 40 hex) for mint or list filter.' },
+        issuer: { type: 'string', description: 'Optional issuer address filter for list.' },
+        caveats: {
+          type: 'object',
+          description: 'Monotonic attenuation caveats { max_native_wei, max_erc20, allow_recipients, contracts, windows, gas_limits, require_approval_above }.',
+        },
+        ttl_seconds: { type: 'integer', description: 'Delegation TTL in seconds for mint (default 3600).' },
+        valid_after: { type: 'integer', description: 'Optional Unix seconds start time.' },
+        valid_until: { type: 'integer', description: 'Optional Unix seconds expiry time.' },
+        max_depth: { type: 'integer', description: 'Remaining sub-delegation hops allowed (0-4, default 0).' },
+        parent_id: { type: 'string', description: 'Parent delegation ID or token_hash when minting a child hop.' },
+        parent_chain: { description: 'Optional explicit parent delegation token or chain array.' },
+        account: ACCOUNT_SCHEMA,
+        chain: CHAIN_SCHEMA,
+        id: { type: 'string', description: 'Delegation ID (dlg_...) or token_hash for verify/revoke.' },
+        chain_tokens: { description: 'Explicit delegation chain array for verify.' },
+        reason: { type: 'string', description: 'Reason for revoke.' },
+      },
+    },
+  },
 ];
+
+async function delegationTool(a = {}) {
+  rejectSecrets(a);
+  const action = String(a.action || 'list').toLowerCase();
+  if (action === 'list') {
+    const items = shouldUseSignerd()
+      ? await signerdCall('delegation.list', { delegate: a.delegate, issuer: a.issuer })
+      : listDelegations({ delegate: a.delegate || '', issuer: a.issuer || '' });
+    if (!items.length) return 'No delegations found.';
+    return items
+      .map(
+        (d) =>
+          `${d.id} depth=${d.depth} max_depth=${d.max_depth} issuer=${d.issuer} delegate=${d.delegate} until=${d.valid_until}${d.revoked ? ' [REVOKED]' : ''}`,
+      )
+      .join('\n');
+  }
+  if (action === 'mint') {
+    const chainId = a.chain != null ? normChain(a.chain) : null;
+    if (shouldUseSignerd()) {
+      const tok = await signerdCall('delegation.mint', {
+        delegate: a.delegate,
+        caveats: a.caveats || {},
+        ttl_seconds: a.ttl_seconds,
+        valid_after: a.valid_after,
+        valid_until: a.valid_until,
+        max_depth: a.max_depth,
+        parent_id: a.parent_id,
+        parent_chain: a.parent_chain,
+        account: a.account,
+        chain_id: chainId,
+      });
+      return `Minted delegation ${tok.id} (via signerd).\n${JSON.stringify(tok, null, 2)}`;
+    }
+    const pol = loadPolicy();
+    if (pol.missing) throw new Error('policy: policy.json is required before minting a delegation.');
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const va = a.valid_after != null ? Number(a.valid_after) : nowSec;
+    const vu = a.valid_until != null ? Number(a.valid_until) : va + Number(a.ttl_seconds || 3600);
+    const epoch = getRevocationEpoch({ account: a.account || '' });
+    let tok;
+    const parentRef = a.parent_chain || a.parent_id || null;
+    if (parentRef) {
+      const parentRes = verifyDelegationChain(parentRef, {
+        policy: pol,
+        expectedOwner: pol.policySigner || '',
+        now: nowMs,
+        account: a.account || '',
+        chainId,
+      });
+      const sess = unlockedSession();
+      if (!sess) throw new Error('Unlock the parent session key before minting a sub-delegation.');
+      tok = withUnlockedSession((file, pw) =>
+        mintDelegationToken({
+          issuer: sess.address,
+          delegate: a.delegate,
+          caveats: a.caveats || {},
+          validAfter: va,
+          validUntil: vu,
+          maxDepth: a.max_depth != null ? Number(a.max_depth) : 0,
+          parentToken: parentRes.leaf,
+          parentPolicy: parentRes.effectivePolicy,
+          account: a.account || '',
+          chainId,
+          epoch: Math.max(epoch, Number(sess.epoch || 0)),
+          keystoreFile: file,
+          passwordFile: pw,
+          now: nowMs,
+        }),
+      );
+    } else {
+      requireUnlockedOwner();
+      const owner = unlockedOwner();
+      tok = withPasswordFile((pw) =>
+        mintDelegationToken({
+          issuer: owner.address,
+          delegate: a.delegate,
+          caveats: a.caveats || {},
+          validAfter: va,
+          validUntil: vu,
+          maxDepth: a.max_depth != null ? Number(a.max_depth) : 0,
+          rootPolicyHash: pol.policyHash,
+          parentPolicy: pol,
+          account: a.account || '',
+          chainId,
+          epoch,
+          keystoreFile: keystorePath(),
+          passwordFile: pw,
+          now: nowMs,
+        }),
+      );
+    }
+    saveDelegation(tok);
+    return `Minted delegation ${tok.id}.\n${JSON.stringify(tok, null, 2)}`;
+  }
+  if (action === 'verify') {
+    const ref = a.chain_tokens || a.id;
+    const chainId = a.chain != null ? normChain(a.chain) : null;
+    const res = shouldUseSignerd()
+      ? await signerdCall('delegation.verify', { chain: ref, account: a.account, chain_id: chainId })
+      : (() => {
+          const pol = loadPolicy();
+          const v = verifyDelegationChain(ref, {
+            policy: pol,
+            expectedOwner: pol.policySigner || '',
+            account: a.account || '',
+            chainId,
+          });
+          return { ok: true, depth: v.depth, leaf: v.leaf, delegates: v.delegates, tokenHashes: v.tokenHashes };
+        })();
+    return `Delegation verified (depth=${res.depth}, leaf=${res.leaf.id}, delegate=${res.leaf.delegate}).`;
+  }
+  if (action === 'revoke') {
+    const ref = a.id;
+    if (!ref) throw new Error('delegation action "revoke" requires id.');
+    const rec = shouldUseSignerd()
+      ? await signerdCall('delegation.revoke', { id: ref, reason: a.reason })
+      : revokeDelegation(ref, { reason: a.reason || 'manual_revoke' });
+    return `Revoked delegation ${rec.token_id || rec.token_hash} (seq ${rec.seq}).`;
+  }
+  throw new Error('delegation action must be mint, verify, list, or revoke.');
+}
 
 const HANDLERS = {
   resolve_account: resolveAccount,
@@ -2096,6 +2268,7 @@ const HANDLERS = {
   submit_userop: submitUserOpTool,
   plan_userops: planUserOpsTool,
   plan_status: planStatusTool,
+  delegation: delegationTool,
 };
 
 export function getTools(profile) {
