@@ -5,13 +5,7 @@ export const LS_ALCH = 'v1w-alch';
 export const LS_DUST = 'v1w-dust';
 /** Hide unpriced or sub-$1 ERC-20s (Alchemy has no ERC-20 spam flag). */
 export const DUST_USD = 1;
-export const ALCH_NET = {
-  1: 'eth-mainnet',
-  8453: 'base-mainnet',
-  42161: 'arb-mainnet',
-  10: 'opt-mainnet',
-  137: 'polygon-mainnet',
-};
+export const ALCH_NET = { 1: 'eth-mainnet', 8453: 'base-mainnet' };
 
 export function alchKey(s) {
   const t = String(s || '').trim();
@@ -105,7 +99,7 @@ export function rowsFromPortfolio(tokens, net) {
 
 export async function alchPortfolio(key, chain, addr) {
   const net = ALCH_NET[chain];
-  if (!net) throw new Error('Alchemy on this page covers Ethereum, Base, Arbitrum, Optimism, and Polygon.');
+  if (!net) throw new Error('Alchemy on this page covers Ethereum and Base only.');
   const k = alchKey(key);
   const tokens = [];
   let pageKey = '';

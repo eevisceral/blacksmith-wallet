@@ -4,7 +4,6 @@ import {
   VALIDATOR_APPROVED_STRUCT_HASH,
   EIP712_DOMAIN_TYPEHASH,
   KERNEL_EIP712_NAME,
-  isSupportedChain,
   encodeGetNonce,
   hashUserOp,
   encodeHandleOps,
@@ -19,6 +18,7 @@ import {
   isEnableOp,
 } from '../onchain-ui/kernel.mjs';
 import { call, jrpc, getRpcUrl, executionRevert } from '../onchain-ui/rpc.mjs';
+import { isSupportedChain } from '../onchain-ui/chains.mjs';
 import { feesFromBlock, outerHandleOpsGas } from '../onchain-ui/gas.mjs';
 import { word, hex } from '../onchain-ui/util.mjs';
 import { keccak256, eip712Hash } from './eth-crypto.mjs';

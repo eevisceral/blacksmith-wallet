@@ -3,10 +3,7 @@ export const PAGE_KECCAK = '0x609de809f06bd9cbf9091e2cfbff6f5a691880f884d268ad29
 export const PAGE_BYTES = 146864;
 export const PAGE_CHUNKS = 6;
 
-const GATEWAY_CHAINS = new Set([1, 8453, 42161, 10, 137]);
-
 export function gatewayUrl(chain) {
-  const c = Number(chain);
-  const label = GATEWAY_CHAINS.has(c) ? String(c) : '1';
+  const label = chain === 8453 ? '8453' : '1';
   return `https://${VERSION_HOST}.${label}.w3link.io/`;
 }

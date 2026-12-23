@@ -6,7 +6,6 @@ import {
   KERNEL_FACTORY,
   ACCOUNT_FACTORY,
   KERNEL_IMPL,
-  CHAINS,
   ZERO_ADDR,
   EXECUTE_SEL,
   EXECUTE_BATCH_SEL,
@@ -62,7 +61,8 @@ import {
 } from '../onchain-ui/rpc.mjs';
 import { destError, is7702 } from '../onchain-ui/dest.mjs';
 import { eq, hex, word, fmtAmt, short } from '../onchain-ui/util.mjs';
-import { alchKey, alchRpc, alchPortfolio, alchTransfers, fmtUsd } from '../onchain-ui/alchemy.mjs';
+import { alchKey, alchPortfolio, alchTransfers, fmtUsd } from '../onchain-ui/alchemy.mjs';
+import { CHAINS, alchRpc, gatewayUrl, normChain } from '../onchain-ui/chains.mjs';
 import { decodeCallData as decodeCallDataInner } from './tools-decode.mjs';
 import {
   keystoreStatus,
@@ -87,9 +87,9 @@ import {
 } from './adapters/index.mjs';
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
-import { VERSION_HOST, gatewayUrl } from '../onchain-ui/host-pin.mjs';
+import { VERSION_HOST } from '../onchain-ui/host-pin.mjs';
 
-export { gatewayUrl, VERSION_HOST };
+export { gatewayUrl, VERSION_HOST, normChain };
 export const WALLET_URL = gatewayUrl(1);
 /** This Kernel's ECDSA validator reverts a bad signature as AA23, not AA24. simulateText treats both as reaching the signature check. */
 const DUMMY65 = PLACEHOLDER_ECDSA;
@@ -99,18 +99,6 @@ const stripHex = (h) =>
   String(h || '')
     .replace(/^0x/i, '')
     .toLowerCase();
-
-export function normChain(v) {
-  const s = String(v ?? '')
-    .trim()
-    .toLowerCase();
-  if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
-  if (s === '8453' || s === 'base') return 8453;
-  if (s === '42161' || s === 'arbitrum' || s === 'arb' || s === 'arbitrum-one') return 42161;
-  if (s === '10' || s === 'optimism' || s === 'op') return 10;
-  if (s === '137' || s === 'polygon' || s === 'matic' || s === 'pol') return 137;
-  throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
-}
 
 function needAddress(v, label) {
   const a = String(v || '').trim();

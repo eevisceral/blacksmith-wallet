@@ -225,13 +225,7 @@ function logsKind(e) {
   return 'fatal';
 }
 
-const DEEP_BLOCK = {
-  1: 17000000,
-  8453: 4000000,
-  42161: 100000000,
-  10: 100000000,
-  137: 45000000,
-};
+const DEEP_BLOCK = { 1: 17000000, 8453: 4000000 };
 
 export function logsProveHistory(logs) {
   return Array.isArray(logs) && logs.length > 0;

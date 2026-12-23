@@ -5,7 +5,6 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CHAINS,
   ENTRY_POINT,
   PLACEHOLDER_ECDSA,
   SESSION_KEY_VALIDATOR,
@@ -17,11 +16,12 @@ import {
   kernelEnableModes,
   packSudoSignature,
 } from '../../onchain-ui/kernel.mjs';
+import { CHAINS, alchRpc, normChain } from '../../onchain-ui/chains.mjs';
 import { call, chooseRpc, getRpcAlts, getRpcUrl, jrpc, rpcHasDeepLogs, setRpcUrl } from '../../onchain-ui/rpc.mjs';
 import { readAccount } from '../../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../../onchain-ui/gas.mjs';
 import { is7702 } from '../../onchain-ui/dest.mjs';
-import { alchKey, alchRpc } from '../../onchain-ui/alchemy.mjs';
+import { alchKey } from '../../onchain-ui/alchemy.mjs';
 import { word } from '../../onchain-ui/util.mjs';
 import {
   keystoreLock,
@@ -85,16 +85,6 @@ function rejectSecrets(params) {
       throw new Error('Do not pass secrets over signerd IPC. Use mode-0600 passphrase files or OS keychain.');
     }
   }
-}
-
-function normChain(v) {
-  const s = String(v ?? '').trim().toLowerCase();
-  if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
-  if (s === '8453' || s === 'base') return 8453;
-  if (s === '42161' || s === 'arbitrum' || s === 'arb' || s === 'arbitrum-one') return 42161;
-  if (s === '10' || s === 'optimism' || s === 'op') return 10;
-  if (s === '137' || s === 'polygon' || s === 'matic' || s === 'pol') return 137;
-  throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
 }
 
 function needAddress(v, label) {

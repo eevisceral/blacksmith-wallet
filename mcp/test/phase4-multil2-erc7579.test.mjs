@@ -3,25 +3,29 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   ACCOUNT_FACTORY,
-  CHAINS,
   ENTRY_POINT,
   SESSION_KEY_VALIDATOR,
-  SUPPORTED_CHAIN_IDS,
   ZERO_ADDR,
   encodeExecute,
   encodeExecuteBatch,
   encodeHandleOps,
   encodeSessionEnableData,
   encodeTransfer,
-  explorerAddress,
-  explorerTx,
   hashUserOp,
   isAddress,
+} from '../../onchain-ui/kernel.mjs';
+import {
+  ALCH_NET,
+  CHAINS,
+  SUPPORTED_CHAIN_IDS,
+  VERSION_HOST,
+  alchRpc,
+  explorerAddress,
+  explorerTx,
+  gatewayUrl,
   isSupportedChain,
   pageHostFromLocation,
-} from '../../onchain-ui/kernel.mjs';
-import { ALCH_NET, alchRpc } from '../../onchain-ui/alchemy.mjs';
-import { VERSION_HOST, gatewayUrl } from '../../onchain-ui/host-pin.mjs';
+} from '../../onchain-ui/chains.mjs';
 import { normChain as deployNormChain, rpcForChain } from '../../onchain-ui/dev/deploy.mjs';
 import { keccak256 } from '../eth-crypto.mjs';
 import { decodeCallData } from '../tools-decode.mjs';
@@ -492,6 +496,11 @@ test('Adapter registry defaults to kernel-v2, auto-detects v0.7, and routes MCP 
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      if (!body) {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
       const { id, method } = JSON.parse(body);
       let result = '0x0';
       if (method === 'eth_chainId') result = '0xa4b1'; // 42161 Arbitrum

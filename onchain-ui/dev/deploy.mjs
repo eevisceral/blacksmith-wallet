@@ -3,7 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { jrpc } from '../rpc.mjs';
+import { CHAIN_RPC_ENV, normChain } from '../chains.mjs';
 import { keccak256 } from '../../mcp/eth-crypto.mjs';
+
+export { normChain };
 import { checkRecords, checkDist } from './pin-check.mjs';
 import { loadRepoEnv } from './env.mjs';
 
@@ -60,26 +63,6 @@ export function parseDeployArgs(argv) {
     extra.push(a);
   }
   return { broadcast, chain, account, extra };
-}
-
-const CHAIN_RPC_ENV = {
-  1: 'ETH_RPC',
-  8453: 'BASE_RPC',
-  42161: 'ARB_RPC',
-  10: 'OP_RPC',
-  137: 'POLYGON_RPC',
-};
-
-export function normChain(v) {
-  const s = String(v ?? '')
-    .trim()
-    .toLowerCase();
-  if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
-  if (s === '8453' || s === 'base') return 8453;
-  if (s === '42161' || s === 'arbitrum' || s === 'arb' || s === 'arbitrum-one') return 42161;
-  if (s === '10' || s === 'optimism' || s === 'op') return 10;
-  if (s === '137' || s === 'polygon' || s === 'matic' || s === 'pol') return 137;
-  throw new Error('chain must be 1 (Ethereum), 8453 (Base), 42161 (Arbitrum), 10 (Optimism), or 137 (Polygon).');
 }
 
 export function rpcForChain(chain, env = process.env) {

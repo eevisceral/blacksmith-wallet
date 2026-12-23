@@ -9,8 +9,8 @@ import {
   ENTRY_POINT,
   KERNEL_IMPL,
   PAGE_HOST,
-  CHAINS,
 } from '../kernel.mjs';
+import { CHAINS, CHAIN_RPC_ENV } from '../chains.mjs';
 import { PAGE_KECCAK, VERSION_HOST } from '../host-pin.mjs';
 import { jrpc } from '../rpc.mjs';
 import { loadRepoEnv } from './env.mjs';
@@ -143,19 +143,11 @@ export function liveGap(rows) {
   return rows.filter((r) => !r.factoryOn || !r.hostOn).map((r) => r.id);
 }
 
-const LIVE_RPC_ENV = {
-  1: 'ETH_RPC',
-  8453: 'BASE_RPC',
-  42161: 'ARB_RPC',
-  10: 'OP_RPC',
-  137: 'POLYGON_RPC',
-};
-
 export async function checkLive(pin, chains = [1, 8453]) {
   const htmlSel = keccak256(Buffer.from('html()')).slice(0, 10);
   const rows = [];
   for (const id of chains) {
-    const envName = LIVE_RPC_ENV[id];
+    const envName = CHAIN_RPC_ENV[id];
     const env = envName ? process.env[envName] : '';
     const urls = [env, ...(CHAINS[id]?.rpcs || [])].filter(Boolean);
     let last;
