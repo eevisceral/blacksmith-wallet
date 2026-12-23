@@ -45,6 +45,7 @@ import {
   getApproval,
 } from './approvals.mjs';
 import { recordAuditSafe } from './audit.mjs';
+import { checkBreakerGate, evaluateAnomalies } from './monitor.mjs';
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -234,6 +235,15 @@ export async function signUserOp(draft, opts = {}) {
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
   const pol = loadPolicy(opts.policyOpts);
+  const gate = checkBreakerGate({
+    now: opts.now,
+    stage: 'sign',
+    actor: opts.signer || 'auto',
+    account: op.sender,
+    chainId: opts.chainId,
+  });
+  if (!gate.allowed) throw new Error(gate.error);
+
   const ev = policyEvaluate(op, pol, { balanceSnapshot: opts.balanceSnapshot });
   recordAuditSafe({
     event: 'POLICY_DECISION',
@@ -256,6 +266,7 @@ export async function signUserOp(draft, opts = {}) {
       result: 'denied',
       details: { reason: ev.reason },
     });
+    evaluateAnomalies({ policy: pol, now: opts.now });
     throw new Error(ev.reason);
   }
   const eip7702 = await checkEip7702Recipients(op, pol, { jrpcFn: opts.jrpcFn });
@@ -270,6 +281,7 @@ export async function signUserOp(draft, opts = {}) {
       result: 'denied',
       details: { reason: eip7702.error },
     });
+    evaluateAnomalies({ policy: pol, now: opts.now });
     throw new Error(eip7702.error);
   }
 
@@ -300,11 +312,17 @@ export async function signUserOp(draft, opts = {}) {
         error: diffSim.ok ? '' : diffSim.error || '',
       },
     });
-    if (!diffSim.ok) throw new Error(diffSim.error);
+    if (!diffSim.ok) {
+      evaluateAnomalies({ policy: pol, now: opts.now });
+      throw new Error(diffSim.error);
+    }
     if (diffSim.diff) stateDiffHash = diffSim.diff.stateDiffHash;
   }
 
-  const needsApproval = ev.action === 'APPROVE';
+  const approvalTriggers = [...(ev.triggers || [])];
+  if (gate.escalateToApprove && gate.trigger) approvalTriggers.push(gate.trigger);
+  const approvalReason = approvalTriggers.join('; ');
+  const needsApproval = ev.action === 'APPROVE' || gate.escalateToApprove;
   let approvalId = '';
   if (needsApproval) {
     const existingApr = getApproval(hash, { now: opts.now });
@@ -314,8 +332,8 @@ export async function signUserOp(draft, opts = {}) {
         chainId: opts.chainId,
         op,
         policyHash: pol.policyHash || '',
-        triggers: ev.triggers,
-        reason: ev.reason,
+        triggers: approvalTriggers,
+        reason: approvalReason,
         simulationDiff: compactDiffForApproval(diffSim),
         intent,
         intentHash,
@@ -328,8 +346,8 @@ export async function signUserOp(draft, opts = {}) {
         approval_id: enq.record.approval_id,
         userOpHash: hash,
         expires_at: enq.record.expires_at,
-        triggers: ev.triggers,
-        reason: ev.reason,
+        triggers: approvalTriggers,
+        reason: approvalReason,
         intentHash,
         stateDiffHash,
       };
@@ -410,6 +428,7 @@ export async function signUserOp(draft, opts = {}) {
       result: 'ok',
       details: { signer: 'session', intent_hash: intentHash, state_diff_hash: stateDiffHash },
     });
+    evaluateAnomalies({ policy: pol, now: opts.now });
     return {
       status: 'signed',
       op: signed,
@@ -455,6 +474,7 @@ export async function signUserOp(draft, opts = {}) {
     result: 'ok',
     details: { signer: 'owner', intent_hash: intentHash, state_diff_hash: stateDiffHash },
   });
+  evaluateAnomalies({ policy: pol, now: opts.now });
   return {
     status: 'signed',
     op: signed,
@@ -504,6 +524,14 @@ export function signEnableMode({ op, chainId, kernel, session, nonce, validAfter
 
 export async function attachEnableSignature(op, chainId, kernel, session, nonce, version, opts = {}) {
   if (!version) throw new Error('Session enable needs the Kernel EIP-712 version.');
+  const gate = checkBreakerGate({
+    now: opts.now,
+    stage: 'enable',
+    actor: 'owner',
+    account: op.sender,
+    chainId,
+  });
+  if (!gate.allowed) throw new Error(gate.error);
   const asEnable = { ...op, signature: '0x' + SIG_MODE_ENABLE };
   const pol = loadPolicy(opts.policyOpts);
   const denied = policyCheck(asEnable, pol);
@@ -576,11 +604,19 @@ export async function simulateHandleOps(op, from) {
 
 export async function submitUserOp(
   op,
-  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts, intent: rawIntent, skipSimulation = false, jrpcFn } = {},
+  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts, intent: rawIntent, skipSimulation = false, jrpcFn, now } = {},
 ) {
   const isLive = live === true && dry_run !== true;
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
+  const breakerGate = checkBreakerGate({
+    now,
+    stage: isLive ? 'submit_live' : 'submit_dry_run',
+    actor: gasPayer || 'auto',
+    account: op.sender,
+    chainId: chain != null ? Number(chain) : null,
+  });
+  if (!breakerGate.allowed) throw new Error(breakerGate.error);
   const rpcChainHex = await jrpc(getRpcUrl(), 'eth_chainId', [], 8000);
   const rpcChainId = Number(rpcChainHex);
   const claimed = await userOpHashOf({ ...op, signature: '0x' }, chain ?? rpcChainId);
@@ -650,6 +686,7 @@ export async function submitUserOp(
           result: 'denied',
           details: { reason: ev.reason },
         });
+        evaluateAnomalies({ policy: livePol, now });
         throw new Error(ev.reason);
       }
       const eip7702 = await checkEip7702Recipients(op, livePol, { jrpcFn });
@@ -667,36 +704,54 @@ export async function submitUserOp(
           requireSimulation: livePol.require_simulation,
           jrpcFn,
         });
-        if (!diffSim.ok) throw new Error('Live submit blocked: ' + diffSim.error);
+        if (!diffSim.ok) {
+          recordAuditSafe({
+            event: 'SIMULATION',
+            chain_id: chain,
+            account: op.sender,
+            user_op_hash: hash,
+            policy_hash: livePol.policyHash || '',
+            actor: `${payer.role}:${from}`,
+            decision: 'FAIL',
+            result: 'failed',
+            details: { stage: 'submit_live', error: diffSim.error || '' },
+          });
+          evaluateAnomalies({ policy: livePol, now });
+          throw new Error('Live submit blocked: ' + diffSim.error);
+        }
         if (dryMeta && dryMeta.stateDiffHash && diffSim.diff && dryMeta.stateDiffHash !== diffSim.diff.stateDiffHash) {
           throw new Error(
             'Live submit blocked: simulated state diff changed since dry-run (on-chain state drifted). Re-run dry_run before live submit.',
           );
         }
       }
-      if (ev.action === 'APPROVE') {
+      const liveTriggers = [...(ev.triggers || [])];
+      if (breakerGate.escalateToApprove && breakerGate.trigger) liveTriggers.push(breakerGate.trigger);
+      const liveReason = liveTriggers.join('; ');
+      if (ev.action === 'APPROVE' || breakerGate.escalateToApprove) {
         liveNeedsApproval = true;
-        const existingApr = getApproval(hash);
+        const existingApr = getApproval(hash, { now });
         if (!existingApr || existingApr.status === 'pending') {
           const enq = enqueueApproval({
             userOpHash: hash,
             chainId: chain,
             op,
             policyHash: livePol.policyHash || '',
-            triggers: ev.triggers,
-            reason: ev.reason,
+            triggers: liveTriggers,
+            reason: liveReason,
             simulationDiff: compactDiffForApproval(diffSim),
             intent,
             intentHash: resolvedIntentHash,
             ttlSeconds: livePol.approval_ttl_seconds,
+            now,
           });
           return {
             status: 'pending_approval',
             approval_id: enq.record.approval_id,
             userOpHash: hash,
             expires_at: enq.record.expires_at,
-            triggers: ev.triggers,
-            reason: ev.reason,
+            triggers: liveTriggers,
+            reason: liveReason,
           };
         }
         if (existingApr.status === 'expired') {
@@ -745,6 +800,10 @@ export async function submitUserOp(
           result: 'failed',
           details: { simulation: diffSim.error },
         });
+        try {
+          evaluateAnomalies({ policy: loadPolicy(policyOpts), now });
+        } catch {
+        }
         return {
           dry_run: true,
           userOpHash: hash,
@@ -773,6 +832,12 @@ export async function submitUserOp(
           state_diff_hash: (diffSim && diffSim.diff && diffSim.diff.stateDiffHash) || '',
         },
       });
+      if (!sim.ok) {
+        try {
+          evaluateAnomalies({ policy: loadPolicy(policyOpts), now });
+        } catch {
+        }
+      }
       return {
         dry_run: true,
         userOpHash: hash,
@@ -782,7 +847,21 @@ export async function submitUserOp(
         from,
       };
     }
-    if (!sim.ok) throw new Error('Live submit blocked: ' + sim.text);
+    if (!sim.ok) {
+      recordAuditSafe({
+        event: 'SIMULATION',
+        chain_id: chain,
+        account: op.sender,
+        user_op_hash: hash,
+        policy_hash: (livePol && livePol.policyHash) || '',
+        actor: `${payer.role}:${from}`,
+        decision: 'FAIL',
+        result: 'reverted',
+        details: { stage: 'submit_live', simulation: sim.text },
+      });
+      evaluateAnomalies({ policy: livePol, now });
+      throw new Error('Live submit blocked: ' + sim.text);
+    }
     const nonceAgain = word(await call(ENTRY_POINT, encodeGetNonce(op.sender)));
     if (nonceAgain !== BigInt(op.nonce)) {
       throw new Error(`Nonce changed after simulation (draft ${op.nonce}, chain ${nonceAgain}). Abort — rebuild and re-sign.`);
@@ -839,6 +918,7 @@ export async function submitUserOp(
       result: 'ok',
       details: { gas_payer: payer.role, from },
     });
+    evaluateAnomalies({ policy: livePol, now });
     return {
       live: true,
       userOpHash: hash,

@@ -43,10 +43,23 @@ import {
 import {
   exportAuditLog,
   readAuditLog,
+  recordAuditSafe,
   verifyAuditChain,
 } from '../audit.mjs';
 import {
+  BREAKER_STATES,
+  breakerResetDigest,
+  checkBreakerGate,
+  evaluateAnomalies,
+  getBreakerState,
+  resetBreaker,
+  tripBreaker,
+} from '../monitor.mjs';
+import {
+  encodeDisableSessionExecute,
+  reconcileSessions,
   sessionCreate,
+  sessionDropAllLocal,
   sessionLock,
   sessionRevokeLocal,
   sessionStatus,
@@ -59,7 +72,7 @@ import {
   signUserOp,
   submitUserOp,
 } from '../aa-sign.mjs';
-import { blacksmithHome, policyStatus } from '../policy.mjs';
+import { blacksmithHome, loadPolicy, policyStatus } from '../policy.mjs';
 
 const MAX_LINE_BYTES = 1024 * 1024;
 const DAEMON_VERSION = '0.1.0';
@@ -294,6 +307,8 @@ export async function startSignerd(opts = {}) {
             fromPolicy: params && params.from_policy === true,
             valueLimit: params && params.value_limit,
             validUntil: params && params.valid_until,
+            ttlSeconds: params && params.ttl_seconds,
+            perpetual: params && params.perpetual === true,
             unrestricted: params && params.unrestricted,
             policyOpts,
           }),
@@ -315,6 +330,25 @@ export async function startSignerd(opts = {}) {
           const sk = needAddress(params && params.session, 'session');
           sessionRevokeLocal(sk);
           return { revoked: sk };
+        });
+
+      case 'session.reconcile':
+        return serialize(async () => {
+          const chain = normChain(params && params.chain);
+          return withChain(chain, params, async () => {
+            let aa = params && params.account ? needAddress(params.account, 'account') : '';
+            if (!aa) {
+              const eoa = needAddress(params && params.eoa, 'owner EOA');
+              const r = await readAccount(eoa);
+              if (!r.picked.aa) throw new Error('No Kernel account found for this owner EOA on this chain.');
+              aa = r.picked.aa;
+            }
+            return reconcileSessions({
+              account: aa,
+              chainId: chain,
+              extraKeys: Array.isArray(params && params.extra_sessions) ? params.extra_sessions : [],
+            });
+          });
         });
 
       case 'session.enable':
@@ -401,6 +435,13 @@ export async function startSignerd(opts = {}) {
         return serialize(async () => {
           const op = normOp(params && params.userOp);
           const chain = normChain(params && params.chain);
+          const preGate = checkBreakerGate({
+            stage: 'signerd_sign',
+            actor: (params && params.signer) || 'auto',
+            account: op.sender,
+            chainId: chain,
+          });
+          if (!preGate.allowed) throw new Error(preGate.error);
           return withChain(chain, params, async () => {
             const signed = await signUserOp(op, {
               signer: params && params.signer,
@@ -438,6 +479,13 @@ export async function startSignerd(opts = {}) {
         return serialize(async () => {
           const op = normOp(params && params.userOp);
           const chain = normChain(params && params.chain);
+          const preGate = checkBreakerGate({
+            stage: params && params.live === true ? 'signerd_submit_live' : 'signerd_submit_dry_run',
+            actor: (params && params.gasPayer) || 'auto',
+            account: op.sender,
+            chainId: chain,
+          });
+          if (!preGate.allowed) throw new Error(preGate.error);
           return withChain(chain, params, async (s) => {
             return submitUserOp(op, {
               live: params && params.live === true,
@@ -531,6 +579,129 @@ export async function startSignerd(opts = {}) {
             limit: params && params.limit,
           }),
         };
+
+      case 'breaker.status': {
+        const doc = getBreakerState();
+        return {
+          ...doc,
+          ...(doc.state !== BREAKER_STATES.ARMED ? { reset_digest: breakerResetDigest(doc) } : {}),
+        };
+      }
+
+      case 'breaker.trip':
+        return serialize(async () => {
+          let pol = null;
+          try {
+            pol = loadPolicy(policyOpts);
+          } catch {
+          }
+          const doc = tripBreaker({
+            reason: (params && params.reason) || 'Manual circuit breaker trip',
+            rule: (params && params.rule) || 'manual_trip',
+            actor: (params && params.actor) || 'operator',
+            details: (params && params.details) || {},
+            policy: pol,
+          });
+          keystoreLock();
+          relayerLock();
+          sessionLock();
+          return doc;
+        });
+
+      case 'breaker.evaluate':
+        return serialize(async () => {
+          let pol = null;
+          try {
+            pol = loadPolicy(policyOpts);
+          } catch {
+          }
+          const res = evaluateAnomalies({ policy: pol });
+          if (res.state === BREAKER_STATES.TRIPPED) {
+            keystoreLock();
+            relayerLock();
+            sessionLock();
+          }
+          return res;
+        });
+
+      case 'breaker.reset':
+        return serialize(async () => {
+          let pol = null;
+          try {
+            pol = loadPolicy(policyOpts);
+          } catch {
+          }
+          const note = (params && params.note) || '';
+          if (params && params.useOwnerKeystore === true) {
+            requireUnlockedOwner();
+            return withPasswordFile((pw) =>
+              resetBreaker({
+                keystoreFile: keystorePath(),
+                passwordFile: pw,
+                expectedOwner,
+                note,
+                policy: pol,
+              }),
+            );
+          }
+          if (opts.cosigner && !(params && params.signature)) {
+            return resetBreaker({
+              approver: (params && params.approver) || '',
+              expectedOwner,
+              cosigner: opts.cosigner,
+              note,
+              policy: pol,
+            });
+          }
+          return resetBreaker({
+            approver: (params && params.approver) || '',
+            expectedOwner,
+            signature: (params && params.signature) || '',
+            note,
+            policy: pol,
+          });
+        });
+
+      case 'panic':
+        return serialize(async () => {
+          let pol = null;
+          try {
+            pol = loadPolicy(policyOpts);
+          } catch {
+          }
+          const reason = (params && params.reason) || 'Emergency panic kill switch triggered';
+          const breaker = tripBreaker({
+            reason,
+            rule: 'manual_panic',
+            actor: (params && params.actor) || 'operator',
+            policy: pol,
+          });
+          keystoreLock();
+          relayerLock();
+          sessionLock();
+          const droppedSessions = params && params.keepSessions === true ? [] : sessionDropAllLocal();
+          const disableDrafts = droppedSessions.map((sk) => ({
+            session: sk,
+            callData: encodeDisableSessionExecute(sk),
+          }));
+          recordAuditSafe({
+            event: 'PANIC',
+            actor: (params && params.actor) || 'operator',
+            decision: 'TRIPPED',
+            result: 'panic_executed',
+            details: {
+              reason,
+              dropped_sessions_count: droppedSessions.length,
+              dropped_sessions: droppedSessions,
+            },
+          });
+          return {
+            breaker,
+            locked: { owner: true, relayer: true, session: true },
+            droppedSessions,
+            disableDrafts,
+          };
+        });
 
       default: {
         const err = new Error(`Method not found: ${method}`);

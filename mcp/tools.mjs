@@ -72,7 +72,7 @@ import {
   relayerUnlock,
   relayerLock,
 } from './keystore.mjs';
-import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession } from './session.mjs';
+import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, reconcileSessions } from './session.mjs';
 import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall } from './aa-sign.mjs';
 import { policyStatus } from './policy.mjs';
 import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
@@ -1060,6 +1060,26 @@ async function keystoreTool(a) {
   throw new Error('keystore action must be status, unlock, or lock.');
 }
 
+function formatReconcileResult(res) {
+  const lines = [
+    `Session reconcile for ${res.account}${res.chainId != null ? ` (chain ${res.chainId})` : ''}:`,
+    `- nonces: lastNonce=${res.lastNonce} · invalidNonce=${res.invalidNonce}`,
+    `- summary: ${res.summary.total} checked · ${res.summary.synced} synced · ${res.summary.drifted} drifted · ${res.summary.orphaned_onchain} orphaned on-chain · ${res.summary.stale} stale`,
+  ];
+  if (!res.entries.length) {
+    lines.push('No local or extra session keys to reconcile.');
+    return lines.join('\n');
+  }
+  lines.push('');
+  for (const e of res.entries) {
+    lines.push(`- ${e.session} [${e.status}]${e.drift ? ' DRIFT' : ''}: ${e.detail}`);
+    if (e.disable_calldata) {
+      lines.push(`  disable callData: ${e.disable_calldata}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 async function sessionTool(a) {
   rejectSecrets(a);
   const action = String((a && a.action) || 'status').toLowerCase();
@@ -1076,10 +1096,12 @@ async function sessionTool(a) {
         from_policy: a.from_policy === true,
         value_limit: a.value_limit,
         valid_until: a.valid_until,
+        ttl_seconds: a.ttl_seconds,
+        perpetual: a.perpetual === true,
         unrestricted: a.unrestricted,
       });
       return [
-        `Created session key ${rec.address} (encrypted on disk via signerd). Private key is not returned.`,
+        `Created session key ${rec.address} (encrypted on disk via signerd, validUntil ${rec.validUntil}). Private key is not returned.`,
         rec.unrestricted
           ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
           : `Enable installs a merkle root of these target and selector permissions${rec.permissionsCount ? ` (${rec.permissionsCount} compiled on-chain rules)` : ''}. Day-to-day sends carry the matching proof.`,
@@ -1115,7 +1137,19 @@ async function sessionTool(a) {
         return `Local session removed. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
       });
     }
-    throw new Error('session action must be status, create, unlock, enable, or revoke.');
+    if (action === 'reconcile') {
+      const chain = normChain(a.chain);
+      const res = await signerdCall('session.reconcile', {
+        chain,
+        rpc: a.rpc,
+        alchemy: a.alchemy,
+        account: a.account,
+        eoa: a.eoa,
+        extra_sessions: a.extra_sessions,
+      });
+      return formatReconcileResult(res);
+    }
+    throw new Error('session action must be status, create, unlock, enable, revoke, or reconcile.');
   }
   if (action === 'status') {
     const s = sessionStatus();
@@ -1129,10 +1163,12 @@ async function sessionTool(a) {
       fromPolicy: a.from_policy === true,
       valueLimit: a.value_limit,
       validUntil: a.valid_until,
+      ttlSeconds: a.ttl_seconds,
+      perpetual: a.perpetual === true,
       unrestricted: a.unrestricted,
     });
     return [
-      `Created session key ${rec.address} (encrypted on disk). Private key is not returned.`,
+      `Created session key ${rec.address} (encrypted on disk, validUntil ${rec.validUntil}). Private key is not returned.`,
       rec.unrestricted
         ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
         : `Enable installs a merkle root of these target and selector permissions${rec.permissionsCount ? ` (${rec.permissionsCount} compiled on-chain rules)` : ''}. Day-to-day sends carry the matching proof.`,
@@ -1231,7 +1267,19 @@ async function sessionTool(a) {
       return `Local session removed. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
     });
   }
-  throw new Error('session action must be status, create, unlock, enable, or revoke.');
+  if (action === 'reconcile') {
+    const chain = normChain(a.chain);
+    return withChain(chain, a, async () => {
+      const { aa } = await accountArg(a);
+      const res = await reconcileSessions({
+        account: aa,
+        chainId: chain,
+        extraKeys: Array.isArray(a.extra_sessions) ? a.extra_sessions : [],
+      });
+      return formatReconcileResult(res);
+    });
+  }
+  throw new Error('session action must be status, create, unlock, enable, revoke, or reconcile.');
 }
 
 function formatPendingApproval(r) {
@@ -1526,17 +1574,23 @@ export const TOOLS = [
   {
     name: 'session',
     description:
-      'Kernel v2 session keys (EntryPoint v0.6 session-key validator). status / create / unlock / enable (one-time owner sudo enable-mode UserOp) / revoke. Private keys never returned. Preferred signer for agents when permissions cover the call.',
+      'Kernel v2 session keys (EntryPoint v0.6 session-key validator). status / create (bounded default TTL) / unlock / enable (one-time owner sudo enable-mode UserOp) / revoke / reconcile (compare local keys against on-chain SessionKeyValidator state). Private keys never returned. Preferred signer for agents when permissions cover the call.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['status', 'create', 'unlock', 'enable', 'revoke'] },
+        action: { type: 'string', enum: ['status', 'create', 'unlock', 'enable', 'revoke', 'reconcile'] },
         session: { type: 'string', description: 'Session key address for unlock/enable/revoke.' },
+        account: ACCOUNT_SCHEMA,
         eoa: EOA_SCHEMA,
         chain: CHAIN_SCHEMA,
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
+        extra_sessions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Additional session key addresses to inspect on-chain during reconcile (catches orphaned keys absent from sessions.json).',
+        },
         targets: { type: 'array', items: { type: 'string' }, description: 'MCP-side target allowlist.' },
         selectors: { type: 'array', items: { type: 'string' } },
         from_policy: {
@@ -1545,6 +1599,8 @@ export const TOOLS = [
         },
         value_limit: { type: 'string' },
         valid_until: { type: 'integer' },
+        ttl_seconds: { type: 'integer', description: 'Session TTL in seconds (bounded by policy max_session_ttl_seconds).' },
+        perpetual: { type: 'boolean', description: 'Explicit opt-in for perpetual session expiry (requires allow_perpetual_session: true in policy.json).' },
         unrestricted: { type: 'boolean' },
       },
     },

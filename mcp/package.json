@@ -10,7 +10,9 @@
   },
   "bin": {
     "blacksmith-v1-wallet-mcp": "./server.mjs",
-    "blacksmith-keystore": "./keystore-cli.mjs"
+    "blacksmith-keystore": "./keystore-cli.mjs",
+    "blacksmith-approve": "./approve-cli.mjs",
+    "blacksmith-panic": "./panic-cli.mjs"
   },
   "scripts": {
     "start": "node server.mjs",

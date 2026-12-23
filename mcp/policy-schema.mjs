@@ -26,6 +26,11 @@ const KNOWN_POLICY_KEYS = new Set([
   'allow_eip7702_delegates',
   'require_approval_above',
   'approval_ttl_seconds',
+  'default_session_ttl_seconds',
+  'max_session_ttl_seconds',
+  'allow_perpetual_session',
+  'circuit_breaker',
+  'alerts',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -41,6 +46,11 @@ const V2_ONLY_KEYS = new Set([
   'allow_eip7702_delegates',
   'require_approval_above',
   'approval_ttl_seconds',
+  'default_session_ttl_seconds',
+  'max_session_ttl_seconds',
+  'allow_perpetual_session',
+  'circuit_breaker',
+  'alerts',
 ]);
 
 const VALID_ACTIONS = new Set(['allow', 'approve', 'deny']);
@@ -341,6 +351,86 @@ function parseGasLimits(raw) {
   };
 }
 
+export const DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const MAX_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+function parseNonNegInt(v, label) {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`policy: ${label} must be a non-negative integer.`);
+  return n;
+}
+
+function parseCircuitBreaker(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: circuit_breaker must be an object.');
+  return {
+    enabled: raw.enabled !== false,
+    denial_window_seconds:
+      raw.denial_window_seconds != null ? parsePosInt(raw.denial_window_seconds, 'circuit_breaker.denial_window_seconds') : 300,
+    throttle_policy_denials:
+      raw.throttle_policy_denials != null ? parsePosInt(raw.throttle_policy_denials, 'circuit_breaker.throttle_policy_denials') : 3,
+    max_policy_denials:
+      raw.max_policy_denials != null ? parsePosInt(raw.max_policy_denials, 'circuit_breaker.max_policy_denials') : 5,
+    sim_window_seconds:
+      raw.sim_window_seconds != null ? parsePosInt(raw.sim_window_seconds, 'circuit_breaker.sim_window_seconds') : 600,
+    max_sim_failures:
+      raw.max_sim_failures != null ? parsePosInt(raw.max_sim_failures, 'circuit_breaker.max_sim_failures') : 5,
+    throttle_consecutive_reverts:
+      raw.throttle_consecutive_reverts != null
+        ? parsePosInt(raw.throttle_consecutive_reverts, 'circuit_breaker.throttle_consecutive_reverts')
+        : 3,
+    max_consecutive_reverts:
+      raw.max_consecutive_reverts != null ? parsePosInt(raw.max_consecutive_reverts, 'circuit_breaker.max_consecutive_reverts') : 5,
+    velocity_window_seconds:
+      raw.velocity_window_seconds != null ? parsePosInt(raw.velocity_window_seconds, 'circuit_breaker.velocity_window_seconds') : 60,
+    throttle_ops_in_window:
+      raw.throttle_ops_in_window != null ? parsePosInt(raw.throttle_ops_in_window, 'circuit_breaker.throttle_ops_in_window') : 8,
+    max_ops_in_window:
+      raw.max_ops_in_window != null ? parsePosInt(raw.max_ops_in_window, 'circuit_breaker.max_ops_in_window') : 12,
+    max_native_wei_in_window: parseNonNegBigInt(
+      raw.max_native_wei_in_window,
+      'circuit_breaker.max_native_wei_in_window',
+    ),
+    new_recipient_window_seconds:
+      raw.new_recipient_window_seconds != null
+        ? parsePosInt(raw.new_recipient_window_seconds, 'circuit_breaker.new_recipient_window_seconds')
+        : 300,
+    throttle_new_recipients:
+      raw.throttle_new_recipients != null ? parsePosInt(raw.throttle_new_recipients, 'circuit_breaker.throttle_new_recipients') : 4,
+    max_new_recipients:
+      raw.max_new_recipients != null ? parsePosInt(raw.max_new_recipients, 'circuit_breaker.max_new_recipients') : 6,
+    throttle_cooldown_seconds:
+      raw.throttle_cooldown_seconds != null
+        ? parseNonNegInt(raw.throttle_cooldown_seconds, 'circuit_breaker.throttle_cooldown_seconds')
+        : 60,
+  };
+}
+
+function parseAlerts(raw) {
+  if (!raw) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policy: alerts must be an object.');
+  const urls = [];
+  if (raw.webhook_url != null && String(raw.webhook_url).trim()) {
+    urls.push(String(raw.webhook_url).trim());
+  }
+  if (Array.isArray(raw.webhooks)) {
+    for (const u of raw.webhooks) {
+      if (typeof u === 'string' && u.trim()) urls.push(u.trim());
+      else if (u && typeof u === 'object' && typeof u.url === 'string' && u.url.trim()) urls.push(u.url.trim());
+      else throw new Error('policy: alerts.webhooks entries must be URL strings or { url } objects.');
+    }
+  }
+  for (const u of urls) {
+    if (!/^https?:\/\//i.test(u)) throw new Error(`policy: alert webhook URL "${u}" must start with http:// or https://.`);
+  }
+  return {
+    webhooks: [...new Set(urls)],
+    timeout_ms: raw.timeout_ms != null ? parsePosInt(raw.timeout_ms, 'alerts.timeout_ms') : 3000,
+    events: Array.isArray(raw.events) ? raw.events.map((e) => String(e).trim().toUpperCase()).filter(Boolean) : null,
+  };
+}
+
 export function emptyPolicy(path) {
   return {
     version: 1,
@@ -363,6 +453,11 @@ export function emptyPolicy(path) {
     allow_eip7702_delegates: [],
     require_approval_above: null,
     approval_ttl_seconds: 900,
+    default_session_ttl_seconds: DEFAULT_SESSION_TTL_SECONDS,
+    max_session_ttl_seconds: MAX_SESSION_TTL_SECONDS,
+    allow_perpetual_session: false,
+    circuit_breaker: null,
+    alerts: null,
     signed: false,
     path,
     missing: true,
@@ -428,6 +523,17 @@ export function parsePolicyDocument(j) {
     require_approval_above: parseApprovalThreshold(j.require_approval_above, 'require_approval_above'),
     approval_ttl_seconds:
       j.approval_ttl_seconds != null ? parsePosInt(j.approval_ttl_seconds, 'approval_ttl_seconds') : 900,
+    default_session_ttl_seconds:
+      j.default_session_ttl_seconds != null
+        ? parsePosInt(j.default_session_ttl_seconds, 'default_session_ttl_seconds')
+        : DEFAULT_SESSION_TTL_SECONDS,
+    max_session_ttl_seconds:
+      j.max_session_ttl_seconds != null
+        ? parsePosInt(j.max_session_ttl_seconds, 'max_session_ttl_seconds')
+        : MAX_SESSION_TTL_SECONDS,
+    allow_perpetual_session: j.allow_perpetual_session === true,
+    circuit_breaker: parseCircuitBreaker(j.circuit_breaker),
+    alerts: parseAlerts(j.alerts),
   };
 }
 
