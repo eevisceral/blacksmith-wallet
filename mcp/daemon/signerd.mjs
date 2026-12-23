@@ -289,7 +289,7 @@ export async function startSignerd(opts = {}) {
         });
 
       case 'session.status':
-        return sessionStatus();
+        return sessionStatus(params && params.namespace);
 
       case 'session.create':
         return serialize(async () =>
@@ -303,25 +303,26 @@ export async function startSignerd(opts = {}) {
             ttlSeconds: params && params.ttl_seconds,
             perpetual: params && params.perpetual === true,
             unrestricted: params && params.unrestricted,
+            namespace: params && params.namespace,
             policyOpts,
           }),
         );
 
       case 'session.unlock':
         return serialize(async () => ({
-          address: sessionUnlock(params && params.session),
+          address: sessionUnlock(params && params.session, params && params.namespace),
         }));
 
       case 'session.lock':
         return serialize(async () => {
-          sessionLock();
+          sessionLock(params && params.namespace);
           return { locked: true };
         });
 
       case 'session.revoke':
         return serialize(async () => {
           const sk = needAddress(params && params.session, 'session');
-          sessionRevokeLocal(sk);
+          sessionRevokeLocal(sk, params && params.namespace);
           return { revoked: sk };
         });
 
@@ -440,6 +441,7 @@ export async function startSignerd(opts = {}) {
               signer: params && params.signer,
               chainId: chain,
               intent: params && params.intent,
+              namespace: params && params.namespace,
               policyOpts,
             });
             if (signed.status === 'pending_approval') {
@@ -487,6 +489,7 @@ export async function startSignerd(opts = {}) {
               eoa: params && params.eoa,
               gasPayer: params && params.gasPayer,
               intent: params && params.intent,
+              namespace: params && params.namespace,
               exclusiveRpc: s.custom,
               policyOpts,
             });
@@ -551,6 +554,7 @@ export async function startSignerd(opts = {}) {
           event: params && params.event,
           userOpHash: params && params.userOpHash,
           approvalId: params && params.approvalId,
+          namespace: params && params.namespace,
           sinceTs: params && params.sinceTs,
           untilTs: params && params.untilTs,
           limit: params && params.limit,
@@ -567,6 +571,7 @@ export async function startSignerd(opts = {}) {
             event: params && params.event,
             userOpHash: params && params.userOpHash,
             approvalId: params && params.approvalId,
+            namespace: params && params.namespace,
             sinceTs: params && params.sinceTs,
             untilTs: params && params.untilTs,
             limit: params && params.limit,

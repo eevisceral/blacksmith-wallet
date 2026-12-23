@@ -15,39 +15,49 @@ import { castKeyAddress } from './cast-sign.mjs';
 import { readPassphrase, withPasswordFile } from './keystore.mjs';
 import { compilePolicyToSessionPerms, sessionMerkle, sessionPermissions } from './session-merkle.mjs';
 import { recordAuditSafe } from './audit.mjs';
+import { activeNamespace, namespaceDir } from './namespace.mjs';
 
 export const PERPETUAL_VALID_UNTIL = 0xfffffffffffe;
 const NONCES_SEL = '0x7ecebe00';
 const SESSION_DATA_SEL = '0x52721fdd';
 
-let sessionMem = null;
+const sessionMemMap = new Map();
 
-export function sessionsPath() {
-  return process.env.BLACKSMITH_SESSIONS || join(blacksmithHome(), 'sessions.json');
+function nsKey(ns) {
+  return activeNamespace(ns) || 'default';
 }
 
-function loadDisk() {
-  const p = sessionsPath();
+export function sessionsPath(ns) {
+  const clean = activeNamespace(ns);
+  if (!clean && process.env.BLACKSMITH_SESSIONS) return process.env.BLACKSMITH_SESSIONS;
+  return join(namespaceDir(blacksmithHome(), clean), 'sessions.json');
+}
+
+function loadDisk(ns) {
+  const p = sessionsPath(ns);
   if (!existsSync(p)) return { keys: [] };
   return JSON.parse(readFileSync(p, 'utf8'));
 }
 
-function saveDisk(doc) {
-  const p = sessionsPath();
+function saveDisk(doc, ns) {
+  const p = sessionsPath(ns);
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
   chmodSync(p, 0o600);
 }
 
-export function sessionStatus() {
-  const doc = loadDisk();
-  const unlocked = !!(sessionMem && sessionMem.until > Date.now());
+export function sessionStatus(ns) {
+  const clean = activeNamespace(ns);
+  const doc = loadDisk(clean);
+  const mem = sessionMemMap.get(nsKey(clean));
+  const unlocked = !!(mem && mem.until > Date.now());
   return {
-    path: sessionsPath(),
+    path: sessionsPath(clean),
+    ...(clean ? { namespace: clean } : {}),
     count: (doc.keys || []).length,
     unlocked,
     active: unlocked
-      ? { address: sessionMem.address, unrestricted: sessionMem.unrestricted, validUntil: sessionMem.validUntil }
+      ? { address: mem.address, unrestricted: mem.unrestricted, validUntil: mem.validUntil }
       : (doc.keys || []).map((k) => ({ address: '0x' + k.keystore.address, validUntil: k.validUntil, unrestricted: k.unrestricted })),
   };
 }
@@ -162,6 +172,7 @@ export function sessionCreate(opts = {}) {
   } finally {
     raw.fill(0);
   }
+  const ns = activeNamespace(opts.namespace);
   const rec = {
     schemaVersion: normalizedPerms ? 2 : 1,
     keystore,
@@ -172,29 +183,32 @@ export function sessionCreate(opts = {}) {
     valueLimit: opts.valueLimit != null ? String(opts.valueLimit) : null,
     validAfter: opts.validAfter || 0,
     validUntil,
+    ...(ns ? { namespace: ns } : {}),
     created: opts.now != null ? Number(opts.now) : Date.now(),
   };
-  const doc = loadDisk();
+  const doc = loadDisk(ns);
   doc.keys = doc.keys || [];
   doc.keys.push(rec);
-  saveDisk(doc);
+  saveDisk(doc, ns);
   return {
     address,
     unrestricted: rec.unrestricted,
     validUntil: rec.validUntil,
+    ...(ns ? { namespace: ns } : {}),
     ...(normalizedPerms ? { permissionsCount: normalizedPerms.length } : {}),
     ...(compiled ? { warnings: compiled.warnings } : {}),
   };
 }
 
-export function sessionUnlock(address) {
+export function sessionUnlock(address, ns) {
   if (!readPassphrase()) throw new Error('Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600) to decrypt session keys.');
+  const clean = activeNamespace(ns);
   const want = address ? String(address).toLowerCase() : '';
-  const doc = loadDisk();
+  const doc = loadDisk(clean);
   const rec = (doc.keys || []).find((k) => !want || ('0x' + k.keystore.address).toLowerCase() === want);
   if (!rec) throw new Error('No session key on disk. session_create first.');
   const seen = withSessionFile(rec, (file, pw) => castKeyAddress(file, pw));
-  sessionMem = {
+  const mem = {
     address: seen,
     unrestricted: rec.unrestricted,
     targets: rec.targets,
@@ -203,22 +217,26 @@ export function sessionUnlock(address) {
     valueLimit: rec.valueLimit,
     validAfter: rec.validAfter,
     validUntil: rec.validUntil,
+    ...(clean ? { namespace: clean } : {}),
     until: Date.now() + (Number(process.env.BLACKSMITH_UNLOCK_TTL_MS) || 15 * 60 * 1000),
   };
-  return sessionMem.address;
+  sessionMemMap.set(nsKey(clean), mem);
+  return mem.address;
 }
 
-export function unlockedSession() {
-  if (!sessionMem || sessionMem.until <= Date.now()) return null;
+export function unlockedSession(ns) {
+  const mem = sessionMemMap.get(nsKey(ns));
+  if (!mem || mem.until <= Date.now()) return null;
   return {
-    address: sessionMem.address,
-    unrestricted: sessionMem.unrestricted,
-    targets: sessionMem.targets,
-    selectors: sessionMem.selectors,
-    ...(sessionMem.permissions ? { permissions: sessionMem.permissions } : {}),
-    valueLimit: sessionMem.valueLimit,
-    validAfter: sessionMem.validAfter,
-    validUntil: sessionMem.validUntil,
+    address: mem.address,
+    unrestricted: mem.unrestricted,
+    targets: mem.targets,
+    selectors: mem.selectors,
+    ...(mem.permissions ? { permissions: mem.permissions } : {}),
+    valueLimit: mem.valueLimit,
+    validAfter: mem.validAfter,
+    validUntil: mem.validUntil,
+    ...(mem.namespace ? { namespace: mem.namespace } : {}),
   };
 }
 
@@ -234,25 +252,30 @@ function withSessionFile(rec, fn) {
   }
 }
 
-export function withUnlockedSession(fn) {
-  if (!sessionMem || sessionMem.until <= Date.now()) throw new Error('Unlock a session key before signing.');
-  const doc = loadDisk();
-  const want = sessionMem.address.toLowerCase();
+export function withUnlockedSession(fn, ns) {
+  const clean = activeNamespace(ns);
+  const mem = sessionMemMap.get(nsKey(clean));
+  if (!mem || mem.until <= Date.now()) throw new Error('Unlock a session key before signing.');
+  const doc = loadDisk(clean);
+  const want = mem.address.toLowerCase();
   const rec = (doc.keys || []).find((k) => ('0x' + k.keystore.address).toLowerCase() === want);
   if (!rec) throw new Error('Unlocked session key is no longer on disk.');
   return withSessionFile(rec, fn);
 }
 
-export function sessionRevokeLocal(address) {
-  const doc = loadDisk();
+export function sessionRevokeLocal(address, ns) {
+  const clean = activeNamespace(ns);
+  const doc = loadDisk(clean);
   const want = String(address).toLowerCase().replace(/^0x/, '');
   doc.keys = (doc.keys || []).filter((k) => k.keystore.address !== want);
-  saveDisk(doc);
-  if (sessionMem && sessionMem.address.replace(/^0x/, '').toLowerCase() === want) sessionLock();
+  saveDisk(doc, clean);
+  const mem = sessionMemMap.get(nsKey(clean));
+  if (mem && mem.address.replace(/^0x/, '').toLowerCase() === want) sessionLock(clean);
 }
 
-export function sessionListLocal() {
-  const doc = loadDisk();
+export function sessionListLocal(ns) {
+  const clean = activeNamespace(ns);
+  const doc = loadDisk(clean);
   return (doc.keys || []).map((k) => ({
     address: ('0x' + String(k.keystore.address || '').replace(/^0x/i, '')).toLowerCase(),
     unrestricted: Boolean(k.unrestricted),
@@ -262,20 +285,26 @@ export function sessionListLocal() {
     valueLimit: k.valueLimit ?? null,
     validAfter: Number(k.validAfter || 0),
     validUntil: Number(k.validUntil || 0),
+    ...(clean ? { namespace: clean } : {}),
     created: Number(k.created || 0),
   }));
 }
 
-export function sessionDropAllLocal() {
-  const existing = sessionListLocal();
+export function sessionDropAllLocal(ns) {
+  const clean = activeNamespace(ns);
+  const existing = sessionListLocal(clean);
   const dropped = existing.map((k) => k.address);
-  saveDisk({ keys: [] });
-  sessionLock();
+  saveDisk({ keys: [] }, clean);
+  sessionLock(clean);
   return dropped;
 }
 
-export function sessionLock() {
-  sessionMem = null;
+export function sessionLock(ns) {
+  if (ns === '*') {
+    sessionMemMap.clear();
+    return;
+  }
+  sessionMemMap.delete(nsKey(ns));
 }
 
 function encodeDisableValidatorCall(sessionKey) {

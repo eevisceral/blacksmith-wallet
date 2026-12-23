@@ -47,6 +47,7 @@ import {
 } from './approvals.mjs';
 import { recordAuditSafe } from './audit.mjs';
 import { checkBreakerGate, evaluateAnomalies } from './monitor.mjs';
+import { activeNamespace } from './namespace.mjs';
 
 const strip = (h) => String(h || '').replace(/^0x/i, '').toLowerCase();
 const signedHold = new Map();
@@ -239,6 +240,7 @@ export async function signUserOp(draft, opts = {}) {
   const op = { ...draft, signature: '0x' };
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
+  const ns = activeNamespace(opts.namespace);
   const pol = loadPolicy(opts.policyOpts);
   const gate = checkBreakerGate({
     now: opts.now,
@@ -249,13 +251,14 @@ export async function signUserOp(draft, opts = {}) {
   });
   if (!gate.allowed) throw new Error(gate.error);
 
-  const ev = policyEvaluate(op, pol, { balanceSnapshot: opts.balanceSnapshot });
+  const ev = policyEvaluate(op, pol, { balanceSnapshot: opts.balanceSnapshot, namespace: ns });
   recordAuditSafe({
     event: 'POLICY_DECISION',
     chain_id: opts.chainId,
     account: op.sender,
     policy_hash: pol.policyHash || '',
     actor: opts.signer || 'auto',
+    namespace: ns,
     decision: ev.action,
     result: ev.action === 'DENY' ? 'denied' : ev.action === 'APPROVE' ? 'pending_approval' : 'ok',
     details: { stage: 'sign', triggers: ev.triggers },
@@ -267,6 +270,7 @@ export async function signUserOp(draft, opts = {}) {
       account: op.sender,
       policy_hash: pol.policyHash || '',
       actor: opts.signer || 'auto',
+      namespace: ns,
       decision: 'DENY',
       result: 'denied',
       details: { reason: ev.reason },
@@ -370,11 +374,11 @@ export async function signUserOp(draft, opts = {}) {
   }
 
   const owner = unlockedOwner();
-  let session = unlockedSession();
+  let session = unlockedSession(ns);
   if (!session && owner) {
     try {
-      sessionUnlock();
-      session = unlockedSession();
+      sessionUnlock(undefined, ns);
+      session = unlockedSession(ns);
     } catch {
       session = null;
     }
@@ -388,6 +392,7 @@ export async function signUserOp(draft, opts = {}) {
     const held = reserveSpend(op, hash, pol, false, {
       chainId: opts.chainId,
       session: session.address,
+      namespace: ns,
       balanceSnapshot: opts.balanceSnapshot,
       approved: needsApproval,
     });
@@ -397,7 +402,7 @@ export async function signUserOp(draft, opts = {}) {
       if (!consumed) throw new Error(`Approval ${approvalId} is no longer valid for signing.`);
       approvalId = consumed.approval_id;
     }
-    const sig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
+    const sig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }), ns);
     let packed = packSessionPluginSignature(session.address, sig);
     if (!session.unrestricted) {
       const decoded = decodeCallData(op.callData);
@@ -429,6 +434,7 @@ export async function signUserOp(draft, opts = {}) {
       approval_id: approvalId,
       policy_hash: pol.policyHash || '',
       actor: `session:${session.address}`,
+      namespace: ns,
       decision: needsApproval ? 'APPROVED' : 'ALLOW',
       result: 'ok',
       details: { signer: 'session', intent_hash: intentHash, state_diff_hash: stateDiffHash },
@@ -454,6 +460,7 @@ export async function signUserOp(draft, opts = {}) {
   }
   const held = reserveSpend(op, hash, pol, false, {
     chainId: opts.chainId,
+    namespace: ns,
     balanceSnapshot: opts.balanceSnapshot,
     approved: needsApproval,
   });
@@ -475,6 +482,7 @@ export async function signUserOp(draft, opts = {}) {
     approval_id: approvalId,
     policy_hash: pol.policyHash || '',
     actor: `owner:${owner.address}`,
+    namespace: ns,
     decision: needsApproval ? 'APPROVED' : 'ALLOW',
     result: 'ok',
     details: { signer: 'owner', intent_hash: intentHash, state_diff_hash: stateDiffHash },
@@ -609,9 +617,10 @@ export async function simulateHandleOps(op, from) {
 
 export async function submitUserOp(
   op,
-  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts, intent: rawIntent, skipSimulation = false, jrpcFn, now } = {},
+  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts, intent: rawIntent, skipSimulation = false, jrpcFn, now, namespace } = {},
 ) {
   const isLive = live === true && dry_run !== true;
+  const ns = activeNamespace(namespace);
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
   const breakerGate = checkBreakerGate({
@@ -658,7 +667,7 @@ export async function submitUserOp(
   }
   const hash = await userOpHashOf(op, chain);
   const releaseLive = isLive ? claimLiveSubmit() : null;
-  const spendCtx = { chainId: chain, session: (storedMeta && storedMeta.session) || '' };
+  const spendCtx = { chainId: chain, session: (storedMeta && storedMeta.session) || '', namespace: ns };
   try {
     let diffSim = null;
     let resolvedIntentHash = '';
@@ -667,7 +676,7 @@ export async function submitUserOp(
     let liveApprovalId = '';
     if (isLive) {
       livePol = loadPolicy(policyOpts);
-      const ev = policyEvaluate(op, livePol);
+      const ev = policyEvaluate(op, livePol, { namespace: ns });
       recordAuditSafe({
         event: 'POLICY_DECISION',
         chain_id: chain,
@@ -675,6 +684,7 @@ export async function submitUserOp(
         user_op_hash: hash,
         policy_hash: livePol.policyHash || '',
         actor: `${payer.role}:${from}`,
+        namespace: ns,
         decision: ev.action,
         result: ev.action === 'DENY' ? 'denied' : ev.action === 'APPROVE' ? 'pending_approval' : 'ok',
         details: { stage: 'submit', triggers: ev.triggers },
@@ -919,6 +929,7 @@ export async function submitUserOp(
       tx_hash: txHash,
       policy_hash: (livePol && livePol.policyHash) || '',
       actor: `${payer.role}:${from}`,
+      namespace: ns,
       decision: liveNeedsApproval ? 'APPROVED' : 'ALLOW',
       result: 'ok',
       details: { gas_payer: payer.role, from },

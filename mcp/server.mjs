@@ -2,8 +2,10 @@
 import { createInterface } from 'node:readline';
 import { getTools, callTool } from './tools.mjs';
 import { resolveProfile } from './profiles.mjs';
+import { normalizeNamespace } from './namespace.mjs';
 
 let cliProfile;
+let cliNamespace;
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
   if (arg === '--signerd' && process.argv[i + 1]) {
@@ -12,12 +14,23 @@ for (let i = 2; i < process.argv.length; i++) {
     cliProfile = process.argv[++i];
   } else if (arg.startsWith('--profile=')) {
     cliProfile = arg.slice('--profile='.length);
+  } else if (arg === '--namespace' && process.argv[i + 1]) {
+    cliNamespace = process.argv[++i];
+  } else if (arg.startsWith('--namespace=')) {
+    cliNamespace = arg.slice('--namespace='.length);
   }
 }
 
 let ACTIVE_PROFILE;
+let ACTIVE_NAMESPACE = '';
 try {
   ACTIVE_PROFILE = resolveProfile(cliProfile);
+  if (cliNamespace !== undefined) {
+    ACTIVE_NAMESPACE = normalizeNamespace(cliNamespace);
+    if (ACTIVE_NAMESPACE) process.env.BLACKSMITH_NAMESPACE = ACTIVE_NAMESPACE;
+  } else {
+    ACTIVE_NAMESPACE = normalizeNamespace(process.env.BLACKSMITH_NAMESPACE || '');
+  }
 } catch (e) {
   process.stderr.write(((e && e.message) || String(e)) + '\n');
   process.exit(1);

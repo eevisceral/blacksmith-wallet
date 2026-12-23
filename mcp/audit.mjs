@@ -18,6 +18,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { activeNamespace } from './namespace.mjs';
 
 export const GENESIS_HASH = '0x' + '00'.repeat(32);
 
@@ -186,6 +187,7 @@ export function appendAuditEvent(eventObj, { homeDir = defaultHome(), now } = {}
     const { seq, prevHash } = readTailState(logPath);
     const ts = now != null ? Number(now) : eventObj.ts != null ? Number(eventObj.ts) : Date.now();
 
+    const ns = activeNamespace(eventObj.namespace);
     const body = {
       seq: seq + 1,
       ts,
@@ -197,6 +199,7 @@ export function appendAuditEvent(eventObj, { homeDir = defaultHome(), now } = {}
       tx_hash: eventObj.tx_hash ? String(eventObj.tx_hash).toLowerCase() : '',
       policy_hash: eventObj.policy_hash ? String(eventObj.policy_hash).toLowerCase() : '',
       actor: eventObj.actor ? String(eventObj.actor) : 'system',
+      ...(ns ? { namespace: ns } : {}),
       decision: eventObj.decision ? String(eventObj.decision) : '',
       result: eventObj.result ? String(eventObj.result) : '',
       details: sanitizeAuditValue(eventObj.details || {}),
@@ -237,6 +240,7 @@ export function readAuditLog({
   event = '',
   userOpHash = '',
   approvalId = '',
+  namespace = '',
   sinceTs = null,
   untilTs = null,
   limit = null,
@@ -248,6 +252,7 @@ export function readAuditLog({
   const wantEvent = event ? String(event).trim().toUpperCase() : '';
   const wantHash = userOpHash ? String(userOpHash).trim().toLowerCase() : '';
   const wantApr = approvalId ? String(approvalId).trim() : '';
+  const wantNs = namespace ? String(namespace).trim().toLowerCase() : '';
 
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
@@ -261,6 +266,7 @@ export function readAuditLog({
     if (wantEvent && String(rec.event || '').toUpperCase() !== wantEvent) continue;
     if (wantHash && String(rec.user_op_hash || '').toLowerCase() !== wantHash) continue;
     if (wantApr && String(rec.approval_id || '') !== wantApr) continue;
+    if (wantNs && String(rec.namespace || '').toLowerCase() !== wantNs) continue;
     if (sinceTs != null && Number(rec.ts || 0) < Number(sinceTs)) continue;
     if (untilTs != null && Number(rec.ts || 0) > Number(untilTs)) continue;
     out.push(rec);
@@ -400,6 +406,7 @@ export function exportAuditLog({
   event = '',
   userOpHash = '',
   approvalId = '',
+  namespace = '',
   sinceTs = null,
   untilTs = null,
   limit = null,
@@ -408,7 +415,7 @@ export function exportAuditLog({
   if (fmt !== 'json' && fmt !== 'csv') {
     throw new Error(`Unsupported audit export format "${format}". Use "json" or "csv".`);
   }
-  const entries = readAuditLog({ homeDir, filePath, event, userOpHash, approvalId, sinceTs, untilTs, limit });
+  const entries = readAuditLog({ homeDir, filePath, event, userOpHash, approvalId, namespace, sinceTs, untilTs, limit });
   if (fmt === 'json') {
     return JSON.stringify(entries, null, 2) + '\n';
   }

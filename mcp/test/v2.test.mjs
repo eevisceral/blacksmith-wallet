@@ -120,12 +120,15 @@ test('keystore file has no key bytes and cast refuses a weak or mislabeled file'
   light.crypto.kdfparams.n = 8192;
   writeFileSync(path, JSON.stringify(light) + '\n', { mode: 0o600 });
   assert.throws(() => castKeyAddress(path, pw), /N=262144/);
-  for (const [label, arg, ours] of [
-    ['empty', '0x', keccak256('0x')],
-    ['abc', '0x616263', keccak256(Buffer.from('abc'))],
+  for (const [label, arg, ours, golden] of [
+    ['empty', '0x', keccak256('0x'), '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470'],
+    ['abc', '0x616263', keccak256(Buffer.from('abc')), '0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45'],
   ]) {
-    const got = spawnSync('cast', ['keccak', arg], { encoding: 'utf8' }).stdout.trim();
-    assert.equal(ours, got.toLowerCase(), label);
+    assert.equal(ours, golden, label);
+    const castRes = spawnSync('cast', ['keccak', arg], { encoding: 'utf8' });
+    if (!castRes.error && castRes.status === 0) {
+      assert.equal(ours, castRes.stdout.trim().toLowerCase(), `${label} vs cast`);
+    }
   }
 });
 

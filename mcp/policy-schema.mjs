@@ -4,6 +4,7 @@
  */
 import { isAddress } from '../onchain-ui/kernel.mjs';
 import { OP_TO_PARAM_CONDITION } from './session-merkle.mjs';
+import { normalizeNamespace } from './namespace.mjs';
 
 const KNOWN_POLICY_KEYS = new Set([
   'version',
@@ -31,6 +32,7 @@ const KNOWN_POLICY_KEYS = new Set([
   'allow_perpetual_session',
   'circuit_breaker',
   'alerts',
+  'namespaces',
 ]);
 
 const V2_ONLY_KEYS = new Set([
@@ -51,6 +53,25 @@ const V2_ONLY_KEYS = new Set([
   'allow_perpetual_session',
   'circuit_breaker',
   'alerts',
+  'namespaces',
+]);
+
+const KNOWN_NAMESPACE_KEYS = new Set([
+  'label',
+  'description',
+  'max_native_wei',
+  'max_erc20',
+  'allow_recipients',
+  'windows',
+  'rate_limits',
+  'contracts',
+  'recipient_tiers',
+  'gas_limits',
+  'require_approval_above',
+  'allow_arbitrary_calls',
+  'allow_unrestricted_session',
+  'default_session_ttl_seconds',
+  'max_session_ttl_seconds',
 ]);
 
 const VALID_ACTIONS = new Set(['allow', 'approve', 'deny']);
@@ -431,6 +452,167 @@ function parseAlerts(raw) {
   };
 }
 
+function parseNamespaces(raw) {
+  const out = {};
+  if (!raw) return out;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('policy: namespaces must be an object mapping namespace IDs to sub-policy rules.');
+  }
+  for (const [rawId, spec] of Object.entries(raw)) {
+    const id = normalizeNamespace(rawId);
+    if (!id) throw new Error(`policy: invalid namespace key "${rawId}" ("default" is reserved).`);
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      throw new Error(`policy: namespaces["${id}"] must be an object.`);
+    }
+    for (const k of Object.keys(spec)) {
+      if (!KNOWN_NAMESPACE_KEYS.has(k)) {
+        throw new Error(`policy: unrecognized key "${k}" in namespaces["${id}"] (fail-closed).`);
+      }
+    }
+    const allow = Array.isArray(spec.allow_recipients)
+      ? spec.allow_recipients.map((a) => {
+          if (!isAddress(String(a || ''))) {
+            throw new Error(`policy: namespaces["${id}"].allow_recipients contains invalid address "${a}".`);
+          }
+          return String(a).toLowerCase();
+        })
+      : null;
+    out[id] = {
+      id,
+      label: spec.label ? String(spec.label) : id,
+      description: spec.description ? String(spec.description) : '',
+      max_native_wei: parseNonNegBigInt(spec.max_native_wei, `namespaces.${id}.max_native_wei`),
+      max_erc20: spec.max_erc20 ? parseErc20Map(spec.max_erc20, `namespaces.${id}.max_erc20`) : null,
+      allow_recipients: allow,
+      windows: spec.windows ? parseWindows(spec.windows) : null,
+      rate_limits: spec.rate_limits ? parseRateLimits(spec.rate_limits) : null,
+      contracts: spec.contracts ? parseContracts(spec.contracts) : null,
+      recipient_tiers: spec.recipient_tiers ? parseRecipientTiers(spec.recipient_tiers) : null,
+      gas_limits: spec.gas_limits ? parseGasLimits(spec.gas_limits) : null,
+      require_approval_above:
+        spec.require_approval_above !== undefined
+          ? parseApprovalThreshold(spec.require_approval_above, `namespaces.${id}.require_approval_above`)
+          : null,
+      allow_arbitrary_calls: spec.allow_arbitrary_calls !== undefined ? spec.allow_arbitrary_calls === true : null,
+      allow_unrestricted_session:
+        spec.allow_unrestricted_session !== undefined ? spec.allow_unrestricted_session === true : null,
+      default_session_ttl_seconds:
+        spec.default_session_ttl_seconds != null
+          ? parsePosInt(spec.default_session_ttl_seconds, `namespaces.${id}.default_session_ttl_seconds`)
+          : null,
+      max_session_ttl_seconds:
+        spec.max_session_ttl_seconds != null
+          ? parsePosInt(spec.max_session_ttl_seconds, `namespaces.${id}.max_session_ttl_seconds`)
+          : null,
+    };
+  }
+  return out;
+}
+
+function minBigInt(a, b) {
+  if (a == null) return b ?? null;
+  if (b == null) return a;
+  return a <= b ? a : b;
+}
+
+function tightenErc20Map(parent, sub) {
+  if (!sub) return { ...(parent || {}) };
+  const out = {};
+  for (const [tok, cap] of Object.entries(sub)) {
+    out[tok] = parent && parent[tok] != null ? minBigInt(parent[tok], cap) : cap;
+  }
+  return out;
+}
+
+function tightenWindows(parentWin, subWin) {
+  if (!subWin) return { ...(parentWin || {}) };
+  const out = { ...(parentWin || {}) };
+  for (const [dur, spec] of Object.entries(subWin)) {
+    const p = out[dur];
+    if (!p) {
+      out[dur] = spec;
+    } else {
+      out[dur] = {
+        key: dur,
+        seconds: spec.seconds,
+        max_native_wei: minBigInt(p.max_native_wei, spec.max_native_wei),
+        max_prefund_wei: minBigInt(p.max_prefund_wei, spec.max_prefund_wei),
+        max_erc20: tightenErc20Map(p.max_erc20, spec.max_erc20),
+      };
+    }
+  }
+  return out;
+}
+
+function tightenGasLimits(parentGas, subGas) {
+  if (!subGas) return parentGas || null;
+  if (!parentGas) return subGas;
+  return {
+    max_fee_per_gas_wei: minBigInt(parentGas.max_fee_per_gas_wei, subGas.max_fee_per_gas_wei),
+    max_priority_fee_per_gas_wei: minBigInt(
+      parentGas.max_priority_fee_per_gas_wei,
+      subGas.max_priority_fee_per_gas_wei,
+    ),
+    max_prefund_wei: minBigInt(parentGas.max_prefund_wei, subGas.max_prefund_wei),
+  };
+}
+
+/**
+ * Resolve the effective policy for an agent namespace.
+ * Sub-policies can only tighten parent treasury ceilings (never relax them).
+ */
+export function resolveNamespacePolicy(policy, rawNamespace) {
+  const ns = normalizeNamespace(rawNamespace);
+  if (!ns || !policy) return policy;
+  const map = policy.namespaces || {};
+  const hasDeclared = Object.keys(map).length > 0;
+  if (hasDeclared && !map[ns]) {
+    throw new Error(`policy: unknown agent namespace "${ns}". Declare it under policy.namespaces.`);
+  }
+  const sub = map[ns];
+  if (!sub) return { ...policy, activeNamespace: ns };
+
+  let allowRecipients = policy.allow_recipients || [];
+  if (sub.allow_recipients) {
+    if (allowRecipients.length > 0) {
+      const parentSet = new Set(allowRecipients);
+      allowRecipients = sub.allow_recipients.filter((a) => parentSet.has(a));
+    } else {
+      allowRecipients = sub.allow_recipients;
+    }
+  }
+
+  return {
+    ...policy,
+    activeNamespace: ns,
+    max_native_wei: minBigInt(policy.max_native_wei, sub.max_native_wei),
+    max_erc20: tightenErc20Map(policy.max_erc20, sub.max_erc20),
+    allow_recipients: allowRecipients,
+    windows: tightenWindows(policy.windows, sub.windows),
+    rate_limits: sub.rate_limits || policy.rate_limits,
+    contracts: sub.contracts || policy.contracts,
+    recipient_tiers: sub.recipient_tiers || policy.recipient_tiers,
+    gas_limits: tightenGasLimits(policy.gas_limits, sub.gas_limits),
+    require_approval_above: sub.require_approval_above || policy.require_approval_above,
+    allow_arbitrary_calls:
+      sub.allow_arbitrary_calls !== null
+        ? Boolean(policy.allow_arbitrary_calls && sub.allow_arbitrary_calls)
+        : policy.allow_arbitrary_calls,
+    allow_unrestricted_session:
+      sub.allow_unrestricted_session !== null
+        ? Boolean(policy.allow_unrestricted_session && sub.allow_unrestricted_session)
+        : policy.allow_unrestricted_session,
+    default_session_ttl_seconds:
+      sub.default_session_ttl_seconds != null
+        ? Math.min(policy.default_session_ttl_seconds, sub.default_session_ttl_seconds)
+        : policy.default_session_ttl_seconds,
+    max_session_ttl_seconds:
+      sub.max_session_ttl_seconds != null
+        ? Math.min(policy.max_session_ttl_seconds, sub.max_session_ttl_seconds)
+        : policy.max_session_ttl_seconds,
+  };
+}
+
 export function emptyPolicy(path) {
   return {
     version: 1,
@@ -458,6 +640,7 @@ export function emptyPolicy(path) {
     allow_perpetual_session: false,
     circuit_breaker: null,
     alerts: null,
+    namespaces: {},
     signed: false,
     path,
     missing: true,
@@ -534,6 +717,7 @@ export function parsePolicyDocument(j) {
     allow_perpetual_session: j.allow_perpetual_session === true,
     circuit_breaker: parseCircuitBreaker(j.circuit_breaker),
     alerts: parseAlerts(j.alerts),
+    namespaces: parseNamespaces(j.namespaces),
   };
 }
 

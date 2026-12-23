@@ -1,21 +1,47 @@
 {
-  "name": "blacksmith-v1-wallet-mcp",
-  "version": "0.2.0",
-  "private": true,
+  "name": "@blacksmith-wallet/mcp",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
-  "description": "Stdio MCP for the Blacksmith Kernel wallet: reads, session/owner signing, policy-gated handleOps. No bundler.",
+  "description": "Local-first onchain execution and policy harness (stdio MCP + privilege-separated signer daemon) for Blacksmith smart accounts. Zero runtime npm dependencies.",
   "engines": {
     "node": ">=20"
   },
   "bin": {
-    "blacksmith-v1-wallet-mcp": "./server.mjs",
-    "blacksmith-keystore": "./keystore-cli.mjs",
+    "blacksmith-mcp": "./server.mjs",
+    "blacksmith-signerd": "./daemon/signerd.mjs",
+    "blacksmith-init": "./init-cli.mjs",
+    "blacksmith-doctor": "./doctor-cli.mjs",
     "blacksmith-approve": "./approve-cli.mjs",
-    "blacksmith-panic": "./panic-cli.mjs"
+    "blacksmith-panic": "./panic-cli.mjs",
+    "blacksmith-keystore": "./keystore-cli.mjs",
+    "blacksmith-v1-wallet-mcp": "./server.mjs"
   },
+  "exports": {
+    ".": "./tools.mjs",
+    "./server": "./server.mjs",
+    "./signerd": "./daemon/signerd.mjs",
+    "./templates": "./templates.mjs",
+    "./policy": "./policy.mjs",
+    "./policy-schema": "./policy-schema.mjs",
+    "./namespace": "./namespace.mjs",
+    "./signer-worker": "./signer-worker.mjs",
+    "./init": "./init-cli.mjs",
+    "./doctor": "./doctor-cli.mjs"
+  },
+  "files": [
+    "*.mjs",
+    "adapters/*.mjs",
+    "daemon/*.mjs",
+    "templates/*.json",
+    "policy.example.json",
+    "README.md"
+  ],
   "scripts": {
     "start": "node server.mjs",
+    "signerd": "node daemon/signerd.mjs",
+    "init": "node init-cli.mjs",
+    "doctor": "node doctor-cli.mjs",
     "test": "node --test test/*.test.mjs"
   }
 }

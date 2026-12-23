@@ -1,0 +1,75 @@
+{
+  "version": 2,
+  "max_native_wei": "500000000000000000",
+  "max_erc20": {
+    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "5000000000",
+    "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "5000000000"
+  },
+  "allow_recipients": [
+    "0x0000000000000000000000000000000000000001"
+  ],
+  "require_dry_run_first": true,
+  "allow_arbitrary_calls": false,
+  "allow_unrestricted_session": false,
+  "require_signed_policy": false,
+  "require_simulation": true,
+  "require_intent_binding": true,
+  "deny_eip7702_recipients": true,
+  "windows": {
+    "1h": {
+      "max_native_wei": "100000000000000000",
+      "max_prefund_wei": "20000000000000000",
+      "max_erc20": {
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "500000000",
+        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "500000000"
+      }
+    },
+    "24h": {
+      "max_native_wei": "250000000000000000",
+      "max_prefund_wei": "50000000000000000",
+      "max_erc20": {
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "2000000000",
+        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "2000000000"
+      }
+    },
+    "7d": {
+      "max_native_wei": "500000000000000000",
+      "max_erc20": {
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "5000000000",
+        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "5000000000"
+      }
+    }
+  },
+  "rate_limits": {
+    "max_ops_per_hour": 4,
+    "max_ops_per_day": 24,
+    "min_seconds_between_ops": 300
+  },
+  "gas_limits": {
+    "max_fee_per_gas_wei": "100000000000",
+    "max_priority_fee_per_gas_wei": "5000000000",
+    "max_prefund_wei": "20000000000000000"
+  },
+  "require_approval_above": {
+    "native_wei": "100000000000000000",
+    "erc20": {
+      "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "1000000000",
+      "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "1000000000"
+    }
+  },
+  "approval_ttl_seconds": 900,
+  "default_session_ttl_seconds": 604800,
+  "max_session_ttl_seconds": 2592000,
+  "allow_perpetual_session": false,
+  "circuit_breaker": {
+    "enabled": true,
+    "denial_window_seconds": 300,
+    "throttle_policy_denials": 3,
+    "max_policy_denials": 5,
+    "throttle_consecutive_reverts": 2,
+    "max_consecutive_reverts": 4,
+    "velocity_window_seconds": 60,
+    "throttle_ops_in_window": 4,
+    "max_ops_in_window": 8
+  }
+}

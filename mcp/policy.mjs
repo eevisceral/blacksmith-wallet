@@ -18,9 +18,11 @@ import {
   evaluateApprovalTriggers,
   parseDurationSeconds,
   parsePolicyDocument,
+  resolveNamespacePolicy,
 } from './policy-schema.mjs';
+import { activeNamespace, namespaceDir } from './namespace.mjs';
 
-export { parseDurationSeconds };
+export { parseDurationSeconds, resolveNamespacePolicy };
 import {
   aggregateWindow,
   appendLedgerRecord,
@@ -633,40 +635,49 @@ function checkRecipientTierPerOp(move, policy) {
 export function policyEvaluate(op, policy = loadPolicy(), opts = {}) {
   const deny = (reason) => ({ action: 'DENY', reason, triggers: [reason] });
   if (!policy || policy.missing) return deny('policy: no policy.json. Copy mcp/policy.example.json and set allow_recipients before signing.');
-  const allowedSet = buildAllowedSet(policy);
+  let effective = policy;
+  const ns = activeNamespace(opts.namespace);
+  if (ns) {
+    try {
+      effective = resolveNamespacePolicy(policy, ns);
+    } catch (e) {
+      return deny((e && e.message) || String(e));
+    }
+  }
+  const allowedSet = buildAllowedSet(effective);
   if (!allowedSet.size) return deny('policy: allow_recipients is empty. Name every address this agent may pay.');
-  if (policy.max_native_wei == null) {
+  if (effective.max_native_wei == null) {
     return deny('policy: set max_native_wei. It caps ETH out, EntryPoint withdrawTo, and the UserOp prefund.');
   }
 
-  if (policy.gas_limits) {
+  if (effective.gas_limits) {
     const maxFee = bi(op.maxFeePerGas);
     const maxPrio = bi(op.maxPriorityFeePerGas);
-    if (policy.gas_limits.max_fee_per_gas_wei != null && maxFee > policy.gas_limits.max_fee_per_gas_wei) {
-      return deny(`policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${policy.gas_limits.max_fee_per_gas_wei}.`);
+    if (effective.gas_limits.max_fee_per_gas_wei != null && maxFee > effective.gas_limits.max_fee_per_gas_wei) {
+      return deny(`policy: maxFeePerGas ${maxFee} exceeds gas_limits.max_fee_per_gas_wei ${effective.gas_limits.max_fee_per_gas_wei}.`);
     }
-    if (policy.gas_limits.max_priority_fee_per_gas_wei != null && maxPrio > policy.gas_limits.max_priority_fee_per_gas_wei) {
-      return deny(`policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${policy.gas_limits.max_priority_fee_per_gas_wei}.`);
+    if (effective.gas_limits.max_priority_fee_per_gas_wei != null && maxPrio > effective.gas_limits.max_priority_fee_per_gas_wei) {
+      return deny(`policy: maxPriorityFeePerGas ${maxPrio} exceeds gas_limits.max_priority_fee_per_gas_wei ${effective.gas_limits.max_priority_fee_per_gas_wei}.`);
     }
   }
 
-  const res = inspectUserOp(op, policy);
+  const res = inspectUserOp(op, effective);
   if (res.error) return deny(res.error);
   const { move, ercTotals, matchedSelectors } = res;
 
-  if (policy.gas_limits && policy.gas_limits.max_prefund_wei != null && move.prefund > policy.gas_limits.max_prefund_wei) {
-    return deny(`policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${policy.gas_limits.max_prefund_wei}.`);
+  if (effective.gas_limits && effective.gas_limits.max_prefund_wei != null && move.prefund > effective.gas_limits.max_prefund_wei) {
+    return deny(`policy: UserOp prefund ${move.prefund} wei exceeds gas_limits.max_prefund_wei ${effective.gas_limits.max_prefund_wei}.`);
   }
-  if (move.native > policy.max_native_wei) {
-    return deny(`policy: native+deposit+prefund ${move.native} wei exceeds max_native_wei ${policy.max_native_wei}.`);
+  if (move.native > effective.max_native_wei) {
+    return deny(`policy: native+deposit+prefund ${move.native} wei exceeds max_native_wei ${effective.max_native_wei}.`);
   }
   for (const [t, amt] of ercTotals) {
-    if (policy.max_erc20[t] != null && amt > policy.max_erc20[t]) {
+    if (effective.max_erc20[t] != null && amt > effective.max_erc20[t]) {
       return deny(`policy: token ${t} amount ${amt} exceeds max_erc20.`);
     }
   }
 
-  for (const [durKey, win] of Object.entries(policy.windows || {})) {
+  for (const [durKey, win] of Object.entries(effective.windows || {})) {
     if (win.max_native_wei != null && move.native > win.max_native_wei) {
       return deny(`policy: native+prefund ${move.native} wei exceeds ${durKey} window cap ${win.max_native_wei}.`);
     }
@@ -680,22 +691,22 @@ export function policyEvaluate(op, policy = loadPolicy(), opts = {}) {
     }
   }
 
-  const tierErr = checkRecipientTierPerOp(move, policy);
+  const tierErr = checkRecipientTierPerOp(move, effective);
   if (tierErr) return deny(tierErr);
 
-  if (policy.portfolio_caps && policy.portfolio_caps.max_pct_per_op != null) {
+  if (effective.portfolio_caps && effective.portfolio_caps.max_pct_per_op != null) {
     const pErr = checkPortfolioCap(
       move,
       null,
-      policy.portfolio_caps.max_pct_per_op,
+      effective.portfolio_caps.max_pct_per_op,
       opts.balanceSnapshot,
       'portfolio_caps.max_pct_per_op',
-      policy.portfolio_caps.fail_closed,
+      effective.portfolio_caps.fail_closed,
     );
     if (pErr) return deny(pErr);
   }
 
-  const triggers = evaluateApprovalTriggers(move, ercTotals, matchedSelectors, policy);
+  const triggers = evaluateApprovalTriggers(move, ercTotals, matchedSelectors, effective);
   if (triggers.length) {
     return { action: 'APPROVE', reason: triggers.join('; '), triggers, move };
   }
@@ -905,10 +916,51 @@ function checkRateLimits(activeEntries, policy, { now, chainId, session }) {
   return '';
 }
 
+function checkLedgerAgainstPolicy(dir, move, pol, { now, chainId, session, excludeOpHash, balanceSnapshot, includeLegacy }) {
+  const records = readLedgerRecords(dir);
+  const legacy = includeLegacy ? readLegacySpend(dir) : null;
+  const { committed, active } = resolveActiveEntries(records, { now, excludeOpHash });
+
+  if (committed.has(excludeOpHash) || (legacy && legacy.ops && legacy.ops[excludeOpHash])) {
+    return { alreadyCommitted: true, committed, legacy, error: '' };
+  }
+
+  const lifetimeBook = buildLifetimeBook(active, legacy);
+  const deniedLifetime = overLifetimeCap(lifetimeBook, move, pol);
+  if (deniedLifetime) return { alreadyCommitted: false, committed, legacy, error: deniedLifetime };
+
+  const deniedWindow = checkRollingWindows(active, move, pol, now);
+  if (deniedWindow) return { alreadyCommitted: false, committed, legacy, error: deniedWindow };
+
+  const deniedTierWin = checkRecipientTierWindows(active, move, pol, now);
+  if (deniedTierWin) return { alreadyCommitted: false, committed, legacy, error: deniedTierWin };
+
+  const deniedRate = checkRateLimits(active, pol, { now, chainId, session });
+  if (deniedRate) return { alreadyCommitted: false, committed, legacy, error: deniedRate };
+
+  if (pol.portfolio_caps && pol.portfolio_caps.max_pct_window) {
+    for (const [durKey, spec] of Object.entries(pol.portfolio_caps.max_pct_window)) {
+      const agg = aggregateWindow(active, { now, windowMs: spec.seconds * 1000 });
+      const pErr = checkPortfolioCap(
+        move,
+        agg,
+        spec.pct,
+        balanceSnapshot,
+        `portfolio_caps.max_pct_window.${durKey}`,
+        pol.portfolio_caps.fail_closed,
+      );
+      if (pErr) return { alreadyCommitted: false, committed, legacy, error: pErr };
+    }
+  }
+
+  return { alreadyCommitted: false, committed, legacy, error: '' };
+}
+
 /**
  * Atomic, file-locked spend reservation and commit against spend.jsonl (+ spend.json snapshot).
  * Both commit=false (holds) and commit=true (commits) are serialized across processes via spend.lock.
- * The same userOpHash is counted once, so retries and hold->commit transitions never double-count.
+ * When a multi-agent namespace is active, both the isolated namespace ledger and the parent treasury
+ * ledger are checked atomically before appending.
  */
 export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = false, opts = {}) {
   const denied = policyCheck(op, policy, opts);
@@ -916,7 +968,17 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
   const h = String(userOpHash || '').toLowerCase();
   if (!/^0x[0-9a-f]{64}$/.test(h)) return 'policy: userOpHash is missing.';
 
-  const inspected = inspectUserOp(op, policy);
+  const ns = activeNamespace(opts.namespace);
+  let effectivePolicy = policy;
+  if (ns) {
+    try {
+      effectivePolicy = resolveNamespacePolicy(policy, ns);
+    } catch (e) {
+      return (e && e.message) || String(e);
+    }
+  }
+
+  const inspected = inspectUserOp(op, effectivePolicy);
   if (inspected.error) return inspected.error;
   const move = inspected.move;
 
@@ -926,41 +988,29 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
   const session = opts.session ? String(opts.session).toLowerCase() : '';
 
   return withSpendLock(homeDir, () => {
-    const records = readLedgerRecords(homeDir);
-    const legacy = readLegacySpend(homeDir);
-    const { committed, active } = resolveActiveEntries(records, { now, excludeOpHash: h });
+    const globalCheck = checkLedgerAgainstPolicy(homeDir, move, policy, {
+      now,
+      chainId,
+      session,
+      excludeOpHash: h,
+      balanceSnapshot: opts.balanceSnapshot,
+      includeLegacy: true,
+    });
+    if (globalCheck.alreadyCommitted) return '';
+    if (globalCheck.error) return globalCheck.error;
 
-    // Idempotent retry for an already-committed userOpHash.
-    if (committed.has(h) || (legacy && legacy.ops && legacy.ops[h])) {
-      return '';
-    }
-
-    const lifetimeBook = buildLifetimeBook(active, legacy);
-    const deniedLifetime = overLifetimeCap(lifetimeBook, move, policy);
-    if (deniedLifetime) return deniedLifetime;
-
-    const deniedWindow = checkRollingWindows(active, move, policy, now);
-    if (deniedWindow) return deniedWindow;
-
-    const deniedTierWin = checkRecipientTierWindows(active, move, policy, now);
-    if (deniedTierWin) return deniedTierWin;
-
-    const deniedRate = checkRateLimits(active, policy, { now, chainId, session });
-    if (deniedRate) return deniedRate;
-
-    if (policy.portfolio_caps && policy.portfolio_caps.max_pct_window) {
-      for (const [durKey, spec] of Object.entries(policy.portfolio_caps.max_pct_window)) {
-        const agg = aggregateWindow(active, { now, windowMs: spec.seconds * 1000 });
-        const pErr = checkPortfolioCap(
-          move,
-          agg,
-          spec.pct,
-          opts.balanceSnapshot,
-          `portfolio_caps.max_pct_window.${durKey}`,
-          policy.portfolio_caps.fail_closed,
-        );
-        if (pErr) return pErr;
-      }
+    let nsDir = '';
+    if (ns) {
+      nsDir = namespaceDir(homeDir, ns);
+      const nsCheck = checkLedgerAgainstPolicy(nsDir, move, effectivePolicy, {
+        now,
+        chainId,
+        session,
+        excludeOpHash: h,
+        balanceSnapshot: opts.balanceSnapshot,
+        includeLegacy: false,
+      });
+      if (nsCheck.error) return `namespace "${ns}": ${nsCheck.error}`;
     }
 
     const record = {
@@ -969,14 +1019,18 @@ export function reserveSpend(op, userOpHash, policy = loadPolicy(), commit = fal
       ts: now,
       chainId,
       session,
+      ...(ns ? { namespace: ns } : {}),
       ...serializeMove(move),
     };
     appendLedgerRecord(homeDir, record);
+    if (ns && nsDir) {
+      appendLedgerRecord(nsDir, record);
+    }
 
     if (commit) {
       // Update backwards-compatible spend.json snapshot from committed entries + legacy floor.
-      const committedOnly = [...committed.values(), record];
-      const nextBook = buildLifetimeBook(committedOnly, legacy);
+      const committedOnly = [...globalCheck.committed.values(), record];
+      const nextBook = buildLifetimeBook(committedOnly, globalCheck.legacy);
       writeLegacySpend(homeDir, nextBook);
     }
 
