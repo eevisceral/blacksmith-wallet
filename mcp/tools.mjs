@@ -64,10 +64,18 @@ import { destError, is7702 } from '../onchain-ui/dest.mjs';
 import { eq, hex, word, fmtAmt, short } from '../onchain-ui/util.mjs';
 import { alchKey, alchRpc, alchPortfolio, alchTransfers, fmtUsd } from '../onchain-ui/alchemy.mjs';
 import { decodeCallData as decodeCallDataInner } from './tools-decode.mjs';
-import { keystoreStatus, keystoreUnlock, keystoreLock } from './keystore.mjs';
+import {
+  keystoreStatus,
+  keystoreUnlock,
+  keystoreLock,
+  relayerStatus,
+  relayerUnlock,
+  relayerLock,
+} from './keystore.mjs';
 import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession } from './session.mjs';
 import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall } from './aa-sign.mjs';
-import { loadPolicy } from './policy.mjs';
+import { policyStatus } from './policy.mjs';
+import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
 import { VERSION_HOST, gatewayUrl } from '../onchain-ui/host-pin.mjs';
@@ -957,23 +965,54 @@ function rejectSecrets(a) {
   }
 }
 
+function formatKeystoreStatus(s, rel, p, viaDaemon) {
+  const lines = [
+    `Owner keystore ${s.onDisk ? 'on disk' : 'missing'} at ${s.path}${viaDaemon ? ' (via signerd)' : ''}`,
+    s.address ? `- address ${s.address}` : '- none yet — node mcp/keystore-cli.mjs import',
+    s.unlocked ? `- signing allowed until ${new Date(s.until).toISOString()}. The private key is decrypted for each signature and not kept.` : '- locked',
+    `Relayer keystore ${rel.onDisk ? 'on disk' : 'missing'} at ${rel.path}`,
+    rel.address ? `- address ${rel.address}` : '- none yet — node mcp/keystore-cli.mjs relayer-generate',
+    rel.unlocked ? `- outer gas relay allowed until ${new Date(rel.until).toISOString()}.` : '- locked',
+    process.env.BLACKSMITH_KEYSTORE_PASS
+      ? '- BLACKSMITH_KEYSTORE_PASS is ignored. Use BLACKSMITH_KEYSTORE_PASS_FILE mode 0600.'
+      : '- passphrase file, mode 0600',
+    p.error
+      ? `- policy INVALID (${p.error})`
+      : `- policy ${p.missing ? 'not found. Copy mcp/policy.example.json before sign or live submit.' : p.path}${p.signed ? ` (owner-signed by ${p.signer})` : ''}`,
+  ];
+  return lines.join('\n');
+}
+
 async function keystoreTool(a) {
   rejectSecrets(a);
   const action = String((a && a.action) || 'status').toLowerCase();
+  const role = a && a.role ? String(a.role).toLowerCase() : '';
+  if (role && role !== 'owner' && role !== 'relayer') {
+    throw new Error('keystore role must be owner or relayer.');
+  }
+  if (shouldUseSignerd()) {
+    if (action === 'status') {
+      const r = await signerdCall('keystore.status');
+      return formatKeystoreStatus(r.owner, r.relayer, r.policy, true);
+    }
+    if (action === 'unlock') {
+      const r = await signerdCall('keystore.unlock', { role: role || 'owner' });
+      return `Unlocked ${r.role} ${r.address} in signerd with TTL. Passphrase and key material are not returned.`;
+    }
+    if (action === 'lock') {
+      const r = await signerdCall('keystore.lock', { role: role || 'all' });
+      return `Locked ${r.role} in signerd. Memory wiped.`;
+    }
+    throw new Error('keystore action must be status, unlock, or lock.');
+  }
   if (action === 'status') {
-    const s = keystoreStatus();
-    const p = loadPolicy();
-    return [
-      `Owner keystore ${s.onDisk ? 'on disk' : 'missing'} at ${s.path}`,
-      s.address ? `- address ${s.address}` : '- none yet — node mcp/keystore-cli.mjs import',
-      s.unlocked ? `- signing allowed until ${new Date(s.until).toISOString()}. The private key is decrypted for each signature and not kept.` : '- locked',
-      process.env.BLACKSMITH_KEYSTORE_PASS
-        ? '- BLACKSMITH_KEYSTORE_PASS is ignored. Use BLACKSMITH_KEYSTORE_PASS_FILE mode 0600.'
-        : '- passphrase file, mode 0600',
-      `- policy ${p.missing ? 'not found. Copy mcp/policy.example.json before sign or live submit.' : p.path}`,
-    ].join('\n');
+    return formatKeystoreStatus(keystoreStatus(), relayerStatus(), policyStatus(), false);
   }
   if (action === 'unlock') {
+    if (role === 'relayer') {
+      const addr = relayerUnlock();
+      return `Unlocked relayer ${addr} in memory with TTL. Passphrase and key material are not returned.`;
+    }
     const addr = keystoreUnlock();
     try {
       sessionUnlock();
@@ -982,9 +1021,19 @@ async function keystoreTool(a) {
     return `Unlocked owner ${addr} in memory with TTL. Passphrase and key material are not returned.`;
   }
   if (action === 'lock') {
+    if (role === 'relayer') {
+      relayerLock();
+      return 'Relayer keystore locked. Memory wiped.';
+    }
+    if (role === 'owner') {
+      keystoreLock();
+      sessionLock();
+      return 'Owner keystore and session key locked. Memory wiped.';
+    }
     keystoreLock();
+    relayerLock();
     sessionLock();
-    return 'Owner keystore and session key locked. Memory wiped.';
+    return 'Owner keystore, relayer keystore, and session key locked. Memory wiped.';
   }
   throw new Error('keystore action must be status, unlock, or lock.');
 }
@@ -992,6 +1041,57 @@ async function keystoreTool(a) {
 async function sessionTool(a) {
   rejectSecrets(a);
   const action = String((a && a.action) || 'status').toLowerCase();
+  if (shouldUseSignerd()) {
+    if (action === 'status') {
+      const s = await signerdCall('session.status');
+      return `Session keys at ${s.path} (via signerd): ${s.count} stored, ${s.unlocked ? 'one unlocked' : 'locked'}. Addresses only — no private keys.\n${JSON.stringify(s.active, null, 2)}`;
+    }
+    if (action === 'create') {
+      const rec = await signerdCall('session.create', {
+        targets: a.targets,
+        selectors: a.selectors,
+        value_limit: a.value_limit,
+        valid_until: a.valid_until,
+        unrestricted: a.unrestricted,
+      });
+      return [
+        `Created session key ${rec.address} (encrypted on disk via signerd). Private key is not returned.`,
+        rec.unrestricted
+          ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
+          : 'Enable installs a merkle root of these target and selector permissions. Day-to-day sends carry the matching proof.',
+        'Enable on-chain with session action enable (owner unlocked). Kernel 0.2.1 signs execute only. 0.2.2 and later sign execute, then executeBatch after the first is in a block. Day-to-day sends use plugin mode 0x00000001.',
+      ].join('\n');
+    }
+    if (action === 'unlock') {
+      const r = await signerdCall('session.unlock', { session: a.session });
+      return `Session ${r.address} unlocked in signerd. Private key is not returned.`;
+    }
+    if (action === 'enable') {
+      const chain = normChain(a.chain);
+      const eoa = needAddress(a.eoa, 'owner EOA');
+      const r = await signerdCall('session.enable', {
+        chain,
+        rpc: a.rpc,
+        alchemy: a.alchemy,
+        eoa,
+        session: a.session,
+      });
+      return r.text;
+    }
+    if (action === 'revoke') {
+      const sk = needAddress(a.session, 'session');
+      await signerdCall('session.revoke', { session: sk });
+      if (a.chain == null) return `Removed local session ${sk} (via signerd). Pass chain and eoa to draft on-chain disable callData.`;
+      const chain = normChain(a.chain);
+      return withChain(chain, a, async () => {
+        const eoa = needAddress(a.eoa, 'owner EOA');
+        const r = await resolveOnChain(eoa);
+        const callData = encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeSessionDisableCall(sk));
+        return `Local session removed. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
+      });
+    }
+    throw new Error('session action must be status, create, unlock, enable, or revoke.');
+  }
   if (action === 'status') {
     const s = sessionStatus();
     return `Session keys at ${s.path}: ${s.count} stored, ${s.unlocked ? 'one unlocked' : 'locked'}. Addresses only — no private keys.\n${JSON.stringify(s.active, null, 2)}`;
@@ -1110,6 +1210,23 @@ async function signUserOpTool(a) {
   rejectSecrets(a);
   const op = normOp(a.userOp);
   const chain = normChain(a.chain);
+  if (shouldUseSignerd()) {
+    const signed = await signerdCall('userop.sign', {
+      userOp: op,
+      chain,
+      rpc: a.rpc,
+      alchemy: a.alchemy,
+      signer: a.signer,
+    });
+    const who = signed.session || signed.owner || signed.signer;
+    return [
+      `Signed with ${signed.signer} ${who} (via signerd). The signature stays in signerd. submit_userop uses the userOpHash.`,
+      '',
+      signed.opJson,
+      '',
+      `userOpHash: ${signed.userOpHash}`,
+    ].join('\n');
+  }
   return withChain(chain, a, async () => {
     const signed = await signUserOp(op, { signer: a.signer, chainId: chain });
     const who = signed.session || signed.owner || signed.signer;
@@ -1121,16 +1238,31 @@ async function submitUserOpTool(a) {
   rejectSecrets(a);
   const op = normOp(a.userOp);
   const chain = normChain(a.chain);
+  if (shouldUseSignerd()) {
+    const r = await signerdCall('userop.submit', {
+      userOp: op,
+      chain,
+      rpc: a.rpc,
+      alchemy: a.alchemy,
+      eoa: a.eoa,
+      live: a.live === true,
+      dry_run: a.dry_run,
+      gasPayer: a.gas_payer,
+    });
+    if (r.dry_run) return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}`;
+    return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
+  }
   return withChain(chain, a, async (s) => {
     const r = await submitUserOp(op, {
       live: a.live === true,
       dry_run: a.dry_run,
       chain,
       eoa: a.eoa,
+      gasPayer: a.gas_payer,
       exclusiveRpc: s.custom,
     });
     if (r.dry_run) return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}`;
-    return `Live EntryPoint.handleOps submitted.\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
+    return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
   });
 }
 
@@ -1322,12 +1454,13 @@ export const TOOLS = [
   {
     name: 'keystore',
     description:
-      'Owner ECDSA keystore: status, unlock (BLACKSMITH_KEYSTORE_PASS_FILE, mode 0600), lock. The passphrase is not an environment variable and not a tool argument. Import with node mcp/keystore-cli.mjs.',
+      'Owner and relayer ECDSA keystores: status, unlock (BLACKSMITH_KEYSTORE_PASS_FILE / BLACKSMITH_RELAYER_PASS_FILE, mode 0600), lock. Pass role "relayer" to unlock/lock the dedicated outer handleOps gas-payer keystore without touching the owner key. Passphrase is never an env var or tool argument. Import with node mcp/keystore-cli.mjs.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: { type: 'string', enum: ['status', 'unlock', 'lock'], description: 'Default status.' },
+        role: { type: 'string', enum: ['owner', 'relayer'], description: 'Keystore role (default owner; lock defaults to all).' },
       },
     },
   },
@@ -1373,7 +1506,7 @@ export const TOOLS = [
   {
     name: 'submit_userop',
     description:
-      'eth_call EntryPoint.handleOps, then optionally broadcast. dry_run is the default; live requires live: true, an exclusive RPC (rpc or Alchemy, not the public snapshot), policy.json, empty initCode/paymasterAndData, matching chainId, and a prior successful dry-run of the same userOpHash when require_dry_run_first. Owner keystore pays outer tx gas. No bundler. Aborts if the account nonce changed.',
+      'eth_call EntryPoint.handleOps, then optionally broadcast. dry_run is the default; live requires live: true, an exclusive RPC (rpc or Alchemy, not the public snapshot), policy.json, empty initCode/paymasterAndData, matching chainId, and a prior successful dry-run of the same userOpHash when require_dry_run_first. Session-signed ops prefer the unlocked relayer keystore for outer tx gas without requiring the owner keystore; owner-signed ops default to the owner keystore. No bundler. Aborts if the account nonce changed.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1386,6 +1519,11 @@ export const TOOLS = [
         eoa: EOA_SCHEMA,
         live: { type: 'boolean', description: 'Must be true to broadcast. Default false (dry_run).' },
         dry_run: { type: 'boolean' },
+        gas_payer: {
+          type: 'string',
+          enum: ['auto', 'relayer', 'owner'],
+          description: 'Outer handleOps gas payer (default auto: relayer for session-signed ops when unlocked, else owner).',
+        },
       },
     },
   },

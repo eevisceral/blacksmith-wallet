@@ -75,6 +75,23 @@ export function castSign(keystorePath, passwordFile, hash32, { personal }) {
   return m[0];
 }
 
+export function castVerify(address, hash32, signature, { personal = true } = {}) {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(String(address || ''))) return false;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(String(hash32 || ''))) return false;
+  if (!/^0x[0-9a-fA-F]{130}$/.test(String(signature || ''))) return false;
+  const args = ['wallet', 'verify', '--address', address];
+  if (!personal) args.push('--no-hash');
+  args.push(hash32, signature);
+  const r = spawnSync('cast', args, { encoding: 'utf8', env: castEnv() });
+  if (r.error) {
+    if (r.error.code === 'ENOENT') {
+      throw new Error('Signature verification needs Foundry cast on PATH.');
+    }
+    throw r.error;
+  }
+  return r.status === 0;
+}
+
 export function castMktx(keystorePath, passwordFile, tx) {
   assertStrongKeystore(keystorePath);
   const args = [

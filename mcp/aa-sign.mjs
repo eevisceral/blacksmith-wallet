@@ -22,7 +22,16 @@ import { feesFromBlock, outerHandleOpsGas } from '../onchain-ui/gas.mjs';
 import { word, hex } from '../onchain-ui/util.mjs';
 import { keccak256, eip712Hash } from './eth-crypto.mjs';
 import { castMktx, castSign } from './cast-sign.mjs';
-import { keystorePath, requireUnlockedOwner, unlockedOwner, withPasswordFile } from './keystore.mjs';
+import {
+  keystorePath,
+  requireUnlockedOwner,
+  unlockedOwner,
+  withPasswordFile,
+  relayerKeystorePath,
+  requireUnlockedRelayer,
+  unlockedRelayer,
+  withRelayerPasswordFile,
+} from './keystore.mjs';
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
 import { loadPolicy, policyCheck, reserveSpend, sessionCovers, markDryRun, sawDryRun } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
@@ -40,13 +49,87 @@ export function claimLiveSubmit() {
   };
 }
 
-export function rememberSigned(op, userOpHash) {
-  signedHold.set(String(userOpHash).toLowerCase(), op);
+function inferSigner(op) {
+  const s = strip(op && op.signature);
+  if (s.startsWith('00000001')) return 'session';
+  if (s.startsWith('00000002')) return 'enable';
+  return 'owner';
+}
+
+export function rememberSigned(op, userOpHash, meta = {}) {
+  signedHold.set(String(userOpHash).toLowerCase(), {
+    op,
+    signer: meta.signer || inferSigner(op),
+  });
   return op;
 }
 
 export function heldSigned(userOpHash) {
+  const entry = signedHold.get(String(userOpHash).toLowerCase());
+  return entry ? entry.op : null;
+}
+
+export function heldSignedMeta(userOpHash) {
   return signedHold.get(String(userOpHash).toLowerCase()) || null;
+}
+
+export function resolveGasPayer({ isLive, isSessionOp, eoa, gasPayer = 'auto', owner, relayer }) {
+  const mode = gasPayer === 'relayer' || gasPayer === 'owner' ? gasPayer : 'auto';
+  if (!isLive) {
+    if (eoa) {
+      const role = relayer && strip(eoa) === strip(relayer.address) ? 'relayer' : 'owner';
+      return { from: eoa, role };
+    }
+    if (mode === 'relayer') {
+      if (!relayer) throw new Error('Unlock the relayer keystore or pass eoa for dry_run.');
+      return { from: relayer.address, role: 'relayer' };
+    }
+    if (mode === 'owner') {
+      if (!owner) throw new Error('Unlock the owner keystore or pass eoa for dry_run.');
+      return { from: owner.address, role: 'owner' };
+    }
+    if (isSessionOp && relayer) return { from: relayer.address, role: 'relayer' };
+    if (owner) return { from: owner.address, role: 'owner' };
+    if (relayer) return { from: relayer.address, role: 'relayer' };
+    throw new Error('Pass eoa for dry_run, or unlock the owner or relayer keystore.');
+  }
+
+  if (mode === 'relayer') {
+    if (!relayer) throw new Error('Unlock the relayer keystore to pay outer handleOps gas.');
+    if (eoa && strip(eoa) !== strip(relayer.address)) {
+      throw new Error('Unlocked relayer keystore address does not match the handleOps EOA.');
+    }
+    return { from: relayer.address, role: 'relayer' };
+  }
+  if (mode === 'owner') {
+    if (!owner) throw new Error('Unlock the owner keystore to pay outer handleOps gas.');
+    if (eoa && strip(eoa) !== strip(owner.address)) {
+      throw new Error('Unlocked keystore address does not match the handleOps EOA.');
+    }
+    return { from: owner.address, role: 'owner' };
+  }
+
+  if (eoa) {
+    if (relayer && strip(eoa) === strip(relayer.address)) return { from: relayer.address, role: 'relayer' };
+    if (owner && strip(eoa) === strip(owner.address)) return { from: owner.address, role: 'owner' };
+    if (!owner && !relayer) {
+      throw new Error(
+        isSessionOp
+          ? 'Unlock the relayer keystore (or owner keystore) to pay outer handleOps gas.'
+          : 'Unlock the owner keystore (or relayer keystore) to pay outer handleOps gas.',
+      );
+    }
+    throw new Error('Unlocked keystore address does not match the handleOps EOA.');
+  }
+
+  if (isSessionOp) {
+    if (relayer) return { from: relayer.address, role: 'relayer' };
+    if (owner) return { from: owner.address, role: 'owner' };
+    throw new Error('Unlock the relayer keystore (or owner keystore) to pay outer handleOps gas.');
+  }
+  if (owner) return { from: owner.address, role: 'owner' };
+  if (relayer) return { from: relayer.address, role: 'relayer' };
+  throw new Error('Unlock the owner keystore (or relayer keystore) to pay outer handleOps gas.');
 }
 
 export function kernelDomainSeparator(chainId, kernel, version) {
@@ -111,7 +194,8 @@ export async function signUserOp(draft, opts = {}) {
   const op = { ...draft, signature: '0x' };
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
-  const denied = policyCheck(op);
+  const pol = loadPolicy(opts.policyOpts);
+  const denied = policyCheck(op, pol);
   if (denied) throw new Error(denied);
   const owner = unlockedOwner();
   let session = unlockedSession();
@@ -129,7 +213,7 @@ export async function signUserOp(draft, opts = {}) {
   if (prefer === 'session' && sessionMiss) throw new Error('Session key cannot sign this UserOp: ' + sessionMiss);
   if (useSession) {
     const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
-    const held = reserveSpend(op, hash);
+    const held = reserveSpend(op, hash, pol);
     if (held) throw new Error(held);
     const sig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
     let packed = packSessionPluginSignature(session.address, sig);
@@ -157,7 +241,7 @@ export async function signUserOp(draft, opts = {}) {
       }
     }
     const signed = { ...op, signature: packed };
-    rememberSigned(signed, hash);
+    rememberSigned(signed, hash, { signer: 'session' });
     return { op: signed, signer: 'session', session: session.address, userOpHash: hash };
   }
   if (!owner) {
@@ -168,12 +252,12 @@ export async function signUserOp(draft, opts = {}) {
     );
   }
   const hash = await userOpHashOf({ ...op, signature: '0x' }, opts.chainId);
-  const held = reserveSpend(op, hash);
+  const held = reserveSpend(op, hash, pol);
   if (held) throw new Error(held);
   requireUnlockedOwner();
   const sig = withPasswordFile((pw) => castSign(keystorePath(), pw, hash, { personal: true }));
   const signed = { ...op, signature: packSudoSignature(sig) };
-  rememberSigned(signed, hash);
+  rememberSigned(signed, hash, { signer: 'owner' });
   return { op: signed, signer: 'owner', owner: owner.address, userOpHash: hash };
 }
 
@@ -212,14 +296,15 @@ export function signEnableMode({ op, chainId, kernel, session, nonce, validAfter
   return { enableData, digest, enableSig, va, vu, uohPlaceholder, vdata };
 }
 
-export async function attachEnableSignature(op, chainId, kernel, session, nonce, version) {
+export async function attachEnableSignature(op, chainId, kernel, session, nonce, version, opts = {}) {
   if (!version) throw new Error('Session enable needs the Kernel EIP-712 version.');
   const asEnable = { ...op, signature: '0x' + SIG_MODE_ENABLE };
-  const denied = policyCheck(asEnable);
+  const pol = loadPolicy(opts.policyOpts);
+  const denied = policyCheck(asEnable, pol);
   if (denied) throw new Error(denied);
   const pack = signEnableMode({ op, chainId, kernel, session, nonce, version });
   const hash = await userOpHashOf({ ...op, signature: '0x' }, chainId);
-  const held = reserveSpend(asEnable, hash);
+  const held = reserveSpend(asEnable, hash, pol);
   if (held) throw new Error(held);
   const sessionSig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
   let validatorSig = session.address.replace(/^0x/i, '').toLowerCase() + strip(sessionSig);
@@ -253,7 +338,7 @@ export async function attachEnableSignature(op, chainId, kernel, session, nonce,
     enableSig: pack.enableSig,
     validatorSig: '0x' + validatorSig,
   });
-  rememberSigned(op, hash);
+  rememberSigned(op, hash, { signer: 'enable' });
   return { op, userOpHash: hash, enableData: pack.enableData };
 }
 
@@ -285,25 +370,31 @@ export async function simulateHandleOps(op, from) {
   }
 }
 
-export async function submitUserOp(op, { live = false, dry_run, chain, eoa, exclusiveRpc = false } = {}) {
+export async function submitUserOp(
+  op,
+  { live = false, dry_run, chain, eoa, exclusiveRpc = false, gasPayer = 'auto', policyOpts } = {},
+) {
   const isLive = live === true && dry_run !== true;
-  const owner = unlockedOwner();
-  const from = eoa || (owner && owner.address);
-  if (!from) throw new Error('Pass eoa for dry_run, or unlock the owner keystore.');
-  if (isLive) {
-    if (!owner) throw new Error('Unlock the owner keystore. The owner EOA pays outer handleOps gas (even when a session key signed the UserOp).');
-    if (strip(from) !== strip(owner.address)) throw new Error('Unlocked keystore address does not match the handleOps EOA.');
-  }
   const empty = emptyOpFields(op);
   if (empty) throw new Error(empty);
   const rpcChainHex = await jrpc(getRpcUrl(), 'eth_chainId', [], 8000);
   const rpcChainId = Number(rpcChainHex);
   const claimed = await userOpHashOf({ ...op, signature: '0x' }, chain ?? rpcChainId);
-  const stored = heldSigned(claimed);
-  if (isLive && !stored) {
+  const storedMeta = heldSignedMeta(claimed);
+  if (isLive && !storedMeta) {
     throw new Error('This process has not signed that UserOp. sign_userop keeps the signature here. It is not returned to the chat.');
   }
-  if (stored) op = stored;
+  if (storedMeta) op = storedMeta.op;
+  const isSessionOp = storedMeta ? storedMeta.signer === 'session' : strip(op.signature).startsWith('00000001');
+  const payer = resolveGasPayer({
+    isLive,
+    isSessionOp,
+    eoa,
+    gasPayer,
+    owner: unlockedOwner(),
+    relayer: unlockedRelayer(),
+  });
+  const from = payer.from;
   if (isLive) {
     const g = liveSubmitGuards({
       exclusiveRpc,
@@ -323,41 +414,39 @@ export async function submitUserOp(op, { live = false, dry_run, chain, eoa, excl
   const hash = await userOpHashOf(op, chain);
   const releaseLive = isLive ? claimLiveSubmit() : null;
   try {
-  if (isLive) {
-    const pol = loadPolicy();
-    const p = policyCheck(op, pol);
-    if (p) throw new Error(p);
-    if (pol.require_dry_run_first && !sawDryRun(hash)) {
-      throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
+    if (isLive) {
+      const pol = loadPolicy(policyOpts);
+      const p = policyCheck(op, pol);
+      if (p) throw new Error(p);
+      if (pol.require_dry_run_first && !sawDryRun(hash)) {
+        throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
+      }
+      const held = reserveSpend(op, hash, pol, false);
+      if (held) throw new Error(held);
     }
-    const held = reserveSpend(op, hash, pol, false);
-    if (held) throw new Error(held);
-  }
-  const sim = await simulateHandleOps(op, from);
-  if (!isLive) {
-    if (sim.ok) markDryRun(hash);
-    return { dry_run: true, userOpHash: hash, simulation: sim.text };
-  }
-  if (!sim.ok) throw new Error('Live submit blocked: ' + sim.text);
-  const nonceAgain = word(await call(ENTRY_POINT, encodeGetNonce(op.sender)));
-  if (nonceAgain !== BigInt(op.nonce)) {
-    throw new Error(`Nonce changed after simulation (draft ${op.nonce}, chain ${nonceAgain}). Abort — rebuild and re-sign.`);
-  }
-  const cid2 = Number(await jrpc(getRpcUrl(), 'eth_chainId', [], 8000));
-  if (cid2 !== Number(chain)) throw new Error(`RPC chainId changed to ${cid2} before broadcast.`);
-  const [txNonce, block, gasHex] = await Promise.all([
-    jrpc(getRpcUrl(), 'eth_getTransactionCount', [from, 'pending']),
-    jrpc(getRpcUrl(), 'eth_getBlockByNumber', ['latest', false]),
-    jrpc(getRpcUrl(), 'eth_estimateGas', [{ from, to: ENTRY_POINT, data: encodeHandleOps(op, from) }]).catch((e) => {
-      const m = String((e && e.message) || '');
-      if (/revert|insufficient funds/i.test(m)) throw new Error('Live submit blocked: ' + m);
-      return '0x0';
-    }),
-  ]);
-  const fees = feesFromBlock(block);
-  requireUnlockedOwner();
-  const raw = withPasswordFile((pw) =>
-    castMktx(keystorePath(), pw, {
+    const sim = await simulateHandleOps(op, from);
+    if (!isLive) {
+      if (sim.ok) markDryRun(hash);
+      return { dry_run: true, userOpHash: hash, simulation: sim.text, gasPayer: payer.role, from };
+    }
+    if (!sim.ok) throw new Error('Live submit blocked: ' + sim.text);
+    const nonceAgain = word(await call(ENTRY_POINT, encodeGetNonce(op.sender)));
+    if (nonceAgain !== BigInt(op.nonce)) {
+      throw new Error(`Nonce changed after simulation (draft ${op.nonce}, chain ${nonceAgain}). Abort — rebuild and re-sign.`);
+    }
+    const cid2 = Number(await jrpc(getRpcUrl(), 'eth_chainId', [], 8000));
+    if (cid2 !== Number(chain)) throw new Error(`RPC chainId changed to ${cid2} before broadcast.`);
+    const [txNonce, block, gasHex] = await Promise.all([
+      jrpc(getRpcUrl(), 'eth_getTransactionCount', [from, 'pending']),
+      jrpc(getRpcUrl(), 'eth_getBlockByNumber', ['latest', false]),
+      jrpc(getRpcUrl(), 'eth_estimateGas', [{ from, to: ENTRY_POINT, data: encodeHandleOps(op, from) }]).catch((e) => {
+        const m = String((e && e.message) || '');
+        if (/revert|insufficient funds/i.test(m)) throw new Error('Live submit blocked: ' + m);
+        return '0x0';
+      }),
+    ]);
+    const fees = feesFromBlock(block);
+    const txArgs = {
       chainId: Number(chain),
       nonce: word(txNonce),
       maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
@@ -366,12 +455,19 @@ export async function submitUserOp(op, { live = false, dry_run, chain, eoa, excl
       to: ENTRY_POINT,
       value: 0n,
       data: encodeHandleOps(op, from),
-    }),
-  );
-  const booked = reserveSpend(op, hash, loadPolicy(), true);
-  if (booked) throw new Error('Live submit blocked: ' + booked);
-  const txHash = await jrpc(getRpcUrl(), 'eth_sendRawTransaction', [raw]);
-  return { live: true, userOpHash: hash, txHash, tx: keccak256(raw) };
+    };
+    let raw;
+    if (payer.role === 'relayer') {
+      requireUnlockedRelayer();
+      raw = withRelayerPasswordFile((pw) => castMktx(relayerKeystorePath(), pw, txArgs));
+    } else {
+      requireUnlockedOwner();
+      raw = withPasswordFile((pw) => castMktx(keystorePath(), pw, txArgs));
+    }
+    const booked = reserveSpend(op, hash, loadPolicy(policyOpts), true);
+    if (booked) throw new Error('Live submit blocked: ' + booked);
+    const txHash = await jrpc(getRpcUrl(), 'eth_sendRawTransaction', [raw]);
+    return { live: true, userOpHash: hash, txHash, tx: keccak256(raw), gasPayer: payer.role, from };
   } finally {
     if (releaseLive) releaseLive();
   }

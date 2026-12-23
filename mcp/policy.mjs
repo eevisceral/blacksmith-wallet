@@ -2,9 +2,12 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp, requiredPrefund } from '../onchain-ui/kernel.mjs';
+import { keccak256 } from './eth-crypto.mjs';
+import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import { decodeCallData } from './tools-decode.mjs';
 
 const drySeen = new Set();
+const POLICY_SIG_DOMAIN = 'blacksmith-policy-v1\n';
 
 export function blacksmithHome() {
   return process.env.BLACKSMITH_HOME || join(homedir(), '.blacksmith');
@@ -14,9 +17,124 @@ export function policyPath() {
   return process.env.BLACKSMITH_POLICY || join(blacksmithHome(), 'policy.json');
 }
 
-export function loadPolicy() {
-  const p = policyPath();
+export function policySigPath(p = policyPath()) {
+  return p + '.sig';
+}
+
+export function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map((v) => canonicalJson(v)).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  const entries = [];
+  for (const k of keys) {
+    if (value[k] === undefined) continue;
+    entries.push(JSON.stringify(k) + ':' + canonicalJson(value[k]));
+  }
+  return '{' + entries.join(',') + '}';
+}
+
+export function policyCanonicalHash(obj) {
+  return keccak256(Buffer.from(POLICY_SIG_DOMAIN + canonicalJson(obj), 'utf8'));
+}
+
+export function resolvePolicyOwner(explicitOwner) {
+  const direct = String(explicitOwner || process.env.BLACKSMITH_POLICY_OWNER || '').trim();
+  if (direct) {
+    if (!isAddress(direct)) throw new Error('policy: invalid BLACKSMITH_POLICY_OWNER address.');
+    return direct.toLowerCase();
+  }
+  const ksPath = process.env.BLACKSMITH_KEYSTORE || join(blacksmithHome(), 'keystore.json');
+  if (existsSync(ksPath)) {
+    try {
+      const addr = '0x' + String(JSON.parse(readFileSync(ksPath, 'utf8')).address || '').replace(/^0x/i, '');
+      if (isAddress(addr)) return addr.toLowerCase();
+    } catch {
+    }
+  }
+  return '';
+}
+
+export function signPolicyFile({
+  policyFile = policyPath(),
+  sigFile = policySigPath(policyFile),
+  keystoreFile = process.env.BLACKSMITH_KEYSTORE || join(blacksmithHome(), 'keystore.json'),
+  passwordFile,
+} = {}) {
+  if (!existsSync(policyFile)) throw new Error(`policy: ${policyFile} does not exist.`);
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(policyFile, 'utf8'));
+  } catch {
+    throw new Error('policy.json is not valid JSON.');
+  }
+  const hash = policyCanonicalHash(parsed);
+  const signer = castKeyAddress(keystoreFile, passwordFile).toLowerCase();
+  const signature = castSign(keystoreFile, passwordFile, hash, { personal: true });
+  const doc = {
+    version: 1,
+    signer,
+    hash,
+    signature,
+  };
+  mkdirSync(dirname(sigFile), { recursive: true });
+  writeFileSync(sigFile, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
+  chmodSync(sigFile, 0o600);
+  return { sigPath: sigFile, signer, hash };
+}
+
+export function verifyPolicySignature(parsed, { policyFile = policyPath(), sigFile = policySigPath(policyFile), expectedOwner } = {}) {
+  const owner = resolvePolicyOwner(expectedOwner);
+  if (!owner) {
+    throw new Error('policy: signature verification requires an owner address (owner keystore or BLACKSMITH_POLICY_OWNER).');
+  }
+  if (!existsSync(sigFile)) {
+    throw new Error(`policy: missing ${sigFile}. Sign policy.json with the owner keystore (node mcp/keystore-cli.mjs sign-policy).`);
+  }
+  let raw;
+  try {
+    raw = readFileSync(sigFile, 'utf8').trim();
+  } catch {
+    throw new Error(`policy: unable to read ${sigFile}.`);
+  }
+  let signature = '';
+  let declaredHash = '';
+  let declaredSigner = '';
+  if (raw.startsWith('{')) {
+    let doc;
+    try {
+      doc = JSON.parse(raw);
+    } catch {
+      throw new Error('policy: policy.json.sig is not valid JSON.');
+    }
+    signature = String(doc.signature || '').trim();
+    declaredHash = String(doc.hash || '').trim().toLowerCase();
+    declaredSigner = String(doc.signer || '').trim().toLowerCase();
+  } else {
+    signature = raw;
+  }
+  if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) {
+    throw new Error('policy: policy.json.sig does not contain a valid 65-byte ECDSA signature.');
+  }
+  const hash = policyCanonicalHash(parsed).toLowerCase();
+  if (declaredHash && declaredHash !== hash) {
+    throw new Error('policy: policy.json hash mismatch against policy.json.sig — policy.json was modified after signing.');
+  }
+  if (declaredSigner && declaredSigner !== owner) {
+    throw new Error(`policy: policy.json.sig signer ${declaredSigner} does not match expected owner ${owner}.`);
+  }
+  if (!castVerify(owner, hash, signature, { personal: true })) {
+    throw new Error('policy: policy.json.sig signature verification failed — policy.json may have been tampered with.');
+  }
+  return { signer: owner, hash, sigPath: sigFile };
+}
+
+export function loadPolicy(opts = {}) {
+  const p = opts.policyFile || policyPath();
+  const requireSigned = opts.requireSignedPolicy === true || process.env.BLACKSMITH_REQUIRE_SIGNED_POLICY === '1';
   if (!existsSync(p)) {
+    if (requireSigned) {
+      throw new Error('policy: no policy.json. Create and sign policy.json with the owner key before running signerd.');
+    }
     return {
       max_native_wei: null,
       max_erc20: {},
@@ -24,6 +142,8 @@ export function loadPolicy() {
       require_dry_run_first: true,
       allow_arbitrary_calls: false,
       allow_unrestricted_session: false,
+      require_signed_policy: false,
+      signed: false,
       path: p,
       missing: true,
     };
@@ -33,6 +153,16 @@ export function loadPolicy() {
     j = JSON.parse(readFileSync(p, 'utf8'));
   } catch {
     throw new Error('policy.json is not valid JSON.');
+  }
+  const sigFile = opts.sigFile || policySigPath(p);
+  const mustVerify = requireSigned || j.require_signed_policy === true || existsSync(sigFile);
+  let verified = null;
+  if (mustVerify) {
+    verified = verifyPolicySignature(j, {
+      policyFile: p,
+      sigFile,
+      expectedOwner: opts.expectedOwner,
+    });
   }
   const allow = Array.isArray(j.allow_recipients) ? j.allow_recipients.map((a) => String(a).toLowerCase()).filter(isAddress) : [];
   const maxErc = {};
@@ -48,9 +178,49 @@ export function loadPolicy() {
     require_dry_run_first: j.require_dry_run_first !== false,
     allow_arbitrary_calls: j.allow_arbitrary_calls === true,
     allow_unrestricted_session: j.allow_unrestricted_session === true,
+    require_signed_policy: j.require_signed_policy === true,
+    signed: !!verified,
+    policySigner: verified ? verified.signer : '',
+    policyHash: verified ? verified.hash : policyCanonicalHash(j),
     path: p,
     missing: false,
   };
+}
+
+export function policyStatus(opts = {}) {
+  const p = opts.policyFile || policyPath();
+  const sigFile = opts.sigFile || policySigPath(p);
+  const requireSignedPolicy = opts.requireSignedPolicy === true || process.env.BLACKSMITH_REQUIRE_SIGNED_POLICY === '1';
+  const missing = !existsSync(p);
+  const sigPresent = existsSync(sigFile);
+  try {
+    const pol = loadPolicy({ ...opts, policyFile: p, sigFile });
+    return {
+      path: p,
+      sigPath: sigFile,
+      missing: pol.missing,
+      sigPresent,
+      requireSignedPolicy: requireSignedPolicy || pol.require_signed_policy,
+      valid: !pol.missing,
+      signed: pol.signed,
+      signer: pol.policySigner || '',
+      hash: pol.policyHash || '',
+      error: '',
+    };
+  } catch (e) {
+    return {
+      path: p,
+      sigPath: sigFile,
+      missing,
+      sigPresent,
+      requireSignedPolicy,
+      valid: false,
+      signed: false,
+      signer: '',
+      hash: '',
+      error: (e && e.message) || String(e),
+    };
+  }
 }
 
 function dryPath() {

@@ -1,0 +1,574 @@
+#!/usr/bin/env node
+import { timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  CHAINS,
+  ENTRY_POINT,
+  PLACEHOLDER_ECDSA,
+  SESSION_KEY_VALIDATOR,
+  encodeExecute,
+  encodeExecuteBatch,
+  encodeGetNonce,
+  isAddress,
+  kernelEip712Version,
+  kernelEnableModes,
+  packSudoSignature,
+} from '../../onchain-ui/kernel.mjs';
+import { call, chooseRpc, getRpcAlts, getRpcUrl, jrpc, rpcHasDeepLogs, setRpcUrl } from '../../onchain-ui/rpc.mjs';
+import { readAccount } from '../../onchain-ui/account.mjs';
+import { feesFromBlock, opGas } from '../../onchain-ui/gas.mjs';
+import { is7702 } from '../../onchain-ui/dest.mjs';
+import { alchKey, alchRpc } from '../../onchain-ui/alchemy.mjs';
+import { word } from '../../onchain-ui/util.mjs';
+import {
+  keystoreLock,
+  keystoreStatus,
+  keystoreUnlock,
+  relayerLock,
+  relayerStatus,
+  relayerUnlock,
+} from '../keystore.mjs';
+import {
+  sessionCreate,
+  sessionLock,
+  sessionRevokeLocal,
+  sessionStatus,
+  sessionUnlock,
+  unlockedSession,
+} from '../session.mjs';
+import {
+  attachEnableSignature,
+  opJson as signedOpJson,
+  signUserOp,
+  submitUserOp,
+} from '../aa-sign.mjs';
+import { blacksmithHome, policyStatus } from '../policy.mjs';
+
+const MAX_LINE_BYTES = 1024 * 1024;
+const DAEMON_VERSION = '0.1.0';
+const SECRET_KEYS = ['passphrase', 'password', 'private_key', 'mnemonic', 'seed', 'secret', 'keystore_pass'];
+
+function rejectSecrets(params) {
+  if (!params || typeof params !== 'object') return;
+  for (const k of SECRET_KEYS) {
+    if (params[k] !== undefined) {
+      throw new Error('Do not pass secrets over signerd IPC. Use mode-0600 passphrase files or OS keychain.');
+    }
+  }
+}
+
+function normChain(v) {
+  const s = String(v ?? '').trim().toLowerCase();
+  if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
+  if (s === '8453' || s === 'base') return 8453;
+  throw new Error('chain must be 1 (Ethereum) or 8453 (Base).');
+}
+
+function needAddress(v, label) {
+  const a = String(v || '').trim();
+  if (!isAddress(a)) throw new Error(`Enter a valid ${label} address (0x + 40 hex).`);
+  return a;
+}
+
+function needHex(v, label) {
+  const s = String(v || '0x').trim();
+  if (!/^0x([0-9a-fA-F]{2})*$/.test(s)) throw new Error(`${label} must be 0x-hex.`);
+  return s;
+}
+
+function numField(v, label) {
+  if (v == null || v === '') return 0n;
+  if (typeof v === 'number' && !Number.isSafeInteger(v)) {
+    throw new Error(`${label} is not an exact integer. Pass a hex string.`);
+  }
+  try {
+    return BigInt(v);
+  } catch {
+    throw new Error(`${label} must be a number or hex string.`);
+  }
+}
+
+function normOp(raw) {
+  let op = raw;
+  if (typeof raw === 'string') {
+    try {
+      op = JSON.parse(raw);
+    } catch {
+      throw new Error('userOp string must be JSON.');
+    }
+  }
+  if (!op || typeof op !== 'object' || Array.isArray(op)) throw new Error('userOp must be an object.');
+  return {
+    sender: needAddress(op.sender, 'sender'),
+    nonce: numField(op.nonce, 'nonce'),
+    initCode: needHex(op.initCode || '0x', 'initCode'),
+    callData: needHex(op.callData, 'callData'),
+    callGasLimit: numField(op.callGasLimit, 'callGasLimit'),
+    verificationGasLimit: numField(op.verificationGasLimit, 'verificationGasLimit'),
+    preVerificationGas: numField(op.preVerificationGas, 'preVerificationGas'),
+    maxFeePerGas: numField(op.maxFeePerGas, 'maxFeePerGas'),
+    maxPriorityFeePerGas: numField(op.maxPriorityFeePerGas, 'maxPriorityFeePerGas'),
+    paymasterAndData: needHex(op.paymasterAndData || '0x', 'paymasterAndData'),
+    signature: needHex(op.signature || '0x', 'signature'),
+  };
+}
+
+function loadToken(tokenFile) {
+  const f = String(tokenFile || process.env.BLACKSMITH_SIGNERD_TOKEN_FILE || '').trim();
+  if (!f) return '';
+  if (!existsSync(f)) throw new Error(`BLACKSMITH_SIGNERD_TOKEN_FILE does not exist: ${f}`);
+  if ((statSync(f).mode & 0o077) !== 0) {
+    throw new Error('BLACKSMITH_SIGNERD_TOKEN_FILE must be mode 0600.');
+  }
+  return readFileSync(f, 'utf8').replace(/\n$/, '');
+}
+
+function tokenMatches(expected, got) {
+  const a = Buffer.from(String(expected || ''), 'utf8');
+  const b = Buffer.from(String(got || ''), 'utf8');
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(a, b);
+}
+
+function makeChainRunner() {
+  const sessions = new Map();
+  return async function withChain(chain, params, fn) {
+    const pasted = typeof (params && params.rpc) === 'string' && params.rpc.trim() ? params.rpc.trim() : '';
+    const via = pasted || alchRpc(alchKey((params && params.alchemy) || process.env.ALCHEMY_API_KEY || ''), chain);
+    const key = chain + '|' + via;
+    let s = sessions.get(key);
+    if (!s) {
+      try {
+        await chooseRpc(chain, via || undefined, CHAINS[chain].rpcs);
+      } catch (e) {
+        if (via) {
+          throw new Error(
+            `Custom RPC failed (${e.message || e}). It is the only URL tried — paste another or unset it; there is no public fall-through.`,
+          );
+        }
+        throw e;
+      }
+      s = { url: getRpcUrl(), alts: getRpcAlts(), deep: rpcHasDeepLogs(), custom: !!via };
+      sessions.set(key, s);
+    } else {
+      setRpcUrl(s.url, s.alts);
+    }
+    try {
+      return await fn(s);
+    } catch (e) {
+      sessions.delete(key);
+      throw e;
+    }
+  };
+}
+
+export async function startSignerd(opts = {}) {
+  const socketPath =
+    opts.socketPath ||
+    String(process.env.BLACKSMITH_SIGNERD_SOCK || '').trim() ||
+    join(blacksmithHome(), 'signerd.sock');
+  const requireSignedPolicy =
+    opts.requireSignedPolicy !== undefined
+      ? Boolean(opts.requireSignedPolicy)
+      : process.env.BLACKSMITH_SIGNERD_ALLOW_UNSIGNED_POLICY !== '1';
+  const expectedOwner = opts.expectedOwner || process.env.BLACKSMITH_POLICY_OWNER || '';
+  const policyOpts = {
+    requireSignedPolicy,
+    ...(expectedOwner ? { expectedOwner } : {}),
+  };
+  const sockMode = opts.sockMode != null ? Number(opts.sockMode) : Number.parseInt(process.env.BLACKSMITH_SIGNERD_SOCK_MODE || '600', 8);
+  if (sockMode !== 0o600 && sockMode !== 0o660) {
+    throw new Error('signerd socket mode must be 0600 or 0660.');
+  }
+  const authToken = opts.authToken !== undefined ? String(opts.authToken) : loadToken(opts.tokenFile);
+  const allowedUids = Array.isArray(opts.allowedUids)
+    ? opts.allowedUids.map(Number)
+    : process.env.BLACKSMITH_SIGNERD_ALLOWED_UIDS
+      ? process.env.BLACKSMITH_SIGNERD_ALLOWED_UIDS.split(',').map((s) => Number(s.trim())).filter(Number.isFinite)
+      : null;
+  const peerCredCheck = typeof opts.peerCredCheck === 'function' ? opts.peerCredCheck : null;
+
+  mkdirSync(dirname(socketPath), { recursive: true });
+  if (dirname(socketPath) === blacksmithHome()) {
+    try {
+      chmodSync(dirname(socketPath), 0o700);
+    } catch {
+    }
+  }
+  if (existsSync(socketPath)) {
+    const st = statSync(socketPath);
+    if (!st.isSocket()) throw new Error(`Refusing to overwrite non-socket file at ${socketPath}.`);
+    unlinkSync(socketPath);
+  }
+
+  const withChain = makeChainRunner();
+  let serialQ = Promise.resolve();
+  const serialize = (fn) => {
+    const run = serialQ.catch(() => {}).then(fn);
+    serialQ = run.catch(() => {});
+    return run;
+  };
+
+  async function dispatch(method, params) {
+    rejectSecrets(params);
+    switch (method) {
+      case 'ping':
+        return {
+          ok: true,
+          pid: process.pid,
+          uid: typeof process.getuid === 'function' ? process.getuid() : null,
+          requireSignedPolicy,
+          version: DAEMON_VERSION,
+        };
+
+      case 'policy.status':
+        return policyStatus(policyOpts);
+
+      case 'keystore.status':
+        return {
+          owner: keystoreStatus(),
+          relayer: relayerStatus(),
+          policy: policyStatus(policyOpts),
+        };
+
+      case 'keystore.unlock':
+        return serialize(async () => {
+          const role = String((params && params.role) || 'owner').toLowerCase();
+          if (role === 'relayer') {
+            const address = relayerUnlock();
+            return { role: 'relayer', address };
+          }
+          if (role !== 'owner') throw new Error('keystore role must be owner or relayer.');
+          const address = keystoreUnlock();
+          try {
+            sessionUnlock();
+          } catch {
+          }
+          return { role: 'owner', address };
+        });
+
+      case 'keystore.lock':
+        return serialize(async () => {
+          const role = String((params && params.role) || 'all').toLowerCase();
+          if (role === 'relayer') {
+            relayerLock();
+            return { role: 'relayer', locked: true };
+          }
+          if (role === 'owner') {
+            keystoreLock();
+            sessionLock();
+            return { role: 'owner', locked: true };
+          }
+          keystoreLock();
+          relayerLock();
+          sessionLock();
+          return { role: 'all', locked: true };
+        });
+
+      case 'session.status':
+        return sessionStatus();
+
+      case 'session.create':
+        return serialize(async () =>
+          sessionCreate({
+            targets: params && params.targets,
+            selectors: params && params.selectors,
+            valueLimit: params && params.value_limit,
+            validUntil: params && params.valid_until,
+            unrestricted: params && params.unrestricted,
+            policyOpts,
+          }),
+        );
+
+      case 'session.unlock':
+        return serialize(async () => ({
+          address: sessionUnlock(params && params.session),
+        }));
+
+      case 'session.lock':
+        return serialize(async () => {
+          sessionLock();
+          return { locked: true };
+        });
+
+      case 'session.revoke':
+        return serialize(async () => {
+          const sk = needAddress(params && params.session, 'session');
+          sessionRevokeLocal(sk);
+          return { revoked: sk };
+        });
+
+      case 'session.enable':
+        return serialize(async () => {
+          const chain = normChain(params && params.chain);
+          return withChain(chain, params, async () => {
+            const eoa = needAddress(params && params.eoa, 'owner EOA');
+            const r = await readAccount(eoa);
+            if (!r.picked.deployed) throw new Error('Kernel must be live before enabling a session key.');
+            const modes = kernelEnableModes(r.impl);
+            const version = kernelEip712Version(r.impl);
+            if (!modes.length || !version) {
+              throw new Error('This Kernel implementation cannot enable a session key. Owner sudo can still send.');
+            }
+            sessionUnlock(params && params.session);
+            const session = unlockedSession();
+            const nonceRaw = String(
+              await call(SESSION_KEY_VALIDATOR, '0x7ecebe00' + String(r.picked.aa).replace(/^0x/i, '').toLowerCase().padStart(64, '0')),
+            ).replace(/^0x/i, '');
+            const lastNonce = BigInt('0x' + nonceRaw.padStart(128, '0').slice(0, 64));
+            const sessNonce = lastNonce + 1n;
+            const fees = feesFromBlock(await jrpc(getRpcUrl(), 'eth_getBlockByNumber', ['latest', false]));
+            const gas = { ...opGas(1), verificationGasLimit: 1000000n };
+            const nonceHex = await call(ENTRY_POINT, encodeGetNonce(r.picked.aa));
+            const epNonce = word(nonceHex);
+            const base = {
+              sender: r.picked.aa,
+              initCode: '0x',
+              ...gas,
+              ...fees,
+              paymasterAndData: '0x',
+              signature: packSudoSignature(PLACEHOLDER_ECDSA),
+            };
+            const parts = [
+              `${modes.length === 1 ? 'One enable UserOp is' : 'Enable UserOps are'} signed and held in signerd. Submit them in this order. The signatures are not in this reply.`,
+              modes.length > 1
+                ? 'Submit the execute hash and wait until it is in a block. The executeBatch hash uses the next session nonce, so a dry-run before that reverts with invalid nonce.'
+                : '',
+              `Domain version ${version}.`,
+              'Each enable call is the bare selector, so the target can revert it and the UserOperationEvent can show success false. The session is installed during validation either way.',
+              '',
+            ];
+            const touches = [];
+            for (const target of session.targets) {
+              for (const sig of session.selectors) {
+                const hex = String(sig).replace(/^0x/i, '').toLowerCase();
+                touches.push({ to: target, data: '0x' + hex });
+              }
+            }
+            if (!touches.length) {
+              throw new Error('Enable needs a target and a 4-byte selector. That call is the UserOp the enable runs.');
+            }
+            let delegatedTarget = false;
+            for (const touch of touches) {
+              const code = await jrpc(getRpcUrl(), 'eth_getCode', [touch.to, 'latest']);
+              if (is7702(code)) delegatedTarget = true;
+            }
+            if (delegatedTarget) {
+              parts.push('A permission target delegates to another contract. The enable call runs that code, the same as a later session call.', '');
+            }
+            const ops = [];
+            let n = 0;
+            for (const mode of modes) {
+              const legs = mode === 'execute' ? touches.slice(0, 1) : touches;
+              const op = {
+                ...base,
+                nonce: epNonce + BigInt(n),
+                callData:
+                  mode === 'execute'
+                    ? encodeExecute(legs[0].to, 0n, legs[0].data)
+                    : encodeExecuteBatch(legs.map((leg) => ({ to: leg.to, value: 0n, data: leg.data }))),
+              };
+              const signed = await attachEnableSignature(op, chain, r.picked.aa, session, sessNonce + BigInt(n), version, { policyOpts });
+              const opText = signedOpJson(signed.op);
+              parts.push(mode, opText, `userOpHash ${signed.userOpHash}`, '');
+              ops.push({ mode, opJson: opText, userOpHash: signed.userOpHash });
+              n += 1;
+            }
+            return { text: parts.join('\n'), ops };
+          });
+        });
+
+      case 'userop.sign':
+        return serialize(async () => {
+          const op = normOp(params && params.userOp);
+          const chain = normChain(params && params.chain);
+          return withChain(chain, params, async () => {
+            const signed = await signUserOp(op, {
+              signer: params && params.signer,
+              chainId: chain,
+              policyOpts,
+            });
+            return {
+              signer: signed.signer,
+              session: signed.session || '',
+              owner: signed.owner || '',
+              userOpHash: signed.userOpHash,
+              opJson: signedOpJson(signed.op),
+            };
+          });
+        });
+
+      case 'userop.submit':
+        return serialize(async () => {
+          const op = normOp(params && params.userOp);
+          const chain = normChain(params && params.chain);
+          return withChain(chain, params, async (s) => {
+            return submitUserOp(op, {
+              live: params && params.live === true,
+              dry_run: params && params.dry_run,
+              chain,
+              eoa: params && params.eoa,
+              gasPayer: params && params.gasPayer,
+              exclusiveRpc: s.custom,
+              policyOpts,
+            });
+          });
+        });
+
+      default: {
+        const err = new Error(`Method not found: ${method}`);
+        err.code = -32601;
+        throw err;
+      }
+    }
+  }
+
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+
+    if (peerCredCheck) {
+      let cred;
+      try {
+        cred = peerCredCheck(socket);
+      } catch (e) {
+        socket.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: (e && e.message) || 'Peer credential check failed.' } }) + '\n');
+        return;
+      }
+      if (cred === false || (allowedUids && cred && typeof cred.uid === 'number' && !allowedUids.includes(cred.uid))) {
+        socket.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized peer UID.' } }) + '\n');
+        return;
+      }
+    } else if (allowedUids && typeof process.getuid === 'function' && sockMode === 0o600 && !allowedUids.includes(process.getuid())) {
+      socket.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized peer UID.' } }) + '\n');
+      return;
+    }
+
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      buf += chunk;
+      if (buf.length > MAX_LINE_BYTES) {
+        socket.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Frame exceeds max size.' } }) + '\n');
+        socket.destroy();
+        return;
+      }
+      for (;;) {
+        const nl = buf.indexOf('\n');
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          socket.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
+          continue;
+        }
+        const id = msg && msg.id !== undefined ? msg.id : null;
+        if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') {
+          socket.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } }) + '\n');
+          continue;
+        }
+        if (authToken && !tokenMatches(authToken, msg.auth)) {
+          socket.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32001, message: 'Unauthorized signerd client token.' } }) + '\n');
+          continue;
+        }
+        dispatch(msg.method, msg.params || {})
+          .then((result) => {
+            if (!socket.destroyed) socket.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+          })
+          .catch((e) => {
+            const code = e && typeof e.code === 'number' ? e.code : -32000;
+            if (!socket.destroyed) {
+              socket.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message: (e && e.message) || 'signerd error' } }) + '\n');
+            }
+          });
+      }
+    });
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(socketPath, () => {
+      server.removeListener('error', rejectListen);
+      resolveListen();
+    });
+  });
+  chmodSync(socketPath, sockMode);
+
+  let closed = false;
+  const close = () =>
+    new Promise((resolveClose) => {
+      if (closed) {
+        resolveClose();
+        return;
+      }
+      closed = true;
+      keystoreLock();
+      relayerLock();
+      sessionLock();
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {
+        }
+      }
+      server.close(() => {
+        try {
+          if (existsSync(socketPath)) unlinkSync(socketPath);
+        } catch {
+        }
+        resolveClose();
+      });
+    });
+
+  return { socketPath, sockMode, requireSignedPolicy, server, close };
+}
+
+function parseCliArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--socket' && argv[i + 1]) opts.socketPath = argv[++i];
+    else if (arg === '--owner' && argv[i + 1]) opts.expectedOwner = argv[++i];
+    else if (arg === '--token-file' && argv[i + 1]) opts.tokenFile = argv[++i];
+    else if (arg === '--sock-mode' && argv[i + 1]) opts.sockMode = Number.parseInt(argv[++i], 8);
+    else if (arg === '--allow-uid' && argv[i + 1]) {
+      opts.allowedUids = opts.allowedUids || [];
+      opts.allowedUids.push(Number(argv[++i]));
+    } else if (arg === '--allow-unsigned-policy') opts.requireSignedPolicy = false;
+  }
+  return opts;
+}
+
+const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
+if (isMain) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  startSignerd(opts)
+    .then((daemon) => {
+      process.stderr.write(
+        JSON.stringify({
+          event: 'signerd_listening',
+          socket: daemon.socketPath,
+          mode: '0' + daemon.sockMode.toString(8),
+          requireSignedPolicy: daemon.requireSignedPolicy,
+          pid: process.pid,
+        }) + '\n',
+      );
+      const stop = () => {
+        daemon.close().finally(() => process.exit(0));
+      };
+      process.on('SIGINT', stop);
+      process.on('SIGTERM', stop);
+    })
+    .catch((e) => {
+      process.stderr.write(`signerd failed to start: ${(e && e.message) || e}\n`);
+      process.exit(1);
+    });
+}

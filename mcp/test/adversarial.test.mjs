@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createServer as createHttpServer } from 'node:http';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -16,7 +17,10 @@ import {
   encodeWithdrawTo,
 } from '../../onchain-ui/kernel.mjs';
 import { keccak256 } from '../eth-crypto.mjs';
-import { loadPolicy, policyCheck, reserveSpend, sawDryRun } from '../policy.mjs';
+import { loadPolicy, policyCheck, reserveSpend, sawDryRun, signPolicyFile } from '../policy.mjs';
+import { writeKeystore, withPasswordFile } from '../keystore.mjs';
+import { startSignerd } from '../daemon/signerd.mjs';
+import { signerdCall } from '../daemon/client.mjs';
 import { encodeBatchProof, encodePermissionProof, permissionLeaf } from '../session-merkle.mjs';
 import { decodeCallData } from '../tools-decode.mjs';
 
@@ -315,29 +319,56 @@ test('ABI: nested execute/executeBatch and batch accounting edge cases', () => {
 });
 
 // ============================================================================
-// 2. SAME-UID POLICY / SPEND / DRY-RUN FILE TAMPER SURFACE (PRE-DAEMON BASELINE)
+// 2. SAME-UID POLICY / SPEND / DRY-RUN TAMPER RESISTANCE (PHASE 1A)
 // ============================================================================
 
-test('Same-UID tamper baseline: overwriting policy.json raises caps and adds attacker (Phase 1A flip target)', (t) => {
-  withTempHome(t);
+const OWNER_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
+
+test('Phase 1A tamper defense: overwriting signed policy.json or removing policy.json.sig is rejected', (t) => {
+  const dir = withTempHome(t);
+  const ksPath = join(dir, 'keystore.json');
+  const passFile = join(dir, 'passphrase');
+  const prevKs = process.env.BLACKSMITH_KEYSTORE;
+  const prevPass = process.env.BLACKSMITH_KEYSTORE_PASS_FILE;
+  process.env.BLACKSMITH_KEYSTORE = ksPath;
+  process.env.BLACKSMITH_KEYSTORE_PASS_FILE = passFile;
+  writeFileSync(passFile, 'adv-pass\n', { mode: 0o600 });
+  chmodSync(passFile, 0o600);
+  t.after(() => {
+    if (prevKs === undefined) delete process.env.BLACKSMITH_KEYSTORE;
+    else process.env.BLACKSMITH_KEYSTORE = prevKs;
+    if (prevPass === undefined) delete process.env.BLACKSMITH_KEYSTORE_PASS_FILE;
+    else process.env.BLACKSMITH_KEYSTORE_PASS_FILE = prevPass;
+  });
+
+  writeKeystore(OWNER_KEY, 'adv-pass', ksPath);
   writeFileSync(
     process.env.BLACKSMITH_POLICY,
     JSON.stringify({ max_native_wei: '100', allow_recipients: [DEST] }),
     { mode: 0o600 },
   );
-  const attackOp = { sender: AA, callData: encodeExecute(ATTACKER, 50_000n, '0x') };
-  assert.match(policyCheck(attackOp, loadPolicy()), /allowlist/);
+  withPasswordFile((pw) => signPolicyFile({ keystoreFile: ksPath, passwordFile: pw }));
 
-  // Same-UID agent modifies policy.json directly; no owner signature or daemon boundary rejects it.
+  const attackOp = { sender: AA, callData: encodeExecute(ATTACKER, 50_000n, '0x') };
+  const loaded = loadPolicy({ requireSignedPolicy: true });
+  assert.equal(loaded.signed, true);
+  assert.match(policyCheck(attackOp, loaded), /allowlist/);
+
+  // Same-UID attacker overwrites policy.json to raise caps and add ATTACKER.
   writeFileSync(
     process.env.BLACKSMITH_POLICY,
     JSON.stringify({ max_native_wei: '1000000', allow_recipients: [DEST, ATTACKER] }),
     { mode: 0o600 },
   );
-  assert.equal(policyCheck(attackOp, loadPolicy()), '', 'baseline: tampered policy.json is trusted immediately');
+  assert.throws(() => loadPolicy({ requireSignedPolicy: true }), /hash mismatch|signature verification failed/);
+  assert.throws(() => loadPolicy(), /hash mismatch|signature verification failed/, 'presence of policy.json.sig auto-enforces verification');
+
+  // Deleting policy.json.sig under requireSignedPolicy is also rejected.
+  unlinkSync(process.env.BLACKSMITH_POLICY + '.sig');
+  assert.throws(() => loadPolicy({ requireSignedPolicy: true }), /missing.*policy\.json\.sig/);
 });
 
-test('Same-UID tamper baseline: deleting spend.json resets lifetime spend cap (Phase 1A flip target)', (t) => {
+test('Same-UID tamper baseline: deleting spend.json in-process resets lifetime spend cap (isolated when using signerd)', (t) => {
   const dir = withTempHome(t);
   const pol = basePolicy({ max_native_wei: 1000n });
   const op = { sender: AA, callData: encodeExecute(DEST, 1000n, '0x') };
@@ -347,24 +378,94 @@ test('Same-UID tamper baseline: deleting spend.json resets lifetime spend cap (P
   assert.equal(reserveSpend(op, h1, pol, true), '');
   assert.match(reserveSpend(op, h2, pol, true), /lifetime native/);
 
-  // Same-UID agent deletes spend.json; next commit bypasses the lifetime cap.
+  // Without daemon OS-user isolation, deleting spend.json resets disk state.
   unlinkSync(join(dir, 'spend.json'));
-  assert.equal(reserveSpend(op, h2, pol, true), '', 'baseline: deleting spend.json resets lifetime cap');
+  assert.equal(reserveSpend(op, h2, pol, true), '');
 });
 
-test('Same-UID tamper baseline: forging dry-runs.json satisfies sawDryRun (Phase 1A flip target)', (t) => {
+test('Same-UID tamper baseline: forging dry-runs.json in-process satisfies sawDryRun (isolated when using signerd)', (t) => {
   const dir = withTempHome(t);
   const fakeHash = '0x' + 'be'.repeat(32);
   assert.equal(sawDryRun(fakeHash), false);
 
   writeFileSync(join(dir, 'dry-runs.json'), JSON.stringify({ [fakeHash]: Date.now() }), { mode: 0o600 });
   chmodSync(join(dir, 'dry-runs.json'), 0o600);
-  assert.equal(sawDryRun(fakeHash), true, 'baseline: forged dry-runs.json entry is accepted');
+  assert.equal(sawDryRun(fakeHash), true);
 });
 
 // ============================================================================
-// 3. CONCURRENT SPEND-CAP RACE CONDITIONS (spend.json + heldBy)
+// 3. CONCURRENT SPEND-CAP SERIALIZATION (PHASE 1A signerd + IN-PROCESS BASELINE)
 // ============================================================================
+
+test('Phase 1A concurrency defense: signerd serializes concurrent sign requests against 100% cap', async (t) => {
+  const dir = withTempHome(t);
+  const ksPath = join(dir, 'keystore.json');
+  const passFile = join(dir, 'passphrase');
+  const sockPath = join(dir, 'signerd.sock');
+  const prevKs = process.env.BLACKSMITH_KEYSTORE;
+  const prevPass = process.env.BLACKSMITH_KEYSTORE_PASS_FILE;
+  process.env.BLACKSMITH_KEYSTORE = ksPath;
+  process.env.BLACKSMITH_KEYSTORE_PASS_FILE = passFile;
+  writeFileSync(passFile, 'conc-pass\n', { mode: 0o600 });
+  chmodSync(passFile, 0o600);
+  writeKeystore(OWNER_KEY, 'conc-pass', ksPath);
+  writeFileSync(
+    process.env.BLACKSMITH_POLICY,
+    JSON.stringify({ max_native_wei: '1000', allow_recipients: [DEST] }),
+    { mode: 0o600 },
+  );
+  withPasswordFile((pw) => signPolicyFile({ keystoreFile: ksPath, passwordFile: pw }));
+
+  const rpcSrv = createHttpServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const m = JSON.parse(body);
+      const result = m.method === 'eth_chainId' ? '0x1' : '0x0';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }));
+    });
+  });
+  await new Promise((r) => rpcSrv.listen(0, '127.0.0.1', r));
+  const rpcUrl = `http://127.0.0.1:${rpcSrv.address().port}`;
+
+  const daemon = await startSignerd({ socketPath: sockPath, requireSignedPolicy: true });
+  t.after(async () => {
+    await daemon.close();
+    rpcSrv.close();
+    if (prevKs === undefined) delete process.env.BLACKSMITH_KEYSTORE;
+    else process.env.BLACKSMITH_KEYSTORE = prevKs;
+    if (prevPass === undefined) delete process.env.BLACKSMITH_KEYSTORE_PASS_FILE;
+    else process.env.BLACKSMITH_KEYSTORE_PASS_FILE = prevPass;
+  });
+
+  await signerdCall('keystore.unlock', { role: 'owner' }, { socketPath: sockPath });
+
+  const makeOp = (nonce) => ({
+    sender: AA,
+    nonce,
+    initCode: '0x',
+    callData: encodeExecute(DEST, 1000n, '0x'),
+    callGasLimit: 0n,
+    verificationGasLimit: 0n,
+    preVerificationGas: 0n,
+    maxFeePerGas: 0n,
+    maxPriorityFeePerGas: 0n,
+    paymasterAndData: '0x',
+    signature: '0x',
+  });
+
+  const [r1, r2] = await Promise.allSettled([
+    signerdCall('userop.sign', { userOp: makeOp(1n), chain: 1, rpc: rpcUrl, signer: 'owner' }, { socketPath: sockPath }),
+    signerdCall('userop.sign', { userOp: makeOp(2n), chain: 1, rpc: rpcUrl, signer: 'owner' }, { socketPath: sockPath }),
+  ]);
+
+  const ok = [r1, r2].filter((r) => r.status === 'fulfilled');
+  const failed = [r1, r2].filter((r) => r.status === 'rejected');
+  assert.equal(ok.length, 1, 'exactly one concurrent 100%-cap sign succeeds inside signerd');
+  assert.equal(failed.length, 1, 'second concurrent 100%-cap sign is rejected by signerd');
+  assert.match(failed[0].reason.message, /lifetime native/);
+});
 
 test('Concurrency baseline: two processes signing (commit=false) both pass 100% cap because heldBy is in-memory (Phase 1A/1B flip target)', async (t) => {
   const dir = withTempHome(t);

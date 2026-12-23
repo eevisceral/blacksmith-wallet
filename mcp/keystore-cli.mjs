@@ -1,19 +1,37 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
-import { readPassphrase, writeKeystore, keystorePath } from './keystore.mjs';
+import {
+  readPassphrase,
+  readRelayerPassphrase,
+  writeKeystore,
+  writeRelayerKeystore,
+  keystorePath,
+  relayerKeystorePath,
+  withPasswordFile,
+} from './keystore.mjs';
 import { randomPrivateKeyBytes } from './eth-crypto.mjs';
+import { signPolicyFile } from './policy.mjs';
 
 const cmd = process.argv[2] || '';
-const pass = readPassphrase({ interactive: true });
+if (cmd === 'path') {
+  writeFileSync(1, keystorePath() + '\n');
+  process.exit(0);
+}
+if (cmd === 'relayer-path') {
+  writeFileSync(1, relayerKeystorePath() + '\n');
+  process.exit(0);
+}
+const isRelayer = cmd.startsWith('relayer-');
+const pass = isRelayer ? readRelayerPassphrase({ interactive: true }) : readPassphrase({ interactive: true });
 if (!pass) {
-  console.error('Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).');
+  console.error(isRelayer ? 'Set BLACKSMITH_RELAYER_PASS_FILE or BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).' : 'Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).');
   process.exit(1);
 }
-if (cmd === 'generate') {
+if (cmd === 'generate' || cmd === 'relayer-generate') {
   const raw = randomPrivateKeyBytes();
   let r;
   try {
-    r = writeKeystore(raw, pass);
+    r = isRelayer ? writeRelayerKeystore(raw, pass) : writeKeystore(raw, pass);
   } finally {
     raw.fill(0);
   }
@@ -21,7 +39,7 @@ if (cmd === 'generate') {
   console.log('address', r.address);
   process.exit(0);
 }
-if (cmd === 'import') {
+if (cmd === 'import' || cmd === 'relayer-import') {
   const file = process.env.BLACKSMITH_IMPORT_KEY_FILE;
   const key = String(file ? readFileSync(file, 'utf8') : process.env.BLACKSMITH_IMPORT_KEY || '').trim();
   if (!file && process.env.BLACKSMITH_IMPORT_KEY) {
@@ -34,7 +52,7 @@ if (cmd === 'import') {
   const raw = Buffer.from(key.slice(2), 'hex');
   let r;
   try {
-    r = writeKeystore(raw, pass);
+    r = isRelayer ? writeRelayerKeystore(raw, pass) : writeKeystore(raw, pass);
   } finally {
     raw.fill(0);
   }
@@ -42,9 +60,15 @@ if (cmd === 'import') {
   console.log('address', r.address);
   process.exit(0);
 }
-if (cmd === 'path') {
-  writeFileSync(1, keystorePath() + '\n');
+if (cmd === 'sign-policy') {
+  const r = withPasswordFile(
+    (pwFile) => signPolicyFile({ keystoreFile: keystorePath(), passwordFile: pwFile }),
+    pass,
+  );
+  console.log('wrote', r.sigPath);
+  console.log('signer', r.signer);
+  console.log('hash', r.hash);
   process.exit(0);
 }
-console.error('Usage: generate | import | path');
+console.error('Usage: generate | import | path | relayer-generate | relayer-import | relayer-path | sign-policy');
 process.exit(1);

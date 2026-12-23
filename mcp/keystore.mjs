@@ -9,20 +9,26 @@ import { blacksmithHome } from './policy.mjs';
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
 let mem = null;
 let timer = null;
+let relayerMem = null;
+let relayerTimer = null;
 
 export function keystorePath() {
   return process.env.BLACKSMITH_KEYSTORE || join(blacksmithHome(), 'keystore.json');
+}
+
+export function relayerKeystorePath() {
+  return process.env.BLACKSMITH_RELAYER_KEYSTORE || join(blacksmithHome(), 'relayer.keystore.json');
 }
 
 function modeAllowsOthers(path) {
   return (statSync(path).mode & 0o077) !== 0;
 }
 
-function keychainPass() {
+function keychainPass(account = 'owner') {
   if (process.platform !== 'darwin') return '';
   const r = spawnSync(
     'security',
-    ['find-generic-password', '-s', 'blacksmith-v1-keystore', '-a', 'owner', '-w'],
+    ['find-generic-password', '-s', 'blacksmith-v1-keystore', '-a', account, '-w'],
     { encoding: 'utf8' },
   );
   if (r.status !== 0) return '';
@@ -97,6 +103,36 @@ export function withPasswordFile(fn, explicit) {
   }
 }
 
+export function readRelayerPassphrase(opts = {}) {
+  const f = process.env.BLACKSMITH_RELAYER_PASS_FILE;
+  if (f && existsSync(f)) {
+    if (modeAllowsOthers(f)) throw new Error('BLACKSMITH_RELAYER_PASS_FILE must be mode 0600.');
+    return readFileSync(f, 'utf8').replace(/\n$/, '');
+  }
+  const chained = keychainPass('relayer');
+  if (chained) return chained;
+  return readPassphrase(opts);
+}
+
+export function withRelayerPasswordFile(fn, explicit) {
+  if (!explicit && process.env.BLACKSMITH_RELAYER_PASS_FILE) {
+    const f = process.env.BLACKSMITH_RELAYER_PASS_FILE;
+    if (!existsSync(f)) throw new Error('BLACKSMITH_RELAYER_PASS_FILE does not exist.');
+    if (modeAllowsOthers(f)) throw new Error('BLACKSMITH_RELAYER_PASS_FILE must be mode 0600.');
+    return fn(f);
+  }
+  if (!explicit && process.env.BLACKSMITH_KEYSTORE_PASS_FILE) {
+    return withPasswordFile(fn);
+  }
+  const pw = explicit || readRelayerPassphrase();
+  if (!pw) {
+    throw new Error(
+      'Set BLACKSMITH_RELAYER_PASS_FILE or BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600), or store it in the macOS login keychain.',
+    );
+  }
+  return withPasswordFile(fn, pw);
+}
+
 function tightenFile(path) {
   chmodSync(path, 0o600);
   const dir = dirname(path);
@@ -163,6 +199,74 @@ export function unlockedOwner() {
 export function requireUnlockedOwner() {
   if (!mem || mem.until <= Date.now()) throw new Error('Unlock the owner keystore before signing.');
   return mem.address;
+}
+
+function wipeRelayer() {
+  relayerMem = null;
+  if (relayerTimer) clearTimeout(relayerTimer);
+  relayerTimer = null;
+}
+
+function armRelayerTtl(ms) {
+  if (relayerTimer) clearTimeout(relayerTimer);
+  const ttl = ms ?? (Number(process.env.BLACKSMITH_UNLOCK_TTL_MS) || DEFAULT_TTL_MS);
+  relayerMem.until = Date.now() + ttl;
+  relayerTimer = setTimeout(wipeRelayer, ttl);
+  if (relayerTimer.unref) relayerTimer.unref();
+}
+
+export function relayerStatus() {
+  const p = relayerKeystorePath();
+  const onDisk = existsSync(p);
+  let address = '';
+  if (onDisk) {
+    try {
+      address = '0x' + JSON.parse(readFileSync(p, 'utf8')).address;
+    } catch {
+      address = '';
+    }
+  }
+  const unlocked = !!(relayerMem && relayerMem.until > Date.now());
+  return {
+    path: p,
+    onDisk,
+    address: unlocked ? relayerMem.address : address,
+    unlocked,
+    until: unlocked ? relayerMem.until : 0,
+  };
+}
+
+export function relayerLock() {
+  wipeRelayer();
+  return 'locked';
+}
+
+export function relayerUnlock(pass) {
+  const p = relayerKeystorePath();
+  if (!existsSync(p)) throw new Error('No relayer keystore on disk. Create with: node mcp/keystore-cli.mjs relayer-generate');
+  if (modeAllowsOthers(p)) throw new Error(`Relayer keystore ${p} is readable by the group or others. chmod 600 it.`);
+  const pw = pass || readRelayerPassphrase();
+  if (!pw) {
+    throw new Error('Set BLACKSMITH_RELAYER_PASS_FILE or BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).');
+  }
+  const address = withRelayerPasswordFile((file) => castKeyAddress(p, file), pass || undefined);
+  relayerMem = { address, until: 0 };
+  armRelayerTtl();
+  return address;
+}
+
+export function unlockedRelayer() {
+  if (!relayerMem || relayerMem.until <= Date.now()) return null;
+  return { address: relayerMem.address };
+}
+
+export function requireUnlockedRelayer() {
+  if (!relayerMem || relayerMem.until <= Date.now()) throw new Error('Unlock the relayer keystore before broadcasting.');
+  return relayerMem.address;
+}
+
+export function writeRelayerKeystore(privHex, pass, dest) {
+  return writeKeystore(privHex, pass, dest || relayerKeystorePath());
 }
 
 export function writeKeystore(privHex, pass, dest) {

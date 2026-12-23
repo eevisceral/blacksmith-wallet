@@ -2,6 +2,12 @@
 import { createInterface } from 'node:readline';
 import { TOOLS, callTool } from './tools.mjs';
 
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === '--signerd' && process.argv[i + 1]) {
+    process.env.BLACKSMITH_SIGNERD_SOCK = process.argv[++i];
+  }
+}
+
 const SERVER_INFO = { name: 'blacksmith-v1-wallet', version: '0.2.0' };
 const INSTRUCTIONS = [
   'Blacksmith wallet (Kernel 0.2.1 through 0.2.4, new accounts 0.2.4, EntryPoint v0.6 on Ethereum and Base).',

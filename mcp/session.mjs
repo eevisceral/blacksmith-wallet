@@ -41,7 +41,7 @@ export function sessionStatus() {
 export function sessionCreate(opts = {}) {
   const pass = opts.pass || readPassphrase();
   if (!pass) throw new Error('Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).');
-  if (opts.unrestricted === true && !loadPolicy().allow_unrestricted_session) {
+  if (opts.unrestricted === true && !loadPolicy(opts.policyOpts).allow_unrestricted_session) {
     throw new Error('An unrestricted session key is owner-equivalent on chain. Set allow_unrestricted_session true in policy.json to create one.');
   }
   const targets = Array.isArray(opts.targets) ? opts.targets : [];
