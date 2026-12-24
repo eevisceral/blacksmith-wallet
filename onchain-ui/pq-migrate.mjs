@@ -6,6 +6,9 @@
 
 import {
   ENTRY_POINT,
+  USER_OP_TOPIC,
+  logTopicAddr,
+  parseUserOpEventData,
   encodeExecute,
   encodeExecuteBatch,
   encodeWithdrawTo,
@@ -121,6 +124,20 @@ export function evaluatePreMigrationChecks({
   return { ok: true, blockedBy: null, reason: null, warnings, pqGasCheck };
 }
 
+export function migrationStatus(step, account, receipt) {
+  if (!receipt || receipt.transactionHash?.toLowerCase() !== step.txHash.toLowerCase()) return 'submitted';
+  if (receipt.status === '0x0') return 'reverted';
+  if (receipt.status !== '0x1' || !step.userOpHash) return 'submitted';
+  const event = receipt.logs?.find(log => !log.removed &&
+    log.address?.toLowerCase() === ENTRY_POINT.toLowerCase() &&
+    log.topics?.[0]?.toLowerCase() === USER_OP_TOPIC &&
+    log.topics?.[1]?.toLowerCase() === step.userOpHash.toLowerCase() &&
+    logTopicAddr(log.topics?.[2]).toLowerCase() === account.toLowerCase());
+  const outcome = event && parseUserOpEventData(event.data);
+  if (!outcome) return 'submitted';
+  return outcome.ok ? 'confirmed' : 'reverted';
+}
+
 function journalKey(chainId, legacyAa, destVault) {
   return `${LS_MIG_PREFIX}${chainId}-${String(legacyAa).toLowerCase()}-${String(destVault).toLowerCase()}`;
 }
@@ -158,6 +175,7 @@ export function planV1Migration({
   recoveryReadinessConfirmed,
   baseFeePerGas,
   prefundWei,
+  batchPrefundWei = prefundWei,
   testTransferWei = 0n,
   existingJournal = null,
 }) {
@@ -211,7 +229,9 @@ export function planV1Migration({
 
   // Step 2: EntryPoint v0.6 deposit withdrawal FIRST (reserves prefund)
   const depOut = epOutValue(remDep, prefund);
-  const ethAfterDep = nativeOutValue(remEth, prefund, depOut > 0n ? prefund : remDep);
+  const batchPrefund = BigInt(batchPrefundWei || 0n);
+  const batchDeposit = epOutValue(remDep, batchPrefund);
+  const ethAfterDep = nativeOutValue(remEth, batchPrefund, remDep);
 
   // On Kernel 0.2.2–0.2.4, if both deposit withdrawal and ETH sweep are non-zero and neither is done yet,
   // we can batch them in a single UserOp (deposit withdraw first, ETH sweep last) OR run sequentially.
@@ -219,18 +239,18 @@ export function planV1Migration({
   const ethDone = priorSteps.eth && priorSteps.eth.status === 'confirmed';
   const batchDone = priorSteps.batch && priorSteps.batch.status === 'confirmed';
 
-  if (canBatch && depOut > 0n && ethAfterDep > 0n && !depDone && !ethDone) {
+  if (canBatch && batchDeposit > 0n && ethAfterDep > 0n && !depDone && !ethDone) {
     const calls = [
-      { to: ENTRY_POINT, value: 0n, data: encodeWithdrawTo(destVault, depOut) },
+      { to: ENTRY_POINT, value: 0n, data: encodeWithdrawTo(destVault, batchDeposit) },
       { to: destVault, value: ethAfterDep, data: '0x' },
     ];
     steps.push({
       id: 'batch',
       label: `Batch migrate (Deposit first, then Kernel ETH) [Kernel ${kernelVersion}]`,
       kind: 'batch',
-      depositWei: depOut.toString(),
+      depositWei: batchDeposit.toString(),
       ethWei: ethAfterDep.toString(),
-      amountWei: (depOut + ethAfterDep).toString(),
+      amountWei: (batchDeposit + ethAfterDep).toString(),
       callData: encodeExecuteBatch(calls),
       status: batchDone ? 'confirmed' : (priorSteps.batch?.status || 'pending'),
       txHash: priorSteps.batch?.txHash || null,
@@ -279,7 +299,13 @@ export function planV1Migration({
     };
   }
 
-  const nextStep = steps.find((s) => s.status !== 'confirmed') || null;
+  // An in-flight operation takes precedence even if balances, fees or the
+  // optional test checkbox have changed the shape of the proposed plan.
+  const inflight = Object.values(priorSteps).find(s => s?.status === 'submitted');
+  if (inflight && !steps.some(s => s.status === 'submitted')) {
+    steps.unshift({ status: 'submitted', label: 'Previous migration', txHash: inflight.txHash, amountWei: '0' });
+  }
+  const nextStep = steps.find(s => s.status === 'submitted') || steps.find((s) => s.status !== 'confirmed') || null;
   return {
     ok: true,
     chainId: 1,
@@ -289,7 +315,7 @@ export function planV1Migration({
     canBatch,
     legacyEthWei: eth.toString(),
     legacyDepositWei: dep.toString(),
-    prefundWei: prefund.toString(),
+    prefundWei: (steps.some(s => s.kind === 'batch') ? batchPrefund : prefund).toString(),
     totalSweepWei: totalSweepWei.toString(),
     pqGasCheck: preCheck.pqGasCheck,
     warnings: preCheck.warnings,

@@ -68,6 +68,7 @@ import { loadPqJournal, loadPqPrefs, savePqPrefs, upsertPqJournalEntry } from '.
 import {
   clearMigrationJournal,
   loadMigrationJournal,
+  migrationStatus,
   planV1Migration,
   saveMigrationJournal,
 } from './pq-migrate.mjs';
@@ -220,13 +221,23 @@ function validateSignerUrlField() {
 
 function syncStepButtons() {
   const hasDraft = Boolean(lastDraft);
-  const hasSigned = Boolean(val('pqSignedIn'));
+  let signedKind;
+  if (val('pqSignedIn')) {
+    try {
+      signedKind = OP_KIND_NAME[parseSignedEnvelopeText(val('pqSignedIn')).decoded.opKind];
+    } catch {
+      setSignStep('Invalid signed envelope. Check the imported file or pasted JSON.');
+      if ($('pqSubmitBtn')) $('pqSubmitBtn').disabled = true;
+      return;
+    }
+  }
+  const hasSigned = Boolean(signedKind);
   if ($('pqExportBtn')) $('pqExportBtn').disabled = !hasDraft;
   if ($('pqHandoffBtn')) $('pqHandoffBtn').disabled = !hasDraft;
   const sub = $('pqSubmitBtn');
   if (sub) {
     sub.disabled = !hasSigned;
-    const kind = lastDraft?.kind || 'PAY';
+    const kind = signedKind || lastDraft?.kind || 'PAY';
     sub.textContent = SUBMIT_LABEL[kind] || 'Simulate & send ETH';
   }
   if (hasSigned) setSignStep('Step 3 of 3 · Signed — ready to send');
@@ -250,6 +261,11 @@ function syncRecoveryButtons() {
 }
 
 function invalidateEvidence(reason = '') {
+  inspectGen++;
+  lastMigPlan = null;
+  if ($('pqMigRun')) $('pqMigRun').disabled = true;
+  if ($('pqMigOut')) $('pqMigOut').innerHTML = '';
+  if ($('pqMigReset')) $('pqMigReset').disabled = true;
   if (!currentInfo) return;
   currentInfo = null;
   if ($('pqReceiveToggle')) $('pqReceiveToggle').hidden = true;
@@ -262,7 +278,7 @@ function invalidateEvidence(reason = '') {
 }
 
 function invalidateDraft() {
-  if (!lastDraft) return;
+  if ($('pqSignedIn')) $('pqSignedIn').value = '';
   lastDraft = null;
   if ($('pqDraftBox')) $('pqDraftBox').hidden = true;
   if ($('pqDraftOut')) $('pqDraftOut').value = '';
@@ -339,7 +355,7 @@ function bindAsync(id, fn, fallbackErr) {
       } else if (id === 'pqHandoffBtn') {
         syncStepButtons();
       } else if (id === 'pqSubmitBtn') {
-        btn.disabled = !val('pqSignedIn');
+        syncStepButtons();
       } else if (id === 'pqFinalizeBtn' || id === 'pqExpireBtn') {
         syncRecoveryButtons();
       } else {
@@ -578,14 +594,13 @@ function setBatchMode(next) {
 }
 
 function readPayLegs() {
-  const useBatch = batchMode || (!val('pqToIn') && !val('pqAmtIn') && Boolean(val('pqLegsIn')));
-  if (useBatch) {
+  if (batchMode) {
     const rawLegs = ($('pqLegsIn')?.value || '').split('\n').map((l) => l.trim()).filter(Boolean);
     if (!rawLegs.length) throw new Error('Enter 1–8 recipients as "0xRecipient, amountETH" (one per line).');
     if (rawLegs.length > 8) throw new Error('Maximum 8 recipients per batch send.');
     return rawLegs.map((line, i) => {
       const parts = line.split(/[,\s]+/).filter(Boolean);
-      if (parts.length < 2) throw new Error(`Leg ${i + 1}: expected "0xRecipient, amountETH".`);
+      if (parts.length !== 2) throw new Error(`Leg ${i + 1}: expected "0xRecipient, amountETH".`);
       const amount = parseAmt(parts[1], 18);
       if (amount <= 0n) throw new Error(`Leg ${i + 1}: amount must be greater than 0.`);
       return { recipient: normalizeAddress(parts[0]), amount };
@@ -708,6 +723,7 @@ async function sendToLocalSigner() {
   }
   savePqPrefs({ signerUrl: url });
   ctx.setStatus('Connecting to desktop signer…', 'wait');
+  const draft = lastDraft;
   const health = await pingSignerDaemon(url, { bearerToken });
   if (!health.ok) {
     if (health.status === 401) {
@@ -723,7 +739,9 @@ async function sendToLocalSigner() {
     throw new Error(`Desktop signer not reachable at ${url} (${health.status || 'network'}). Start blacksmith-signer daemon or use Offline file signing.`);
   }
   ctx.setStatus('Waiting for desktop signer approval…', 'wait');
-  const res = await handoffToSignerDaemon(url, lastDraft.intent, { bearerToken });
+  if (lastDraft !== draft) throw new Error('Draft changed. Review and sign again.');
+  const res = await handoffToSignerDaemon(url, draft.intent, { bearerToken });
+  if (lastDraft !== draft) throw new Error('Draft changed while signing. Review and sign again.');
   if ($('pqSignedIn')) $('pqSignedIn').value = serializeSignedEnvelope(res);
   upsertPqJournalEntry(res.decoded.vault, {
     id: res.operationId,
@@ -805,18 +823,13 @@ async function submitOuterTx(to, calldata, opKindForCap, journalMeta) {
 
   await ensureExclusiveReady();
   const targetVault = journalMeta && journalMeta.vault ? journalMeta.vault : null;
-  if (
-    !currentInfo ||
-    (targetVault && currentInfo.vault !== targetVault) ||
-    currentInfo.evidence.state !== EVIDENCE_STATE.VERIFIED
-  ) {
-    ctx.setStatus('Verifying Ethereum L1 chain evidence…', 'wait');
-    await ensureVerifiedEvidence(targetVault);
-  }
-
+  const signedInput = val('pqSignedIn');
+  ctx.setStatus('Verifying Ethereum L1 chain evidence…', 'wait');
+  const evidence = await ensureVerifiedEvidence(targetVault);
+  const pin = { blockHash: evidence.blockHash, requireCanonical: true };
   ctx.setStatus('Simulating PQ transaction before wallet prompt…', 'wait');
-  await rpcCall('eth_call', [{ from: eoa, to, data: calldata }, 'latest']);
-  const estHex = await rpcCall('eth_estimateGas', [{ from: eoa, to, data: calldata }]);
+  await rpcCall('eth_call', [{ from: eoa, to, data: calldata }, pin]);
+  const estHex = await rpcCall('eth_estimateGas', [{ from: eoa, to, data: calldata }, pin]);
   const estGas = BigInt(estHex);
   let ceiling = GAS_BOUNDS.BUDGET_DEPLOY_GAS;
   let requiredGas = estGas;
@@ -829,6 +842,10 @@ async function submitOuterTx(to, calldata, opKindForCap, journalMeta) {
     }
   } else if (estGas > ceiling) {
     throw new Error(`Estimated gas ${estGas} exceeds ceiling ${ceiling}.`);
+  }
+  if (ctx.getChainId() !== 1 || ctx.getEoa() !== eoa || signedInput !== val('pqSignedIn') ||
+      (targetVault && currentInfo?.evidence !== evidence)) {
+    throw new Error('Wallet, vault or envelope changed. Verify again before submitting.');
   }
   const gasLimit = requiredGas + 80_000n > ceiling ? ceiling : requiredGas + 80_000n;
   const txHash = await provider.request({
@@ -867,6 +884,9 @@ async function waitForReceiptAndRefresh(vault, txHash, journalMeta) {
 
 async function submitSignedEnvelope() {
   const env = parseSignedEnvelopeText($('pqSignedIn').value);
+  if (val('pqVaultIn') && normalizeAddress(val('pqVaultIn')) !== env.decoded.vault) {
+    throw new Error('Signed envelope is for a different vault. Verify its address first.');
+  }
   const retryGuard = evaluateRetryGuardrail({
     journal: loadPqJournal(env.decoded.vault),
     opKind: env.decoded.opKind,
@@ -955,6 +975,8 @@ async function planMigration() {
   const legacy = await readAccount(eoa);
   const block = await rpcCall('eth_getBlockByNumber', ['latest', false]);
   const fees = feesFromBlock(block || {});
+  const batch = opGas(2);
+  const batchPrefundWei = requiredPrefund(batch.callGasLimit, batch.verificationGasLimit, batch.preVerificationGas, fees.maxFeePerGas);
   const g = opGas(1);
   const prefund = requiredPrefund(g.callGasLimit, g.verificationGasLimit, g.preVerificationGas, fees.maxFeePerGas);
   const testEth = $('pqMigTest').checked ? parseAmt('0.001', 18) : 0n;
@@ -965,7 +987,7 @@ async function planMigration() {
       if (st && st.status === 'submitted' && st.txHash) {
         const rcpt = await rpcCall('eth_getTransactionReceipt', [st.txHash]).catch(() => null);
         if (rcpt && (rcpt.status === '0x1' || rcpt.status === '0x0')) {
-          st.status = rcpt.status === '0x1' ? 'confirmed' : 'reverted';
+          st.status = migrationStatus(st, legacy.picked.aa, rcpt);
           changed = true;
         }
       }
@@ -989,10 +1011,11 @@ async function planMigration() {
     recoveryReadinessConfirmed: $('pqMigRecReady') ? Boolean($('pqMigRecReady').checked) : true,
     baseFeePerGas: fees.maxFeePerGas,
     prefundWei: prefund,
+    batchPrefundWei,
     testTransferWei: testEth,
     existingJournal: existing,
   });
-  lastMigPlan = plan;
+  lastMigPlan = { ...plan, owner: eoa, maxFee: fees.maxFeePerGas };
   renderMigrationPlan(plan);
   ctx.setStatus(plan.ok ? 'Migration plan ready.' : plan.reason || 'Migration unavailable.', plan.ok ? 'ok' : 'err');
 }
@@ -1049,22 +1072,31 @@ function renderMigrationPlan(plan) {
 
 async function executeNextMigrationStep() {
   if (!lastMigPlan || !lastMigPlan.ok || !lastMigPlan.nextStep) return;
-  const step = lastMigPlan.nextStep;
+  const plan = lastMigPlan;
+  const step = plan.nextStep;
   if (step.status === 'submitted') return;
   const eoa = ctx.getEoa();
   const provider = ctx.getProvider();
   if (!eoa || !provider) throw new Error('Connect wallet first.');
 
+  function checkPlan() {
+    if (plan !== lastMigPlan || plan.owner !== ctx.getEoa() || ctx.getChainId() !== 1 ||
+        currentInfo?.vault !== plan.destVault || currentInfo?.evidence?.state !== EVIDENCE_STATE.VERIFIED) {
+      throw new Error('Account, chain or vault changed. Plan migration again.');
+    }
+  }
+  checkPlan();
   ctx.setStatus(`Preparing V1 UserOp for ${step.label}…`, 'wait');
   await ensureExclusiveReady();
   const [nonceHex, block] = await Promise.all([
-    rpcCall('eth_call', [{ to: ENTRY_POINT, data: encodeGetNonce(lastMigPlan.legacyAa) }, 'latest']),
+    rpcCall('eth_call', [{ to: ENTRY_POINT, data: encodeGetNonce(plan.legacyAa) }, 'latest']),
     rpcCall('eth_getBlockByNumber', ['latest', false]),
   ]);
   const fees = feesFromBlock(block || {});
+  if (fees.maxFeePerGas > plan.maxFee) throw new Error('Gas fees increased. Plan migration again.');
   const gas = opGas(step.kind === 'batch' ? 2 : 1);
   const op = {
-    sender: lastMigPlan.legacyAa,
+    sender: plan.legacyAa,
     nonce: word(nonceHex),
     initCode: '0x',
     callData: step.callData,
@@ -1077,8 +1109,8 @@ async function executeNextMigrationStep() {
     signature: packSudoSignature(PLACEHOLDER_ECDSA),
   };
 
-  const innerErr = await executionRevert(lastMigPlan.legacyAa, op.callData);
-  if (innerErr) throw new Error(`Migration step simulation reverted: ${innerErr}`);
+  const innerErr = await executionRevert(plan.legacyAa, op.callData);
+  if (innerErr != null) throw new Error(`Migration step simulation reverted: ${innerErr}`);
 
   const localHash = hashUserOp(op, 1);
   const nodeHash = await rpcCall('eth_call', [{ to: ENTRY_POINT, data: encodeGetUserOpHash(op) }, 'latest']);
@@ -1086,22 +1118,27 @@ async function executeNextMigrationStep() {
     throw new Error('EntryPoint getUserOpHash disagreed with local hash — refusing to sign.');
   }
 
+  checkPlan();
   const sig = await provider.request({ method: 'personal_sign', params: [localHash, eoa] });
   op.signature = packSudoSignature(sig);
   const handleData = encodeHandleOps(op, eoa);
   await rpcCall('eth_call', [{ from: eoa, to: ENTRY_POINT, data: handleData }, 'latest']);
   const estHex = await rpcCall('eth_estimateGas', [{ from: eoa, to: ENTRY_POINT, data: handleData }]);
   const outerGas = outerHandleOpsGas(gas, estHex);
+  checkPlan();
   const txHash = await provider.request({
     method: 'eth_sendTransaction',
     params: [{ from: eoa, to: ENTRY_POINT, data: handleData, gas: hex(outerGas) }],
   });
 
-  const journal = loadMigrationJournal(1, lastMigPlan.legacyAa, lastMigPlan.destVault) || { steps: {} };
-  journal.steps[step.id] = { status: 'submitted', txHash, updatedAt: Math.floor(Date.now() / 1000) };
-  saveMigrationJournal(1, lastMigPlan.legacyAa, lastMigPlan.destVault, journal);
+  const journal = loadMigrationJournal(1, plan.legacyAa, plan.destVault) || { steps: {} };
+  journal.steps[step.id] = { status: 'submitted', txHash, userOpHash: localHash, updatedAt: Math.floor(Date.now() / 1000) };
+  saveMigrationJournal(1, plan.legacyAa, plan.destVault, journal);
   ctx.setStatus(`Migration step submitted (${shortHex(txHash, 10, 4)}). Click Plan migration after confirmation to reconcile.`, 'ok');
-  await planMigration();
+  if (lastMigPlan === plan) {
+    step.status = 'submitted';
+    await planMigration();
+  }
 }
 
 export function initPqUi(api) {
@@ -1162,14 +1199,6 @@ export function initPqUi(api) {
     if (!val('pqVaultIn') || isAddress(val('pqVaultIn'))) setFieldErr('pqVaultIn', 'pqVaultErr', '');
     invalidateEvidence();
     invalidateDraft();
-    if (lastMigPlan && val('pqVaultIn').toLowerCase() !== lastMigPlan.destVault) {
-      lastMigPlan = null;
-      $('pqMigRun').disabled = true;
-      $('pqMigRun').textContent = 'Execute next step';
-      if ($('pqMigReset')) $('pqMigReset').disabled = true;
-      $('pqMigOut').innerHTML =
-        '<p class="muted pq-p">Verify an Ethereum L1 PQ Vault above, then click Plan migration.</p>';
-    }
   };
   $('pqCodeHashIn').onblur = validateCodeHashField;
   $('pqCodeHashIn').oninput = () => {
@@ -1276,6 +1305,12 @@ export function initPqUi(api) {
     }
   }
   bindAsync('pqDeployBtn', deployNewVault, 'Deploy failed.');
+  for (const id of ['pqMigTest', 'pqMigRecReady']) {
+    $(id)?.addEventListener('change', () => {
+      lastMigPlan = null;
+      $('pqMigRun').disabled = true;
+    });
+  }
   bindAsync('pqMigPlanBtn', planMigration, 'Migration plan failed.');
   bindAsync('pqMigRun', executeNextMigrationStep, 'Migration step failed.');
   $('pqMigReset').onclick = () => {
