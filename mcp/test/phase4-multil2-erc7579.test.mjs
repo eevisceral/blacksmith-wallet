@@ -451,7 +451,9 @@ test('Adapter registry defaults to kernel-v2, auto-detects v0.7, and routes MCP 
   assert.equal(getAdapter('erc7579-v07'), erc7579V07Adapter);
   assert.equal(getAdapter('kernel-v3'), erc7579V07Adapter);
   assert.equal(normalizeAccountVersion('0.7'), 'erc7579-v07');
-  assert.throws(() => getAdapter('unknown-aa'), /Unsupported account_version/);
+  for (const name of ['unknown-aa', 'constructor', '__proto__']) {
+    assert.throws(() => getAdapter(name), /Unsupported account_version/);
+  }
   assert.equal(listAdapters().length, 2);
 
   const v07Cd = erc7579V07Adapter.encodeExecute(RECIPIENT, 10n ** 15n, '0x');

@@ -33,7 +33,7 @@ const REGISTRY = Object.freeze({
 export function normalizeAccountVersion(version) {
   if (version == null || String(version).trim() === '') return DEFAULT_ACCOUNT_VERSION;
   const key = String(version).trim().toLowerCase();
-  const resolved = ALIASES[key];
+  const resolved = Object.hasOwn(ALIASES, key) ? ALIASES[key] : undefined;
   if (!resolved) {
     throw new Error(`Unsupported account_version "${version}". Supported: ${ACCOUNT_VERSIONS.join(', ')}.`);
   }
