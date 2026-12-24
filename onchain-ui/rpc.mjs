@@ -134,7 +134,7 @@ function sameUrlRetry(msg) {
   return timeoutLogsMsg(msg) || transientRpcMsg(msg);
 }
 
-async function jrpcAt(url, method, params, ms) {
+export async function jrpcAt(url, method, params, ms) {
   try {
     return await jrpcOnce(url, method, params, ms);
   } catch (e) {

@@ -585,7 +585,7 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     els.get('pqCodeHashIn').value = keccak256(hexToBytes('0x60016001'));
     await els.get('pqInspectBtn').click();
     assert.equal(els.get('pqEvBadge').dataset.state, 'verified');
-    assert.equal(els.get('pqEvBadge').textContent, 'Verified');
+    assert.equal(els.get('pqEvBadge').textContent, 'Custom code hash');
     assert.equal(els.get('pqBalance').textContent, '1 ETH');
     assert.equal(els.get('pqSetupBox').hidden, true, 'setup disclosure must collapse once Verified');
     assert.equal(els.get('pqReceiveToggle').hidden, false, 'Receive toggle must appear when Verified');
@@ -598,7 +598,8 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     els.get('pqDeploySaltIn').value = '0x' + '00'.repeat(32);
     await els.get('pqPredictBtn').click();
     assert.equal(els.get('pqDeployPredict').hidden, false);
-    assert.match(els.get('pqDeployPredict').textContent, new RegExp(DEST_VAULT, 'i'));
+    assert.match(els.get('pqDeployPredict').textContent, /0xcaf52f1d5659f4ba2938a70ce97fea979a656701/i);
+    assert.doesNotMatch(els.get('pqDeployPredict').textContent, new RegExp(DEST_VAULT, 'i'));
 
     // Waiting phase: both finalize and expire disabled
     assert.equal(els.get('pqFinalizeBtn').disabled, true);
@@ -696,4 +697,27 @@ test('migration requires successful matching Kernel event even when handleOps su
   assert.equal(status(), 'submitted');
   receipt.status = '0x0';
   assert.equal(status(), 'reverted');
+});
+
+test('browser CREATE2 matches the offline signer and requires two agreeing Ethereum readers', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { localVault, creationCode, confirmDestination } = await import('../pq-create2.mjs');
+  const { FIRST_RELEASE_FACTORY_ADDRESS: factory, FIRST_RELEASE_VERIFIER_ADDRESS: verifier } =
+    await import('../../pq-protocol/manifest.mjs');
+  const { VAULT_SELECTORS } = await import('../../pq-protocol/abi.mjs');
+  assert.deepEqual(Buffer.from(creationCode, 'base64'),
+    readFileSync(new URL('../../signer/crates/pq-core/src/pq_vault_creation_code.bin', import.meta.url)));
+  const input = ['1111', '2222', '2a'].map(v => '0x' + v.padStart(64, '0'));
+  assert.equal(localVault(factory, ...input), '0x574b09fb5fbaa1c9fd43068ddd9e1f1a271958e7');
+  assert.throws(() => localVault(verifier, ...input), /pinned/);
+  const reader = byte => async (method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') return params[0] === '0x0' ? { hash: ETHEREUM_L1_GENESIS_HASH } :
+      { number: '0x10', timestamp: '0x64', hash: '0x' + byte.repeat(32) };
+    if (method === 'eth_getCode') return '0x6001';
+    return params[0].data === VAULT_SELECTORS.verifier ? '0x' + verifier.slice(2).padStart(64, '0') : FIRST_RELEASE_PROFILE_ID;
+  };
+  await confirmDestination([reader('11'), reader('11')], factory, null, 101000);
+  await assert.rejects(confirmDestination([reader('11'), reader('22')], factory, null, 101000), /disagree/);
+  await assert.rejects(confirmDestination([reader('11')], factory), /independent/);
 });
