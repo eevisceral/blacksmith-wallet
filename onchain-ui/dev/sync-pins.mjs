@@ -153,7 +153,8 @@ const PROSE_TARGETS = [
 ];
 
 export function syncPins({ repoRoot = defaultRoot, check = false, build = false } = {}) {
-  if (build || !existsSync(join(repoRoot, 'onchain-ui/dist/index.html'))) {
+  if (check && build) throw new Error('--check cannot be combined with --build');
+  if (!check && (build || !existsSync(join(repoRoot, 'onchain-ui/dist/index.html')))) {
     const res = spawnSync(process.execPath, [join(repoRoot, 'onchain-ui/build.mjs')], {
       cwd: repoRoot,
       stdio: 'inherit',
