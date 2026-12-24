@@ -5,7 +5,6 @@ import { ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp, required
 import { keccak256 } from './eth-crypto.mjs';
 import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import {
-  DISABLE_SEL,
   decodeCallData,
   decodeKnownInnerCall,
 } from './tools-decode.mjs';

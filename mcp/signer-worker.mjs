@@ -9,8 +9,6 @@
 import { isEntrypoint } from './entrypoint.mjs';
 import { createDecipheriv, createHmac, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { hexBuf, keccak256, privateToAddress, publicToAddress } from './eth-crypto.mjs';
 
 const P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;

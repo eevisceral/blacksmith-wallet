@@ -7,14 +7,11 @@ import { join } from 'node:path';
 import { encodeExecute, encodeExecuteBatch, encodeTransfer, hashUserOp } from '../../onchain-ui/kernel.mjs';
 import { setRpcUrl } from '../../onchain-ui/rpc.mjs';
 import { parsePolicyDocument } from '../policy-schema.mjs';
-import { loadPolicy, policyCheck, policyEvaluate, signPolicyFile } from '../policy.mjs';
+import { policyCheck, policyEvaluate, signPolicyFile } from '../policy.mjs';
 import {
-  approvalDigest,
   approvalIdForHash,
   approveRequest,
-  enqueueApproval,
   getApproval,
-  listApprovals,
   rejectRequest,
 } from '../approvals.mjs';
 import {
@@ -22,7 +19,6 @@ import {
   appendAuditEvent,
   auditLogPath,
   exportAuditLog,
-  readAuditLog,
   verifyAuditChain,
 } from '../audit.mjs';
 import {
@@ -50,7 +46,6 @@ const ROUTER = '0x5555555555555555555555555555555555555555';
 
 const OWNER_PRIV = Buffer.from('11'.repeat(32), 'hex');
 const RELAYER_PRIV = Buffer.from('22'.repeat(32), 'hex');
-const OTHER_PRIV = Buffer.from('33'.repeat(32), 'hex');
 
 function makeTempEnv() {
   const dir = mkdtempSync(join(tmpdir(), 'bs-p3a-'));

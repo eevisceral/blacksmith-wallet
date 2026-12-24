@@ -15,7 +15,6 @@ import { parsePolicyDocument } from '../policy-schema.mjs';
 import {
   PLAN_STATUSES,
   STEP_STATUSES,
-  abortPlan,
   createPlan,
   evaluatePrecondition,
   getPlan,

@@ -11,7 +11,6 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { createInterface } from 'node:readline/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ENTRY_POINT, PLACEHOLDER_ECDSA, encodeExecute, hashUserOp, isAddress } from '../onchain-ui/kernel.mjs';
 import { randomPrivateKeyBytes } from './eth-crypto.mjs';
 import { writeKeystore, writeRelayerKeystore } from './keystore.mjs';

@@ -18,7 +18,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { encodeBalanceOf, hashUserOp, isAddress } from '../onchain-ui/kernel.mjs';
-import { call, getRpcUrl, jrpc } from '../onchain-ui/rpc.mjs';
+import { getRpcUrl, jrpc } from '../onchain-ui/rpc.mjs';
 import { normChain } from '../onchain-ui/chains.mjs';
 import { hex, word } from '../onchain-ui/util.mjs';
 import {

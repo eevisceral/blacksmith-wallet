@@ -7,11 +7,8 @@
  * Zero npm dependencies.
  */
 import { isEntrypoint } from './entrypoint.mjs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   SESSION_KEY_VALIDATOR,
-  encodeExecute,
   encodeExecuteBatch,
   isAddress,
 } from '../onchain-ui/kernel.mjs';

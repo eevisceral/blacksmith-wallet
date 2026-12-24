@@ -8,13 +8,13 @@ import { createHash, createHmac } from 'node:crypto';
 const N = 16;
 const H = 63;
 const D = 7;
-const HP = 9; // h / d
+const HP = H / D;
 const A = 12;
 const K = 14;
 const W = 16;
 const LEN1 = 32; // 2 * n
 const LEN2 = 3;
-const LEN = 35; // LEN1 + LEN2
+const LEN = LEN1 + LEN2;
 const M_BYTES = 30;
 const SIG_LEN = 7856;
 

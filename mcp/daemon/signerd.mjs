@@ -3,8 +3,7 @@ import { isEntrypoint } from '../entrypoint.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import {
   ENTRY_POINT,
   PLACEHOLDER_ECDSA,

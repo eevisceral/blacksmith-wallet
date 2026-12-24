@@ -10,7 +10,6 @@ import { isEntrypoint } from './entrypoint.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ACCOUNT_FACTORY, isAddress } from '../onchain-ui/kernel.mjs';
 import { PAGE_KECCAK, VERSION_HOST } from '../onchain-ui/host-pin.mjs';
 import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';

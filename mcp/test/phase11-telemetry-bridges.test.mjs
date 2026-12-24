@@ -32,7 +32,7 @@ import {
   parseUsdToCents,
 } from '../global-budget.mjs';
 import { parsePolicyDocument } from '../policy-schema.mjs';
-import { policyCheck, reserveSpend, signPolicyFile } from '../policy.mjs';
+import { reserveSpend, signPolicyFile } from '../policy.mjs';
 import { isKeyTombstoned } from '../tombstone.mjs';
 import { executeFreezeAll, buildChainFreezePayloads, FREEZE_CHAINS } from '../freeze-all.mjs';
 import { runCli as runPanicCli } from '../panic-cli.mjs';
@@ -91,22 +91,6 @@ function writeOwnerKeystore(homeDir, pass = 'test-pass-phase11') {
   chmodSync(ksFile, 0o600);
   chmodSync(pwFile, 0o600);
   return { ksFile, pwFile, owner: OWNER_ADDR };
-}
-
-function makeNativeOp(valueWei, nonce = 0n, to = DEST) {
-  return {
-    sender: AA,
-    nonce,
-    initCode: '0x',
-    callData: encodeExecute(to, valueWei, '0x'),
-    callGasLimit: 100_000n,
-    verificationGasLimit: 100_000n,
-    preVerificationGas: 50_000n,
-    maxFeePerGas: 1_000_000_000n,
-    maxPriorityFeePerGas: 1_000_000_000n,
-    paymasterAndData: '0x',
-    signature: PLACEHOLDER_ECDSA,
-  };
 }
 
 function makeErc20Op(token, to, amount, nonce = 0n) {

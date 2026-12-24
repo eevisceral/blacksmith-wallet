@@ -1,18 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   EXECUTE_SEL,
   SESSION_KEY_VALIDATOR,
   encodeExecute,
-  encodeTransfer,
   hashUserOp,
   requiredPrefund,
 } from '../../onchain-ui/kernel.mjs';
 import { parsePolicyDocument, resolveNamespacePolicy } from '../policy-schema.mjs';
-import { policyCheck, policyEvaluate, reserveSpend } from '../policy.mjs';
+import { policyEvaluate, reserveSpend } from '../policy.mjs';
 import { aggregateRevertedGas, readLedgerRecords, recordRevertedGas } from '../spend-ledger.mjs';
 import { parsePaymasterAndData, validatePaymasterPolicy, verifyPaymasterOnChain } from '../paymaster.mjs';
 import {
@@ -20,7 +19,6 @@ import {
   bumpRevocationEpoch,
   getRevocationEpoch,
   isKeyTombstoned,
-  listTombstones,
   recordTombstone,
   tombstonesPath,
   verifyTombstoneChain,
@@ -29,7 +27,6 @@ import {
   encodeInvalidateNonceExecute,
   reconcileSessions,
   sessionCreate,
-  sessionDropAllLocal,
   sessionImport,
   sessionLock,
   sessionRevokeLocal,
@@ -41,10 +38,9 @@ import {
   heldSigned,
   liveSubmitGuards,
   purgeAllSignedSessions,
-  purgeSignedForSession,
   rememberSigned,
 } from '../aa-sign.mjs';
-import { BREAKER_STATES, evaluateAnomalies, getBreakerState, resetBreaker } from '../monitor.mjs';
+import { BREAKER_STATES, evaluateAnomalies, getBreakerState } from '../monitor.mjs';
 import { readAuditLog } from '../audit.mjs';
 import { startSignerd } from '../daemon/signerd.mjs';
 import { signerdCall } from '../daemon/client.mjs';

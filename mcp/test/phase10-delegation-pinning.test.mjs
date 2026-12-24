@@ -14,7 +14,6 @@ import {
   MAX_DELEGATION_DEPTH,
   attenuatePolicy,
   delegationRevocationsPath,
-  listDelegations,
   mintDelegationToken,
   revokeDelegation,
   saveDelegation,
@@ -34,7 +33,7 @@ import { runDoctor } from '../doctor-cli.mjs';
 import { callTool } from '../tools.mjs';
 import { purgeAllSignedSessions } from '../aa-sign.mjs';
 import { sessionLock } from '../session.mjs';
-import { createPrng, forAll } from './pbt.mjs';
+import { forAll } from './pbt.mjs';
 
 const PERSONAL_PREFIX = Buffer.from('\x19Ethereum Signed Message:\n32', 'utf8');
 const SENDER = '0x1111111111111111111111111111111111111111';

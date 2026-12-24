@@ -122,13 +122,8 @@ function replaceKnownTokens(text, pin, known) {
   return out;
 }
 
-function formatCommas(n) {
-  return Number(n).toLocaleString('en-US');
-}
-
 function updateProseFile(relPath, text, pin, known) {
   let out = replaceKnownTokens(text, pin, known);
-  const fmtBytes = formatCommas(pin.bytes);
 
   out = out
     .replace(/\*\*\d+\*\* EIP-170 chunks/g, `**${pin.chunks}** EIP-170 chunks`)

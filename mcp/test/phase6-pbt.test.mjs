@@ -8,7 +8,6 @@ import {
   encodeExecuteBatch,
   encodeTransfer,
   encodeWithdrawTo,
-  requiredPrefund,
 } from '../../onchain-ui/kernel.mjs';
 import { keccak256 } from '../eth-crypto.mjs';
 import {
@@ -21,7 +20,6 @@ import {
   APPROVE_SEL,
   INCREASE_SEL,
   PERMIT_SEL,
-  TRANSFER_FROM_SEL,
   decodeCallData,
   decodeKnownInnerCall,
 } from '../tools-decode.mjs';
@@ -62,10 +60,6 @@ function encodeApprove(spender, amount) {
 
 function encodeIncreaseAllowance(spender, amount) {
   return '0x' + INCREASE_SEL + addrWord(spender) + word(amount);
-}
-
-function encodeTransferFrom(from, to, amount) {
-  return '0x' + TRANSFER_FROM_SEL + addrWord(from) + addrWord(to) + word(amount);
 }
 
 function encodePermit(owner, spender, value, deadline, v, r, s) {

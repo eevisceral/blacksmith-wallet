@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer } from 'node:http';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   SESSION_KEY_VALIDATOR,
   encodeExecute,
-  encodeTransfer,
 } from '../../onchain-ui/kernel.mjs';
 import { setRpcUrl } from '../../onchain-ui/rpc.mjs';
 import {
@@ -31,7 +30,6 @@ import {
   keystorePath,
   keystoreUnlock,
   relayerLock,
-  relayerStatus,
   relayerUnlock,
   unlockedOwner,
   unlockedRelayer,
@@ -53,7 +51,7 @@ import { signUserOp, submitUserOp } from '../aa-sign.mjs';
 import { signPolicyFile } from '../policy.mjs';
 import { startSignerd } from '../daemon/signerd.mjs';
 import { signerdCall } from '../daemon/client.mjs';
-import { runCli as runPanicCli, runPanic } from '../panic-cli.mjs';
+import { runCli as runPanicCli } from '../panic-cli.mjs';
 import { castSign } from '../cast-sign.mjs';
 import { privateToAddress } from '../eth-crypto.mjs';
 
@@ -620,7 +618,7 @@ test('panic-cli immediately trips breaker, locks keystores, drops local sessions
   keystoreUnlock();
   relayerUnlock();
   const s1 = sessionCreate({ targets: [USDC], selectors: ['a9059cbb'] });
-  const s2 = sessionCreate({ targets: [USDC], selectors: ['095ea7b3'] });
+  sessionCreate({ targets: [USDC], selectors: ['095ea7b3'] });
   sessionUnlock(s1.address);
 
   assert.ok(unlockedOwner());

@@ -1,6 +1,5 @@
 import {
   ENTRY_POINT,
-  SESSION_KEY_VALIDATOR,
   VALIDATOR_APPROVED_STRUCT_HASH,
   EIP712_DOMAIN_TYPEHASH,
   KERNEL_EIP712_NAME,
@@ -35,7 +34,7 @@ import {
   withRelayerPasswordFile,
 } from './keystore.mjs';
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
-import { blacksmithHome, loadPolicy, policyCheck, policyEvaluate, reserveSpend, sessionCovers, markDryRun, sawDryRun, getDryRunMeta } from './policy.mjs';
+import { blacksmithHome, loadPolicy, policyCheck, policyEvaluate, reserveSpend, sessionCovers, markDryRun, getDryRunMeta } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
 import { encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
 import { checkEip7702Recipients, formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';

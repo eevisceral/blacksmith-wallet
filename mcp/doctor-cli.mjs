@@ -9,7 +9,6 @@
 import { isEntrypoint } from './entrypoint.mjs';
 import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { jrpc } from '../onchain-ui/rpc.mjs';
 import { alchKey, alchRpc } from '../onchain-ui/alchemy.mjs';
 import { signerBackendInfo } from './cast-sign.mjs';

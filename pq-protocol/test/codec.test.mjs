@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ABI_CALLDATA_CEILINGS,
-  CHANGE_MASK,
   ETHEREUM_L1_CHAIN_ID,
   GAS_BOUNDS,
   OP_KIND,
