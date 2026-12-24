@@ -14,6 +14,7 @@ import { CHAINS, CHAIN_RPC_ENV } from '../chains.mjs';
 import { PAGE_KECCAK, VERSION_HOST } from '../host-pin.mjs';
 import { jrpc } from '../rpc.mjs';
 import { loadRepoEnv } from './env.mjs';
+import { redactRpcLogs, rpcHostname } from './rpc-logs.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '../..');
@@ -162,7 +163,7 @@ export async function checkLive(pin, chains = [1, 8453]) {
         ];
         for (const [name, addr, want] of need) {
           const has = await codeAt(url, addr);
-          if (has !== want) throw new Error(name + ' code=' + has + ' on ' + url);
+          if (has !== want) throw new Error(name + ' code=' + has);
         }
         const factoryOn = await codeAt(url, pin.factory);
         const hostOn = await codeAt(url, pin.host);
@@ -176,7 +177,8 @@ export async function checkLive(pin, chains = [1, 8453]) {
         ok = true;
         break;
       } catch (e) {
-        last = e;
+        const message = e.cause?.message || e.message || String(e);
+        last = new Error(`Chain ${id} via ${rpcHostname(url)}: ${redactRpcLogs(message, urls)}`);
       }
     }
     if (!ok) throw last || new Error('no RPC for chain ' + id);
@@ -210,7 +212,7 @@ if (isMain) {
         r.id,
         r.factoryOn ? 'factory live' : 'factory empty',
         r.hostOn ? 'host live' : 'host empty',
-        r.url,
+        rpcHostname(r.url),
       );
     }
     const missing = liveGap(rows);
