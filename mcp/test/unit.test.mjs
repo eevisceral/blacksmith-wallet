@@ -18,7 +18,7 @@ const DEST = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
 const AA = '0x2222222222222222222222222222222222222222';
 
-test('exactly 17 tools, original seven first', () => {
+test('22 tools in stable V1, roadmap and PQ order', () => {
   assert.deepEqual(
     TOOLS.map((t) => t.name),
     [
@@ -39,6 +39,11 @@ test('exactly 17 tools, original seven first', () => {
       'freeze_all',
       'telemetry',
       'safety_attestation',
+      'pq_inspect_vault',
+      'pq_draft_intent',
+      'pq_explain_envelope',
+      'pq_simulate_envelope',
+      'pq_deliver_envelope',
     ],
   );
   for (const t of TOOLS) {

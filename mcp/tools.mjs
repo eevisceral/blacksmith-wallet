@@ -111,6 +111,7 @@ import {
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
 import { VERSION_HOST } from '../onchain-ui/host-pin.mjs';
+import { PQ_TOOLS, createPqHandlers } from './pq-tools.mjs';
 
 export { gatewayUrl, VERSION_HOST, normChain };
 export const WALLET_URL = gatewayUrl(1);
@@ -2197,6 +2198,7 @@ export const TOOLS = [
       },
     },
   },
+  ...PQ_TOOLS,
 ];
 
 async function delegationTool(a = {}) {
@@ -2398,6 +2400,7 @@ async function safetyAttestationTool(a = {}) {
   }
   throw new Error('safety_attestation action must be generate or verify.');
 }
+const PQ_HANDLERS = createPqHandlers(withChain);
 
 const HANDLERS = {
   resolve_account: resolveAccount,
@@ -2417,6 +2420,7 @@ const HANDLERS = {
   freeze_all: freezeAllTool,
   telemetry: telemetryTool,
   safety_attestation: safetyAttestationTool,
+  ...PQ_HANDLERS,
 };
 
 export function getTools(profile) {

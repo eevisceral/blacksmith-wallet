@@ -77,6 +77,11 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
         'freeze_all',
         'telemetry',
         'safety_attestation',
+        'pq_inspect_vault',
+        'pq_draft_intent',
+        'pq_explain_envelope',
+        'pq_simulate_envelope',
+        'pq_deliver_envelope',
       ],
     );
 

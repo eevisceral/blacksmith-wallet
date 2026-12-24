@@ -55,7 +55,7 @@ function allowOwnerSession() {
   );
 }
 
-test('tool list is the original seven plus keystore session sign_userop submit_userop plan_userops plan_status delegation freeze_all telemetry safety_attestation (17)', () => {
+test('22 tools in stable V1, roadmap and PQ order', () => {
   assert.deepEqual(TOOLS.map((t) => t.name), [
     'resolve_account',
     'get_balances',
@@ -74,6 +74,11 @@ test('tool list is the original seven plus keystore session sign_userop submit_u
     'freeze_all',
     'telemetry',
     'safety_attestation',
+    'pq_inspect_vault',
+    'pq_draft_intent',
+    'pq_explain_envelope',
+    'pq_simulate_envelope',
+    'pq_deliver_envelope',
   ]);
 });
 

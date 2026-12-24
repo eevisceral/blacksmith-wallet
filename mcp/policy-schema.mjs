@@ -10,6 +10,7 @@ import { parseUsdToCents } from './global-budget.mjs';
 
 const KNOWN_POLICY_KEYS = new Set([
   'version',
+  'pq_delivery',
   'max_native_wei',
   'max_erc20',
   'allow_recipients',
@@ -933,6 +934,7 @@ export function emptyPolicy(path) {
     require_dry_run_first: true,
     allow_arbitrary_calls: false,
     allow_unrestricted_session: false,
+    pq_delivery: parsePqDelivery({}),
     require_signed_policy: false,
     windows: {},
     rate_limits: null,
@@ -1104,6 +1106,7 @@ export function parsePolicyDocument(j) {
     allow_recipients: allow,
     require_dry_run_first: j.require_dry_run_first !== false,
     allow_arbitrary_calls: j.allow_arbitrary_calls === true,
+    pq_delivery: parsePqDelivery(j),
     allow_unrestricted_session: j.allow_unrestricted_session === true,
     require_signed_policy: j.require_signed_policy === true,
     windows: parseWindows(j.windows),
@@ -1186,4 +1189,36 @@ export function evaluateApprovalTriggers(move, ercTotals, matchedSelectors, poli
   }
 
   return triggers;
+}
+
+function parsePqDelivery(j) {
+  const defaultPq = {
+    enabled: false,
+    allow_vaults: [],
+    allow_recipients: [],
+    allow_ops: [],
+    max_outer_gas_wei: null,
+    require_dry_run_first: true,
+  };
+  const pqRaw = j.pq_delivery && typeof j.pq_delivery === 'object' ? j.pq_delivery : null;
+  const pq_delivery = pqRaw
+    ? {
+        enabled: pqRaw.enabled === true,
+        allow_vaults: Array.isArray(pqRaw.allow_vaults)
+          ? pqRaw.allow_vaults.map((a) => String(a).toLowerCase()).filter(isAddress)
+          : [],
+        allow_recipients: Array.isArray(pqRaw.allow_recipients)
+          ? pqRaw.allow_recipients.map((a) => String(a).toLowerCase()).filter(isAddress)
+          : [],
+        allow_ops: Array.isArray(pqRaw.allow_ops)
+          ? pqRaw.allow_ops.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+          : ['PAY', 'VOID'],
+        max_outer_gas_wei:
+          pqRaw.max_outer_gas_wei == null || pqRaw.max_outer_gas_wei === ''
+            ? null
+            : BigInt(pqRaw.max_outer_gas_wei),
+        require_dry_run_first: pqRaw.require_dry_run_first !== false,
+      }
+    : defaultPq;
+  return pq_delivery;
 }
