@@ -1,7 +1,7 @@
 ---
 name: verify-pq-vault
 description: "Run and maintain the machine-checked Lean 4 formal verification suite for PQVault (`contracts-pq/src/PQVault.sol`) and PQVaultFactory (`contracts-pq/src/PQVaultFactory.sol`). Use whenever touching PQVault/PQVaultFactory contracts, BKVLT001/BKVPK001 protocol constants, or `formal/Formal/*.lean` proofs."
-sync_commit: fd01a4aa508de4dee0e0425ea7f665d42ae51c12
+sync_commit: f4abcf05f71ad57b53169df58f3f362595898f0c
 toolchain: leanprover/lean4:v4.36.0
 ---
 
@@ -10,7 +10,7 @@ toolchain: leanprover/lean4:v4.36.0
 Machine-checked Lean 4 proof suite covering the state machine, authorization, replay immunity, balance conservation, recovery timelock, and factory safety of `PQVault.sol` and `PQVaultFactory.sol` (protocol `BKVLT001` / `BKVPK001`).
 
 - **Pinned Lean toolchain:** `leanprover/lean4:v4.36.0` (recorded in `formal/lean-toolchain`, zero external dependencies)
-- **Verified `sync_commit`:** `fd01a4aa508de4dee0e0425ea7f665d42ae51c12`
+- **Verified `sync_commit`:** `f4abcf05f71ad57b53169df58f3f362595898f0c`
 - **Warning & axiom policy:** `-DwarningAsError=true` in `formal/lakefile.toml`; `0` `sorry`s, `0` custom axioms, enforced by a `Lean.collectAxioms` kernel gate in `formal/Formal/AxiomAudit.lean` (66 exported theorems; 292 total `Blacksmith` namespace theorems audited).
 
 ## Reproducible Verification Command
@@ -123,7 +123,7 @@ Run:
 git diff --name-only <sync_commit>..HEAD -- contracts-pq/src/PQVault.sol contracts-pq/src/PQVaultFactory.sol formal/
 ```
 
-(Using `sync_commit: fd01a4aa508de4dee0e0425ea7f665d42ae51c12` from this file's frontmatter.)
+(Using `sync_commit: f4abcf05f71ad57b53169df58f3f362595898f0c` from this file's frontmatter.)
 - If the output is empty, verified code has not drifted since `sync_commit`; running `cd formal && lake build && lake env lean Formal/AxiomAudit.lean` is a fast sanity check.
 - If `PQVault.sol` or `PQVaultFactory.sol` changed, inspect every changed line against `formal/Formal/PQVault.lean` before trusting a green `lake build` (remember: Lean checks the model, not Solidity directly).
 
