@@ -46,30 +46,34 @@ function serveUi(fork) {
 }
 
 async function withChrome(url, extraArgs, fn) {
-  const dbg = 20000 + (Date.now() % 20000) + Math.floor(Math.random() * 50);
-  const chrome = launchChrome('v1w-ui-', [`--remote-debugging-port=${dbg}`, ...extraArgs, url]);
+  // Let Chrome reserve a free port and attach before navigating. File URLs
+  // can be normalized by the browser and aren't reliable target identifiers.
+  const chrome = launchChrome('v1w-ui-', ['--remote-debugging-port=0', ...extraArgs, 'about:blank']);
   let ws;
   const pending = new Map();
   const waiters = [];
   try {
     let wsUrl = '';
     const t0 = Date.now();
-    while (Date.now() - t0 < 8000) {
+    let lastError = '';
+    while (Date.now() - t0 < 20000) {
+      if (chrome.child.exitCode != null) throw new Error('Chrome exited with code ' + chrome.child.exitCode);
       try {
+        const dbg = Number(readFileSync(join(chrome.profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
         const pages = await fetch('http://127.0.0.1:' + dbg + '/json/list', { signal: AbortSignal.timeout(500) }).then((r) => r.json());
-        const want = url.split('#')[0];
         const page = (pages || []).find(
-          (p) => p.type === 'page' && p.webSocketDebuggerUrl && String(p.url || '').startsWith(want)
+          (p) => p.type === 'page' && p.webSocketDebuggerUrl && p.url === 'about:blank'
         );
         if (page) {
           wsUrl = page.webSocketDebuggerUrl;
           break;
         }
-      } catch {
+      } catch (e) {
+        lastError = e.message;
       }
       await new Promise((r) => setTimeout(r, 150));
     }
-    if (!wsUrl) fail('chrome DevTools not listening');
+    if (!wsUrl) throw new Error('Chrome DevTools did not become ready. ' + lastError);
     ws = new WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
       ws.addEventListener('open', resolve);
@@ -123,6 +127,9 @@ async function withChrome(url, extraArgs, fn) {
     };
     await send('Runtime.enable');
     await send('Page.enable');
+    const navigation = await send('Page.navigate', { url });
+    if (navigation.errorText) throw new Error('Navigation failed. ' + navigation.errorText);
+    await waitJs(`location.href !== 'about:blank' && document.readyState === 'complete'`);
     await fn({ js, waitJs, send, waitEvent });
   } finally {
     try {
