@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { statSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -390,4 +390,36 @@ test('W15-W17: offline root ceremony CLI + dual-mirror quorum verification (succ
     if (srv2) srv2.close();
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('keygen preserves existing destinations and creates private root files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-output-'));
+  try {
+    const secret = join(dir, 'root.json');
+    const pub = join(dir, 'pub.json');
+    const generate = () => execFileSync(process.execPath,
+      [join(repoRoot, 'release/cli.mjs'), 'keygen', '--out', secret, '--pub-out', pub], { stdio: 'pipe' });
+    generate();
+    const original = readFileSync(secret);
+    if (process.platform !== 'win32') assert.equal(statSync(secret).mode & 0o777, 0o600);
+    assert.throws(generate, /EEXIST/);
+    assert.deepEqual(readFileSync(secret), original);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release verification requires a trusted quorum independent of release metadata', () => {
+  const key = makeTestRootKey(55);
+  const manifest = buildReleaseManifest(repoRoot, { rootKeyIds: [key.keyId] });
+  for (const threshold of [0, -1, '1', 1.5, 2, null]) {
+    const candidate = structuredClone(manifest);
+    candidate.payload.tuf.rootAnchor.threshold = threshold;
+    candidate.manifestDigest = computeManifestDigest(candidate.payload);
+    const result = verifyReleaseManifest(candidate, repoRoot, { trustedRootKeys: [key] });
+    assert.equal(result.ok, false);
+    assert.match(result.errors.join(' '), /trusted policy/);
+  }
+  assert.equal(verifyReleaseManifest(manifest, repoRoot, { requireSignatures: true }).ok, false);
+  assert.throws(() => buildReleaseManifest(repoRoot, { threshold: 2, rootKeyIds: [key.keyId] }), /threshold/);
 });
