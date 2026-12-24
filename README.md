@@ -13,6 +13,8 @@ A stdio MCP (no npm dependencies) lets an agent operate V1 Kernel accounts (`mcp
 
 ## Open the UI
 
+**Deployment pending.** The PQ build below has a predicted CREATE2 address. Until the G4 broadcast and a successful `npm run pin:live` check on both chains, use `npm run dev:fork` for local testing. The previous V1 deployment is listed in the freeze history.
+
 The canonical URL is `web3://0xEd836ab61cE56DFF0069B3ca03467E50d6226499` (Base chain id `:8453`).
 
 In a normal browser:

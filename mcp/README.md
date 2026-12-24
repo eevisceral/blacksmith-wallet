@@ -36,7 +36,7 @@ Do not put the passphrase in a chat or in this JSON file. `chmod 600` the passph
 
 5. Restart the MCP server. Ask: "resolve the Kernel account for EOA 0x… on Base".
 
-## Tools (16: 11 V1 Kernel + 5 non-custodial PQ Vault)
+## Tools available to the operator and owner profiles (22)
 
 | Tool | What it does |
 | --- | --- |
@@ -51,6 +51,12 @@ Do not put the passphrase in a chat or in this JSON file. `chmod 600` the passph
 | `session` | `status` / `create` / `unlock` / `enable` (execute, then executeBatch) / `revoke`. |
 | `sign_userop` | Session if it covers the call, else owner sudo. |
 | `submit_userop` | `eth_call` handleOps; broadcast only with `live: true` and exclusive RPC. Aborts if nonce changed. |
+| `plan_userops` | Create, run, resume or abort a multi-step plan with dependencies and preconditions. |
+| `plan_status` | Inspect a saved plan or list plans by status. |
+| `delegation` | Issue, verify, list or revoke narrower sub-agent permissions. |
+| `freeze_all` | Trigger the local emergency stop across namespaces and lock signing access. |
+| `telemetry` | Inspect spans, counters and latency histograms or export OTLP JSON. |
+| `safety_attestation` | Generate or verify a bundle covering policy, integrity, audit and freeze state. |
 | `pq_inspect_vault` | Block-pinned Ethereum L1 PQVault inspection: code hash, verifier, profileId, balance, PQ key fingerprints, epoch/sequences, active recovery timers, and `Verified`/`Degraded`/`Disputed`/`Reconciling` chain evidence. |
 | `pq_draft_intent` | Draft canonical `BKVLT001` `UnsignedIntent` (`PAY`/`VOID`/`ROTATE`/`START_RECOVERY`/`CANCEL_RECOVERY`) + `BKVPK001` possession messages for handoff to the user's independent local signer or `pq-cli`. Never holds or uses PQ keys. |
 | `pq_explain_envelope` | Independently decode raw `BKVLT001` hex, `UnsignedIntent`, or `SignedEnvelope` into exact legs, epoch/sequence, validity window, required authority, and EIP-7623 floor. |
