@@ -65,17 +65,17 @@ export function loadTemplate(id, overrides = {}) {
   const merged = { ...raw };
 
   if (overrides && typeof overrides === 'object') {
-    if (Array.isArray(overrides.allow_recipients) && overrides.allow_recipients.length) {
+    if (overrides.allow_recipients !== undefined) {
+      if (!Array.isArray(overrides.allow_recipients)) throw new Error('allow_recipients must be an array.');
       merged.allow_recipients = overrides.allow_recipients;
     }
     if (overrides.max_native_wei != null && overrides.max_native_wei !== '') {
       merged.max_native_wei = String(overrides.max_native_wei);
     }
-    if (overrides.require_signed_policy !== undefined) {
-      merged.require_signed_policy = Boolean(overrides.require_signed_policy);
-    }
-    if (overrides.require_dry_run_first !== undefined) {
-      merged.require_dry_run_first = Boolean(overrides.require_dry_run_first);
+    for (const flag of ['require_signed_policy', 'require_dry_run_first']) {
+      if (overrides[flag] === undefined) continue;
+      if (typeof overrides[flag] !== 'boolean') throw new Error(`${flag} must be a boolean.`);
+      merged[flag] = overrides[flag];
     }
     if (overrides.windows && typeof overrides.windows === 'object') {
       merged.windows = overrides.windows;

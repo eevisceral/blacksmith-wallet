@@ -145,6 +145,15 @@ test('Curated Policy Templates: all templates validate strictly against Policy E
   assert.deepEqual(custom.parsed.allow_recipients, [RECIP_A]);
   assert.equal(custom.parsed.namespaces['dca-bot'].max_native_wei, 50000000n);
 
+  const cleared = loadTemplate('treasury-dca', { allow_recipients: [] });
+  assert.deepEqual(cleared.raw.allow_recipients, []);
+  assert.deepEqual(cleared.parsed.allow_recipients, []);
+  for (const flag of ['require_signed_policy', 'require_dry_run_first']) {
+    assert.equal(loadTemplate('treasury-dca', { [flag]: false }).parsed[flag], false);
+    assert.throws(() => loadTemplate('treasury-dca', { [flag]: 'false' }), /boolean/);
+  }
+  assert.throws(() => loadTemplate('treasury-dca', { allow_recipients: 'none' }), /array/);
+
   // Reject unknown template and invalid override address
   assert.throws(() => loadTemplate('does-not-exist'), /Unknown policy template/i);
   assert.throws(
