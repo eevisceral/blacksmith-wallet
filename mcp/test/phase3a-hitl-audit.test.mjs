@@ -118,12 +118,16 @@ function startMockRpc({ chainId = 1, nonce = 0n, txHash = '0x' + 'ab'.repeat(32)
       let result = '0x0';
       if (msg.method === 'eth_chainId') {
         result = '0x' + chainId.toString(16);
+      } else if (msg.method === 'eth_getBalance') {
+        result = '0xde0b6b3a7640000';
       } else if (msg.method === 'eth_getCode') {
         result = '0x';
       } else if (msg.method === 'eth_call') {
         const to = String((msg.params && msg.params[0] && msg.params[0].to) || '').toLowerCase();
         const data = String((msg.params && msg.params[0] && msg.params[0].data) || '').toLowerCase();
-        if (data.startsWith('0x35567e1a')) {
+        if (data.startsWith('0x70a08231')) {
+          result = '0x' + '00'.repeat(32);
+        } else if (data.startsWith('0x35567e1a')) {
           result = '0x' + BigInt(nonce).toString(16).padStart(64, '0');
         } else if (to === AA.toLowerCase()) {
           result = '0x';

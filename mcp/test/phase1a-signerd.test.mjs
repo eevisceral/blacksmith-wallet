@@ -6,7 +6,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodeExecute, encodeTransfer } from '../../onchain-ui/kernel.mjs';
+import { ENTRY_POINT, encodeExecute, encodeTransfer } from '../../onchain-ui/kernel.mjs';
 import { resolveGasPayer } from '../aa-sign.mjs';
 import {
   keystoreLock,
@@ -83,7 +83,7 @@ function setupEnv(t) {
 }
 
 async function startMockRpc(t) {
-  const seen = { calls: [], rawTxs: [], txCountAddrs: [], handleOpsFrom: [] };
+  const seen = { calls: [], rawTxs: [], txCountAddrs: [], callFrom: [] };
   const srv = createHttpServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -101,7 +101,7 @@ async function startMockRpc(t) {
       else if (m.method === 'eth_getLogs') result = [{ address: USDC, topics: [], data: '0x' }];
       else if (m.method === 'eth_call') {
         const tx = m.params && m.params[0];
-        if (tx && tx.from) seen.handleOpsFrom.push(String(tx.from).toLowerCase());
+        if (tx && tx.from) seen.callFrom.push(String(tx.from).toLowerCase());
         result = '0x' + '00'.repeat(32);
       } else if (m.method === 'eth_getTransactionCount') {
         seen.txCountAddrs.push(String(m.params[0]).toLowerCase());
@@ -296,7 +296,7 @@ test('live session-key UserOp signs and broadcasts via relayer.keystore while ow
   // Dry run first (required by policy).
   const dryText = await callTool('submit_userop', { userOp: op, chain: 1, rpc: rpc.url });
   assert.match(dryText, /Dry-run submit/);
-  assert.equal(rpc.seen.handleOpsFrom.at(-1), RELAYER_ADDR);
+  assert.equal(rpc.seen.callFrom.at(-1), ENTRY_POINT.toLowerCase());
 
   // Live broadcast via relayer without owner keystore.
   const liveText = await callTool('submit_userop', { userOp: op, chain: 1, rpc: rpc.url, live: true });

@@ -382,6 +382,7 @@ test('signUserOp & submitUserOp enforce bound intent, EIP-7702 gate, and dry-run
         res.end(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message } }));
       };
       if (m.method === 'eth_chainId') return send('0x1');
+      if (m.method === 'eth_getBalance') return send('0xde0b6b3a7640000');
       if (m.method === 'eth_getCode') {
         const addr = String(m.params[0] || '').toLowerCase();
         return send(addr === DEST ? destCode : '0x6080');
