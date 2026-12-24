@@ -117,7 +117,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -143,6 +143,8 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.10.1
+      - name: Open and save the standalone wallet in Chrome
+        run: node onchain-ui/dev/smoke-ui.mjs --file-only
       - name: Build contracts-pq artifacts
         run: cd contracts-pq && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge build
       - name: Build blacksmith-signer binary

@@ -168,31 +168,13 @@ async function smokeSessions(origin) {
   console.log('ok session network, unavailable reads and wallet changes');
 }
 
-async function main() {
-  try {
-    await waitForRpc(RPC, 8);
-  } catch {
-    fail('start node onchain-ui/dev/run.mjs first');
-  }
-  if (Number(await jrpc(RPC, 'eth_chainId', [])) !== 1) fail('ETH fork chainId want 1');
-
+async function smokeFile() {
   const distPath = join(uiRoot, 'dist/index.html');
   const dist = readFileSync(distPath, 'utf8');
   if (!dist.includes('Your smart account') || dist.includes('src="./app.mjs"')) fail('dist freeze is not inlined');
 
-  const w3 = pageHostFromLocation({ protocol: 'web3:', host: FAKE_HOST, pathname: '/' });
-  if (!w3 || w3.addr !== FAKE_HOST || w3.chain !== 1) fail('web3:// parse ' + JSON.stringify(w3));
-  for (const url of [`https://${FAKE_HOST}.1.w3link.io/`, `https://${FAKE_HOST}.w3eth.io/`]) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(12000), redirect: 'follow' });
-      console.log('ok public gateway', url, r.status);
-    } catch (e) {
-      console.log('skip public gateway', url, (e && e.message) || e);
-    }
-  }
-
   await withChrome(pathToFileURL(distPath).href, ['--allow-file-access-from-files'], async ({ js, waitJs }) => {
-    await waitJs(`document.getElementById('connectLand') && document.title`);
+    await waitJs(`document.readyState === 'complete' && document.getElementById('connectLand') && document.title`);
     const snap = await js(`({
       title: document.title,
       connect: !!document.getElementById('connectLand'),
@@ -210,6 +192,29 @@ async function main() {
     await waitJs(`(document.getElementById('note')?.textContent || '').includes('Saved v1.html')`);
   });
   console.log('ok file:// freeze');
+  return dist;
+}
+
+async function main() {
+  const dist = await smokeFile();
+  if (process.argv.includes('--file-only')) return;
+  try {
+    await waitForRpc(RPC, 8);
+  } catch {
+    fail('start node onchain-ui/dev/run.mjs first');
+  }
+  if (Number(await jrpc(RPC, 'eth_chainId', [])) !== 1) fail('ETH fork chainId want 1');
+
+  const w3 = pageHostFromLocation({ protocol: 'web3:', host: FAKE_HOST, pathname: '/' });
+  if (!w3 || w3.addr !== FAKE_HOST || w3.chain !== 1) fail('web3:// parse ' + JSON.stringify(w3));
+  for (const url of [`https://${FAKE_HOST}.1.w3link.io/`, `https://${FAKE_HOST}.w3eth.io/`]) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(12000), redirect: 'follow' });
+      console.log('public gateway probe', url, r.status);
+    } catch (e) {
+      console.log('skip public gateway', url, (e && e.message) || e);
+    }
+  }
 
   const gw = await serveHtml(dist);
   const gwHost = `${FAKE_HOST}.1.w3link.io`;
