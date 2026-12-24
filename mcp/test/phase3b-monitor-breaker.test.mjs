@@ -469,7 +469,13 @@ test('bounded default session TTLs enforce defaults, max_session_ttl_seconds, an
     max_native_wei: '1000000000000000000',
     allow_recipients: [DEST],
     allow_perpetual_session: true,
+    max_session_ttl_seconds: 7200,
   });
+  const base = { targets: [USDC], selectors: ['a9059cbb'], now: nowMs };
+  for (const expiry of [{ ttlSeconds: 7201 }, { validUntil: nowSec + 7201 }]) {
+    assert.throws(() => sessionCreate({ ...base, ...expiry }), /exceeds max_session_ttl_seconds/i);
+  }
+  assert.equal(sessionCreate({ ...base, ttlSeconds: 7200 }).validUntil, nowSec + 7200);
   const s3 = sessionCreate({ targets: [USDC], selectors: ['a9059cbb'], perpetual: true, now: nowMs });
   assert.equal(s3.validUntil, PERPETUAL_VALID_UNTIL);
 });

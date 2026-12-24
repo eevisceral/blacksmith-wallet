@@ -102,7 +102,7 @@ function resolveSessionValidUntil(opts, pol) {
     if (!Number.isInteger(ttl) || ttl <= 0) {
       throw new Error('session ttlSeconds must be a positive integer.');
     }
-    if (ttl > maxTtl && !allowPerpetual) {
+    if (ttl > maxTtl) {
       throw new Error(`Session TTL ${ttl}s exceeds max_session_ttl_seconds (${maxTtl}s).`);
     }
     return nowSec + ttl;
@@ -113,7 +113,7 @@ function resolveSessionValidUntil(opts, pol) {
     if (!Number.isInteger(vu) || vu <= nowSec) {
       throw new Error('session validUntil must be a Unix timestamp in the future.');
     }
-    if (vu - nowSec > maxTtl && !allowPerpetual) {
+    if (vu - nowSec > maxTtl) {
       throw new Error(
         `Session validUntil (${vu - nowSec}s from now) exceeds max_session_ttl_seconds (${maxTtl}s).`,
       );
