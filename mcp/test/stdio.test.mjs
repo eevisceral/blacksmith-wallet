@@ -6,11 +6,20 @@ import { fileURLToPath } from 'node:url';
 
 const serverPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
 
-function startServer() {
-  const child = spawn(process.execPath, [serverPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+function startServer(entry = serverPath) {
+  const child = spawn(process.execPath, [entry], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buf = '';
   const pending = new Map();
   const errors = [];
+  let failure;
+  const fail = (err) => {
+    failure ??= err;
+    for (const { reject } of pending.values()) reject(failure);
+    pending.clear();
+  };
+  child.on('error', fail);
+  child.stdin.on('error', fail);
+  child.on('close', (code, signal) => fail(new Error(`MCP server exited (${signal || code})`)));
   child.stdout.on('data', (d) => {
     buf += d;
     for (;;) {
@@ -21,7 +30,7 @@ function startServer() {
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.id != null && pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
+        pending.get(msg.id).resolve(msg);
         pending.delete(msg.id);
       } else if (msg.error) {
         errors.push(msg.error);
@@ -29,8 +38,9 @@ function startServer() {
     }
   });
   const call = (msg) => {
+    if (failure) return Promise.reject(failure);
     if (msg.id != null) {
-      const p = new Promise((resolve) => pending.set(msg.id, resolve));
+      const p = new Promise((resolve, reject) => pending.set(msg.id, { resolve, reject }));
       child.stdin.write(JSON.stringify(msg) + '\n');
       return p;
     }
@@ -133,5 +143,14 @@ test('server namespace flag takes precedence over inherited namespace, including
       input: '',
     });
     assert.equal(JSON.parse(output), expected);
+  }
+});
+
+test('stdio reports a failed server startup instead of waiting for a response', { timeout: 10000 }, async () => {
+  const { child, call } = startServer(join(dirname(serverPath), 'missing-server-for-test.mjs'));
+  try {
+    await assert.rejects(call({ jsonrpc: '2.0', id: 1, method: 'ping' }), /MCP server exited|EPIPE/);
+  } finally {
+    child.kill('SIGTERM');
   }
 });
