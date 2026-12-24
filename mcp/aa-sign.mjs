@@ -1045,7 +1045,7 @@ export async function submitUserOp(
         throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
       }
       if (!skipSimulation) {
-        diffSim = await simulateStateDiff({ ...op, signature: '0x' }, {
+        diffSim = await simulateStateDiff({ ...op, signature: isEnableOp(op) ? '0x' + SIG_MODE_ENABLE : '0x' }, {
           policy: livePol,
           intent,
           requireSimulation: livePol.require_simulation,
@@ -1178,7 +1178,7 @@ export async function submitUserOp(
         resolvedIntentHash = bound.intentHash;
       }
       if (!skipSimulation) {
-        diffSim = await simulateStateDiff({ ...op, signature: '0x' }, {
+        diffSim = await simulateStateDiff({ ...op, signature: isEnableOp(op) ? '0x' + SIG_MODE_ENABLE : '0x' }, {
           intent: dryIntent,
           requireSimulation: false,
           jrpcFn,
