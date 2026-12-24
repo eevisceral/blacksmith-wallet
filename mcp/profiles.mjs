@@ -54,9 +54,11 @@ export function toolsForProfile(allTools, profileName) {
     return allTools
       .filter((t) => DRAFTER_TOOLS.has(t.name))
       .map((t) => {
-        if (t.name !== 'submit_userop') return t;
+        if (t.name !== 'submit_userop' && t.name !== 'plan_userops') return t;
         const copy = cloneTool(t);
-        copy.description = 'Dry-run eth_call EntryPoint.handleOps only (live broadcast disabled in drafter profile).';
+        copy.description = t.name === 'plan_userops'
+          ? 'Create, dry-run or abort a plan. Live broadcast is disabled in the drafter profile.'
+          : 'Dry-run eth_call EntryPoint.handleOps only (live broadcast disabled in drafter profile).';
         if (copy.inputSchema && copy.inputSchema.properties) {
           delete copy.inputSchema.properties.live;
           delete copy.inputSchema.properties.gas_payer;
@@ -94,7 +96,13 @@ export function toolsForProfile(allTools, profileName) {
       } else if (copy.name === 'sign_userop' && copy.inputSchema && copy.inputSchema.properties) {
         copy.description = 'Sign a UserOp v0.6 with the unlocked session key (owner sudo disabled in session-agent profile).';
         copy.inputSchema.properties.signer = { type: 'string', enum: ['session'] };
-      } else if (copy.name === 'submit_userop' && copy.inputSchema && copy.inputSchema.properties) {
+      } else if (copy.name === 'delegation') {
+        copy.inputSchema.properties.action.enum = ['mint', 'verify', 'list'];
+        copy.description = 'List, verify or mint narrower delegations. Revocation requires an operator or owner.';
+      } else if (copy.name === 'submit_userop' || copy.name === 'plan_userops') {
+        if (copy.name === 'plan_userops') {
+          copy.inputSchema.properties.signer = { type: 'string', enum: ['session'] };
+        }
         copy.inputSchema.properties.gas_payer = {
           type: 'string',
           enum: ['relayer'],

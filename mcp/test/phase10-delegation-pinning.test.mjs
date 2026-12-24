@@ -9,7 +9,7 @@ import { hexBuf, keccak256, privateToAddress, randomPrivateKeyBytes } from '../e
 import { secp256k1SignDigest } from '../signer-worker.mjs';
 import { writeKeystore } from '../keystore.mjs';
 import { parsePolicyDocument } from '../policy-schema.mjs';
-import { loadPolicy, policyCanonicalHash, policyEvaluate, reserveSpend, signPolicyFile } from '../policy.mjs';
+import { loadPolicy, policyStatus, policyCanonicalHash, policyEvaluate, reserveSpend, signPolicyFile } from '../policy.mjs';
 import {
   MAX_DELEGATION_DEPTH,
   attenuatePolicy,
@@ -1018,4 +1018,19 @@ test('PBT: 100% rejection of randomized privilege-escalation mutations at any ho
     },
     { runs: 150 },
   );
+});
+
+test('policy status reports the environment integrity requirement when loading fails', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bs-policy-status-'));
+  const previous = process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST;
+  t.after(() => {
+    if (previous === undefined) delete process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST;
+    else process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST = '1';
+  const status = policyStatus({ policyFile: join(dir, 'policy.json') });
+  assert.equal(status.valid, false);
+  assert.equal(status.missing, true);
+  assert.equal(status.requireIntegrityManifest, true);
 });

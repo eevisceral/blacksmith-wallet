@@ -336,6 +336,8 @@ export function policyStatus(opts = {}) {
   const p = opts.policyFile || policyPath();
   const sigFile = opts.sigFile || policySigPath(p);
   const requireSignedPolicy = opts.requireSignedPolicy === true || process.env.BLACKSMITH_REQUIRE_SIGNED_POLICY === '1';
+  const requireIntegrityManifest =
+    opts.requireIntegrityManifest === true || process.env.BLACKSMITH_REQUIRE_INTEGRITY_MANIFEST === '1';
   const missing = !existsSync(p);
   const sigPresent = existsSync(sigFile);
   try {
@@ -348,7 +350,7 @@ export function policyStatus(opts = {}) {
       missing: pol.missing,
       sigPresent,
       requireSignedPolicy: requireSignedPolicy || pol.require_signed_policy,
-      requireIntegrityManifest: Boolean(opts.requireIntegrityManifest || pol.require_integrity_manifest),
+      requireIntegrityManifest: requireIntegrityManifest || pol.require_integrity_manifest,
       valid: !pol.missing,
       signed: pol.signed,
       signer: pol.policySigner || '',
@@ -367,7 +369,7 @@ export function policyStatus(opts = {}) {
       missing,
       sigPresent,
       requireSignedPolicy,
-      requireIntegrityManifest: Boolean(opts.requireIntegrityManifest),
+      requireIntegrityManifest,
       valid: false,
       signed: false,
       signer: '',

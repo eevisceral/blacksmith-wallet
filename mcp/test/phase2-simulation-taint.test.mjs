@@ -555,8 +555,18 @@ test('profiles unit: read-only, drafter, session-agent, operator/owner enforceme
   assert.throws(() => enforceProfile('drafter', 'submit_userop', { live: true }), /live broadcast is disabled/i);
   assert.equal(enforceProfile('drafter', 'submit_userop', {}).dry_run, true);
 
+  const draftPlan = toolsForProfile(TOOLS, 'drafter').find((t) => t.name === 'plan_userops');
+  assert.equal(draftPlan.inputSchema.properties.live, undefined);
+  assert.equal(draftPlan.inputSchema.properties.gas_payer, undefined);
+
   // session-agent restrictions
   const saTools = toolsForProfile(TOOLS, 'session-agent');
+  const plan = saTools.find((t) => t.name === 'plan_userops').inputSchema.properties;
+  assert.deepEqual(plan.signer.enum, ['session']);
+  assert.deepEqual(plan.gas_payer.enum, ['relayer']);
+  const delegation = saTools.find((t) => t.name === 'delegation').inputSchema.properties;
+  assert.deepEqual(delegation.action.enum, ['mint', 'verify', 'list']);
+  assert.ok(TOOLS.find((t) => t.name === 'delegation').inputSchema.properties.action.enum.includes('revoke'));
   const ksTool = saTools.find((t) => t.name === 'keystore');
   assert.deepEqual(ksTool.inputSchema.properties.role.enum, ['relayer']);
   const sessTool = saTools.find((t) => t.name === 'session');
