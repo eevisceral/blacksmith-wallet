@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp, requiredPrefund } from '../onchain-ui/kernel.mjs';
+import { ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp } from '../onchain-ui/kernel.mjs';
 import { keccak256 } from './eth-crypto.mjs';
 import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import {
@@ -34,7 +34,7 @@ import {
   withSpendLock,
   writeLegacySpend,
 } from './spend-ledger.mjs';
-import { validatePaymasterPolicy } from './paymaster.mjs';
+import { requiredPrefundV06, validatePaymasterPolicy } from './paymaster.mjs';
 import {
   assertIntegrityManifest,
   computeIntegrityManifest,
@@ -677,12 +677,7 @@ function inspectUserOp(op, policy, opts = {}) {
   const walkErr = walkCalls(calls, 0);
   if (walkErr) return { error: walkErr };
 
-  const prefund = requiredPrefund(
-    bi(op.callGasLimit),
-    bi(op.verificationGasLimit),
-    bi(op.preVerificationGas),
-    bi(op.maxFeePerGas),
-  );
+  const prefund = requiredPrefundV06(op);
   const pmCheck = validatePaymasterPolicy(op, policy, {
     now: opts.now != null ? Number(opts.now) : Date.now(),
     prefund,
@@ -1180,7 +1175,7 @@ function checkRollingGasLimits(records, activeEntries, move, policy, now, op) {
     }
     if (gl.max_reverted_gas_wei_per_hour != null) {
       const rev1h = aggregateRevertedGas(records, { now, windowMs: 3600 * 1000 });
-      if (rev1h.gasWei >= gl.max_reverted_gas_wei_per_hour) {
+      if (rev1h.gasWei > 0n && rev1h.gasWei >= gl.max_reverted_gas_wei_per_hour) {
         return `policy: 1h reverted gas waste ${rev1h.gasWei} wei reached gas_limits.max_reverted_gas_wei_per_hour ${gl.max_reverted_gas_wei_per_hour}.`;
       }
     }

@@ -222,8 +222,7 @@ export function buildBaseSepoliaWalkthrough({
       `1. Fund your Base Sepolia EOA / Kernel with testnet ETH from ${BASE_SEPOLIA_PRESET.faucet} (~0.001 ETH is plenty).`,
       `2. Verify local setup: BLACKSMITH_HOME=${homeDir || '~/.blacksmith'} npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp doctor`,
       `3. Inspect the $1-capped Policy Engine v2 file and review the WYSIWYS summaryHash (${wysiwys.summaryHash}).`,
-      '4. Run a dry-run submit_userop (live: false) via your IDE MCP client to simulate EntryPoint.handleOps before broadcasting.',
-      '5. Once dry-run passes, run submit_userop with live: true (or start the local companion server for HITL WYSIWYS approval).',
+      '4. This is an offline example. submit_userop does not support Base Sepolia.',
     ],
   };
 }
@@ -459,6 +458,11 @@ export async function runInit(argv, io = {}) {
   const loaded = loadTemplate(templateId, overrides);
 
   const policyFile = join(homeDir, 'policy.json');
+  for (const [generate, name] of [[generateOwner, 'keystore.json'], [generateRelayer, 'relayer.keystore.json']]) {
+    if (generate && existsSync(join(homeDir, name))) {
+      throw new Error(`Keystore already exists at ${join(homeDir, name)}. --force only replaces configuration.`);
+    }
+  }
   const createdFiles = [];
   if (!existsSync(policyFile) || flags.force) {
     writeFileSync(policyFile, JSON.stringify(loaded.raw, null, 2) + '\n', { mode: 0o600 });
@@ -474,9 +478,6 @@ export async function runInit(argv, io = {}) {
     const pass = readPassFileStrict(passFile);
     if (generateOwner) {
       const ksPath = join(homeDir, 'keystore.json');
-      if (existsSync(ksPath) && !flags.force) {
-        throw new Error(`Owner keystore already exists at ${ksPath}. Pass --force to overwrite.`);
-      }
       const raw = randomPrivateKeyBytes();
       try {
         owner = writeKeystore(raw, pass, ksPath);
@@ -487,9 +488,6 @@ export async function runInit(argv, io = {}) {
     }
     if (generateRelayer) {
       const relPath = join(homeDir, 'relayer.keystore.json');
-      if (existsSync(relPath) && !flags.force) {
-        throw new Error(`Relayer keystore already exists at ${relPath}. Pass --force to overwrite.`);
-      }
       const raw = randomPrivateKeyBytes();
       try {
         relayer = writeRelayerKeystore(raw, pass, relPath);

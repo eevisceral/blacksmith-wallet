@@ -19,6 +19,7 @@ import { getRpcUrl, jrpc } from '../onchain-ui/rpc.mjs';
 import { is7702 } from '../onchain-ui/dest.mjs';
 import { word } from '../onchain-ui/util.mjs';
 import { keccak256 } from './eth-crypto.mjs';
+import { parsePaymasterAndData } from './paymaster.mjs';
 import { canonicalJson } from './policy.mjs';
 import { decodeCallData, decodeKnownInnerCall } from './tools-decode.mjs';
 import { normalizeIntent, sanitizeRevertReason } from './taint.mjs';
@@ -230,7 +231,7 @@ export function verifyDiffAgainstPolicy(diff, op, policy) {
   const allowed = buildAllowedSet(policy);
   const kernel = diff.kernel;
 
-  const prefund = requiredPrefund(
+  const prefund = parsePaymasterAndData(op.paymasterAndData).hasPaymaster ? 0n : requiredPrefund(
     BigInt(op.callGasLimit || 0n),
     BigInt(op.verificationGasLimit || 0n),
     BigInt(op.preVerificationGas || 0n),

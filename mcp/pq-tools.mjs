@@ -219,7 +219,7 @@ export function createPqHandlers(withChain) {
         if (!leg || typeof leg !== 'object') throw new Error(`legs[${idx}] must be an object.`);
         const amount =
           leg.amount_wei != null
-            ? BigInt(leg.amount_wei)
+            ? leg.amount_wei
             : leg.amount_eth != null
               ? parseAmt(String(leg.amount_eth), 18)
               : null;
@@ -356,12 +356,12 @@ export function createPqHandlers(withChain) {
       );
     }
     const { method, calldata } = encodeEnvelopeCall(env);
-    const pinTag = info.evidence.blockHash || 'latest';
+    const pinTag = { blockHash: info.evidence.blockHash, requireCanonical: true };
     const txObj = { to: env.decoded.vault, data: calldata };
     if (opts.from) txObj.from = normalizeAddress(opts.from);
 
     await rpcCall('eth_call', [txObj, pinTag]);
-    const estHex = await rpcCall('eth_estimateGas', [txObj]);
+    const estHex = await rpcCall('eth_estimateGas', [txObj, pinTag]);
     const estGas = BigInt(estHex);
     const bounds = checkGasBounds(env.decoded.opKind, calldata, estGas);
     if (!bounds.withinBounds) {
@@ -508,6 +508,8 @@ export const PQ_TOOLS = [
         vault: { type: 'string', description: 'PQVault contract address (0x + 40 hex).' },
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
+        beacon_url: { type: 'string' },
+        corroboration_rpcs: { type: 'array', items: { type: 'string' } },
         expected_code_hash: { type: 'string', description: 'Optional pinned runtime code keccak256 (0x + 64 hex).' },
         allow_custom_profile: { type: 'boolean', description: 'Allow non-first-release profileId for testing.' },
       },
@@ -539,7 +541,7 @@ export const PQ_TOOLS = [
             properties: {
               recipient: { type: 'string' },
               amount_eth: { type: 'string' },
-              amount_wei: { type: ['string', 'integer'] },
+              amount_wei: { type: ['string', 'integer'], minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
             },
           },
         },
@@ -577,6 +579,8 @@ export const PQ_TOOLS = [
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
         from: { type: 'string', description: 'Optional outer payer address for simulation.' },
+        beacon_url: { type: 'string' },
+        corroboration_rpcs: { type: 'array', items: { type: 'string' } },
         expected_code_hash: { type: 'string' },
         allow_custom_profile: { type: 'boolean' },
       },
@@ -595,6 +599,8 @@ export const PQ_TOOLS = [
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
         live: { type: 'boolean', description: 'Must be true to broadcast. Default false (dry-run).' },
+        beacon_url: { type: 'string' },
+        corroboration_rpcs: { type: 'array', items: { type: 'string' } },
         expected_code_hash: { type: 'string' },
         allow_custom_profile: { type: 'boolean' },
       },

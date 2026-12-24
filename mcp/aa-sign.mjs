@@ -15,7 +15,6 @@ import {
   classifyHandleOpsRevert,
   SIG_MODE_ENABLE,
   isEnableOp,
-  requiredPrefund,
 } from '../onchain-ui/kernel.mjs';
 import { call, jrpc, getRpcUrl, executionRevert } from '../onchain-ui/rpc.mjs';
 import { isSupportedChain } from '../onchain-ui/chains.mjs';
@@ -56,7 +55,6 @@ import { checkBreakerGate, evaluateAnomalies, tripBreaker } from './monitor.mjs'
 import { activeNamespace } from './namespace.mjs';
 import { parsePaymasterAndData, validatePaymasterPolicy, verifyPaymasterOnChain } from './paymaster.mjs';
 import { assertKeyNotRevoked } from './tombstone.mjs';
-import { recordRevertedGas } from './spend-ledger.mjs';
 import { isIntegrityError } from './integrity.mjs';
 import { verifyDelegationChain } from './delegation.mjs';
 
@@ -1254,24 +1252,6 @@ export async function submitUserOp(
       };
     }
     if (!sim.ok) {
-      const simPrefund = requiredPrefund(
-        BigInt(op.callGasLimit || 0n),
-        BigInt(op.verificationGasLimit || 0n),
-        BigInt(op.preVerificationGas || 0n),
-        BigInt(op.maxFeePerGas || 0n),
-      );
-      try {
-        recordRevertedGas(blacksmithHome(), {
-          opHash: hash,
-          gasWei: simPrefund,
-          chainId: chain,
-          session: spendCtx.session,
-          namespace: ns,
-          reason: sim.text,
-          now,
-        });
-      } catch {
-      }
       recordAuditSafe({
         event: 'SIMULATION',
         chain_id: chain,

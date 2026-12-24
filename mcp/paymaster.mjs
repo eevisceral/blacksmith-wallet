@@ -90,6 +90,15 @@ function checkValidityWindow(spec, nowSec, label) {
   return '';
 }
 
+// EntryPoint v0.6 reserves up to two postOp attempts for a paymaster.
+export function requiredPrefundV06(op) {
+  const multiplier = parsePaymasterAndData(op.paymasterAndData).hasPaymaster ? 3n : 1n;
+  return requiredPrefund(
+    bi(op.callGasLimit), bi(op.verificationGasLimit) * multiplier,
+    bi(op.preVerificationGas), bi(op.maxFeePerGas),
+  );
+}
+
 function checkSponsorWindows(activeEntries, paymaster, prefund, windows, now, label) {
   if (!windows || !activeEntries) return '';
   for (const [durKey, win] of Object.entries(windows)) {
@@ -161,15 +170,7 @@ export function validatePaymasterPolicy(op, policy, { now = Date.now(), prefund 
     };
   }
 
-  const opPrefund =
-    prefund != null
-      ? BigInt(prefund)
-      : requiredPrefund(
-          bi(op.callGasLimit),
-          bi(op.verificationGasLimit),
-          bi(op.preVerificationGas),
-          bi(op.maxFeePerGas),
-        );
+  const opPrefund = prefund != null ? BigInt(prefund) : requiredPrefundV06(op);
 
   const effectivePerOpCap =
     pmPol.max_sponsor_wei_per_op != null && entry.max_sponsor_wei_per_op != null

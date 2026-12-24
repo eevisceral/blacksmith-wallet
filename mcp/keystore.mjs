@@ -274,7 +274,7 @@ export function writeKeystore(privHex, pass, dest) {
   const json = encryptKeystore(privHex, pass, address);
   const path = dest || keystorePath();
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(json, null, 2) + '\n', { mode: 0o600 });
+  writeFileSync(path, JSON.stringify(json, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
   tightenFile(path);
   try {
     const back = withPasswordFile((file) => castKeyAddress(path, file), pass);

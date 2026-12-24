@@ -84,10 +84,10 @@ import {
   relayerUnlock,
   relayerLock,
 } from './keystore.mjs';
-import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, withUnlockedSession, reconcileSessions } from './session.mjs';
+import { sessionEnableTouches, sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, withUnlockedSession, reconcileSessions } from './session.mjs';
 import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall, purgeSignedForSession } from './aa-sign.mjs';
 import { loadPolicy, policyStatus } from './policy.mjs';
-import { parsePaymasterAndData, validatePaymasterPolicy } from './paymaster.mjs';
+import { parsePaymasterAndData, requiredPrefundV06, validatePaymasterPolicy } from './paymaster.mjs';
 import { getRevocationEpoch, listTombstones } from './tombstone.mjs';
 import {
   listDelegations,
@@ -691,7 +691,7 @@ export function planCalls(assets, ctx) {
       return { err: `deposit: ${x.amount} exceeds deposit − prefund — max is ${fmtAmt(cap, 18, 'ETH', Infinity)}.` };
     }
     epOut += amount;
-    calls.push({ to: ENTRY_POINT, value: 0n, data: encodeWithdrawTo(to, amount) });
+    calls.push({ to: ctx.entryPoint ?? ENTRY_POINT, value: 0n, data: encodeWithdrawTo(to, amount) });
     lines.push(`- ${fmtAmt(amount, 18, 'ETH', Infinity)} → ${to} (EntryPoint deposit withdrawTo)`);
   }
   return { calls, lines, ethOut, epOut };
@@ -809,7 +809,7 @@ async function prepareUserOpV07(a, chain, adapter, assets, rawCalls) {
           tokens.set(key, { ...m, bal: word(balHex) });
         }),
     );
-    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund: effectivePrefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
+    const plan = assets.length ? planCalls(assets, { entryPoint: adapter.entryPoint, to, eth, dep, prefund: effectivePrefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
     if (plan.err) return `Cannot prepare this UserOp: ${plan.err}`;
     const calls = [...plan.calls, ...rawCalls];
     const ethOut = plan.ethOut + rawCalls.reduce((s, c) => s + c.value, 0n);
@@ -902,8 +902,8 @@ async function prepareUserOp(a) {
     }
     const fees = feesFromBlock(block);
     const gas = opGas(nLegs);
-    const prefund = requiredPrefund(gas.callGasLimit, gas.verificationGasLimit, gas.preVerificationGas, fees.maxFeePerGas);
     const paymasterAndData = a.paymasterAndData != null ? needHex(a.paymasterAndData, 'paymasterAndData') : '0x';
+    const prefund = requiredPrefundV06({ ...gas, ...fees, paymasterAndData });
     const pmParsed = parsePaymasterAndData(paymasterAndData);
     if (pmParsed.error) throw new Error(pmParsed.error);
     if (pmParsed.hasPaymaster) {
@@ -981,6 +981,7 @@ async function prepareUserOp(a) {
       '',
       `userOpHash: ${userOpHash} — packed locally (EntryPoint v0.6). A node cannot substitute this hash. sign_userop packs the signature (session plugin or 0x00000000 ‖ 65-byte owner ECDSA). The hash does not cover the signature field.`,
       '',
+      pmParsed.hasPaymaster ? `Paymaster prefund ${prefund} wei includes three verification gas allowances.` :
       `Prefund ${prefund} wei (${fmtAmt(prefund, 18, 'ETH')}) = (callGas ${gas.callGasLimit} + verification ${gas.verificationGasLimit} + preVerification ${gas.preVerificationGas}) × maxFee ${fmtAmt(fees.maxFeePerGas, 9, 'gwei')}. EntryPoint takes it from the deposit first, then Kernel ETH. The EOA pays the outer handleOps tx gas itself.`,
     );
     if (boundIntentRec) lines.push('', `Intent bound: ${boundIntentRec.intentHash}`);
@@ -1128,7 +1129,7 @@ async function explainUserOp(a) {
   const decoded = decodeCallData(callData);
   const lines = [];
   if (op) {
-    const pre = requiredPrefund(op.callGasLimit, op.verificationGasLimit, op.preVerificationGas, op.maxFeePerGas);
+    const pre = requiredPrefundV06(op);
     const sig = stripHex(op.signature);
     const mode = sig.slice(0, 8);
     const pmInfo = parsePaymasterAndData(op.paymasterAndData);
@@ -1453,13 +1454,7 @@ async function sessionTool(a) {
         'Each enable call is the bare selector, so the target can revert it and the UserOperationEvent can show success false. The session is installed during validation either way.',
         '',
       ];
-      const touches = [];
-      for (const target of session.targets) {
-        for (const sig of session.selectors) {
-          const hex = String(sig).replace(/^0x/i, '').toLowerCase();
-          touches.push({ to: target, data: '0x' + hex });
-        }
-      }
+      const touches = sessionEnableTouches(session);
       if (!touches.length) {
         throw new Error('Enable needs a target and a 4-byte selector. That call is the UserOp the enable runs.');
       }

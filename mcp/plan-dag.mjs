@@ -18,6 +18,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { encodeBalanceOf, hashUserOp, isAddress } from '../onchain-ui/kernel.mjs';
+import { operationStatus } from './userop-receipt.mjs';
 import { getRpcUrl, jrpc } from '../onchain-ui/rpc.mjs';
 import { normChain } from '../onchain-ui/chains.mjs';
 import { hex, word } from '../onchain-ui/util.mjs';
@@ -53,6 +54,7 @@ export const PLAN_STATUSES = {
 
 export const STEP_STATUSES = {
   PENDING: 'pending',
+  SUBMITTED: 'submitted',
   RUNNING: 'running',
   PENDING_APPROVAL: 'pending_approval',
   COMPLETED: 'completed',
@@ -742,7 +744,7 @@ export function preflightPlanPolicy(plan, policy = loadPolicy(), opts = {}) {
     paymasterOps,
   };
   if (ns) {
-    const nsErr = checkAggregateLedger(namespaceDir(ns, homeDir), aggregate, pendingIds.length, effective, {
+    const nsErr = checkAggregateLedger(namespaceDir(homeDir, ns), aggregate, pendingIds.length, effective, {
       ...ledgerCtx,
       includeLegacy: false,
     });
@@ -1195,12 +1197,16 @@ function collectTransitiveDependents(startId, steps) {
 
 async function defaultExecuteStep({ step, plan, planGraph, opts }) {
   const op = normalizeUserOp(step.user_op, `step "${step.step_id}"`);
+  const userOpHash = hashUserOp(op, plan.chain_id).toLowerCase();
+  const draft = buildWysiwysSummary({ userOp: op, userOpHash, chainId: plan.chain_id, planGraph });
+  if (userOpHash !== step.user_op_hash || draft.summaryHash !== step.wysiwys_summary_hash) {
+    throw new Error('WYSIWYS_TAMPER: plan step changed after drafting.');
+  }
   const signed = await signUserOp(op, {
     signer: opts.signer || 'auto',
     chainId: plan.chain_id,
     namespace: opts.namespace,
     policyOpts: opts.policyOpts,
-    expectedSummaryHash: step.wysiwys_summary_hash,
     planGraph,
     skipSimulation: opts.skipSimulation,
     jrpcFn: opts.jrpcFn,
@@ -1223,7 +1229,7 @@ async function defaultExecuteStep({ step, plan, planGraph, opts }) {
     exclusiveRpc: opts.exclusiveRpc === true,
     namespace: opts.namespace,
     policyOpts: opts.policyOpts,
-    expectedSummaryHash: step.wysiwys_summary_hash,
+    expectedSummaryHash: signed.summaryHash,
     planGraph,
     skipSimulation: opts.skipSimulation,
     jrpcFn: opts.jrpcFn,
@@ -1250,7 +1256,7 @@ async function defaultExecuteStep({ step, plan, planGraph, opts }) {
     };
   }
   return {
-    status: 'completed',
+    status: 'submitted',
     dry_run: false,
     userOpHash: submitted.userOpHash,
     txHash: submitted.txHash || submitted.tx || '',
@@ -1295,6 +1301,26 @@ export async function runPlan(planId, opts = {}) {
     throw new Error(`Plan ${planId} failed (${plan.abort_reason || 'failed'}) and cannot be resumed.`);
   }
 
+  // Reconcile a previous broadcast before preflight, expiry, or retry. A
+  // missing receipt or transport failure must never resubmit the operation.
+  const broadcast = plan.steps.find(s => s.status === STEP_STATUSES.SUBMITTED);
+  if (broadcast) {
+    const rpc = opts.jrpcFn || jrpc;
+    const receipt = await rpc(opts.rpcUrl || getRpcUrl(), 'eth_getTransactionReceipt', [broadcast.tx_hash], 10000);
+    const status = operationStatus(receipt, broadcast.tx_hash, broadcast.user_op_hash);
+    if (status === 'PENDING') return { status: PLAN_STATUSES.PAUSED, waiting_step: broadcast.step_id, plan };
+    if (status === 'FAILED') {
+      broadcast.status = STEP_STATUSES.FAILED;
+      broadcast.error = 'Submitted operation reverted.';
+      plan.status = PLAN_STATUSES.FAILED;
+      plan.abort_reason = broadcast.error;
+      save(plan);
+      return { status: plan.status, failed_step: broadcast.step_id, error: broadcast.error, plan };
+    }
+    broadcast.status = STEP_STATUSES.COMPLETED;
+    broadcast.completed_at = nowFn();
+    save(plan);
+  }
   if (preview) plan.dry_run = true;
   const startNow = nowFn();
   if (startNow >= Number(plan.expires_at)) {
@@ -1467,9 +1493,16 @@ export async function runPlan(planId, opts = {}) {
           status: PLAN_STATUSES.PAUSED,
           waiting_step: id,
           approval_id: step.approval_id,
-          summary_hash: step.wysiwys_summary_hash,
+          summary_hash: res.summaryHash || step.wysiwys_summary_hash,
           plan,
         };
+      }
+      if (!preview && res?.status === 'submitted' && /^0x[0-9a-f]{64}$/i.test(res.txHash)) {
+        step.status = STEP_STATUSES.SUBMITTED;
+        step.tx_hash = res.txHash.toLowerCase();
+        plan.status = PLAN_STATUSES.PAUSED;
+        save(plan);
+        return { status: plan.status, waiting_step: id, tx_hash: step.tx_hash, plan };
       }
       if (!res || res.status !== 'completed' || (!preview && (res.dry_run || !(res.txHash || res.tx_hash)))) {
         throw new Error('Step execution did not return a confirmed result for the requested mode.');

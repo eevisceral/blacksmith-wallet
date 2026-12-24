@@ -393,7 +393,7 @@ Options:
   --port <num>          Loopback TCP port (default: 8787)
   --home <dir>          Data directory (default: BLACKSMITH_HOME or ~/.blacksmith)
   --namespace <id>      Optional agent namespace
-  --token-file <path>   Mode-0600 file containing the Bearer token (otherwise random per boot)
+  --token-file <path>   Mode-0600 Bearer token file (or BLACKSMITH_COMPANION_TOKEN_FILE)
   --owner <0x...>       Expected owner address for approval verification
   -h, --help            Show this help
 `;
@@ -416,13 +416,15 @@ export async function runCompanionCli(argv, io = {}) {
     else if (a === '--owner' && args[i + 1]) opts.expectedOwner = args[++i];
   }
 
+  opts.tokenFile ||= process.env.BLACKSMITH_COMPANION_TOKEN_FILE;
+  if (!opts.tokenFile) throw new Error('companion: provide --token-file or BLACKSMITH_COMPANION_TOKEN_FILE.');
   const instance = await startCompanionServer(opts);
   stdout(
     JSON.stringify({
       event: 'companion_listening',
       url: instance.url,
       pid: process.pid,
-      authMode: opts.tokenFile ? 'token-file' : 'ephemeral-bearer',
+      authMode: 'token-file',
     }) + '\n',
   );
   return { exitCode: 0, instance };

@@ -51,7 +51,7 @@ Do not put the passphrase in a chat or in this JSON file. `chmod 600` the passph
 | `session` | `status` / `create` / `unlock` / `enable` (execute, then executeBatch) / `revoke`. |
 | `sign_userop` | Session if it covers the call, else owner sudo. |
 | `submit_userop` | `eth_call` handleOps; broadcast only with `live: true` and exclusive RPC. Aborts if nonce changed. |
-| `plan_userops` | Create, run, resume or abort a multi-step plan with dependencies and preconditions. Previews leave saved progress unchanged. Only live execution records step outcomes. Resuming skips previously failed steps. |
+| `plan_userops` | Create, run, resume or abort a multi-step plan with dependencies and preconditions. Previews leave saved progress unchanged. Only live execution records step outcomes. Resume after broadcast to check the transaction receipt and matching UserOperationEvent before advancing. Resuming skips previously failed steps. |
 | `plan_status` | Inspect a saved plan or list plans by status. |
 | `delegation` | Issue, verify, list or revoke narrower sub-agent permissions. |
 | `freeze_all` | Trigger the local emergency stop across namespaces and lock signing access. |

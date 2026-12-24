@@ -166,6 +166,7 @@ function defaultBreakerDoc() {
 function readBreakerUnlocked(homeDir) {
   const p = breakerPath(homeDir);
   if (!existsSync(p)) return defaultBreakerDoc();
+  const modified = Math.trunc(statSync(p).mtimeMs);
   let doc;
   try {
     doc = JSON.parse(readFileSync(p, 'utf8'));
@@ -176,8 +177,8 @@ function readBreakerUnlocked(homeDir) {
       state: BREAKER_STATES.TRIPPED,
       reason: 'breaker.json is corrupt — failing closed until owner reset.',
       triggered_rule: 'corrupt_breaker_state',
-      tripped_at: Date.now(),
-      updated_at: Date.now(),
+      tripped_at: modified,
+      updated_at: modified,
     };
   }
   const st = String((doc && doc.state) || '').toUpperCase();
@@ -187,8 +188,8 @@ function readBreakerUnlocked(homeDir) {
       state: BREAKER_STATES.TRIPPED,
       reason: `breaker.json has unrecognized state "${doc && doc.state}" — failing closed until owner reset.`,
       triggered_rule: 'invalid_breaker_state',
-      tripped_at: Date.now(),
-      updated_at: Date.now(),
+      tripped_at: modified,
+      updated_at: modified,
     };
   }
   return {
@@ -571,6 +572,9 @@ export async function resetBreaker({
 
   const next = withBreakerLock(homeDir, () => {
     const cur = readBreakerUnlocked(homeDir);
+    if (breakerResetDigest(cur) !== digest) {
+      throw new Error('breaker reset: state changed during authorization. Request a fresh reset.');
+    }
     const prevState = cur.state;
     const armed = {
       ...cur,
@@ -820,7 +824,7 @@ export function evaluateAnomalies({
     const revCap = policy && policy.gas_limits && policy.gas_limits.max_reverted_gas_wei_per_hour;
     if (revCap != null) {
       const rev1h = aggregateRevertedGas(ledgerRecords, { now, windowMs: 3600 * 1000 });
-      if (rev1h.gasWei >= revCap) {
+      if (rev1h.gasWei > 0n && rev1h.gasWei >= revCap) {
         findings.push({
           severity: BREAKER_STATES.TRIPPED,
           rule: 'reverted_gas_burn_exceeded',

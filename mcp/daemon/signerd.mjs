@@ -64,6 +64,7 @@ import {
   sessionDropAllLocal,
   sessionLock,
   sessionRevokeLocal,
+  sessionEnableTouches,
   sessionStatus,
   sessionUnlock,
   unlockedSession,
@@ -630,13 +631,7 @@ export async function startSignerd(opts = {}) {
               'Each enable call is the bare selector, so the target can revert it and the UserOperationEvent can show success false. The session is installed during validation either way.',
               '',
             ];
-            const touches = [];
-            for (const target of session.targets) {
-              for (const sig of session.selectors) {
-                const hex = String(sig).replace(/^0x/i, '').toLowerCase();
-                touches.push({ to: target, data: '0x' + hex });
-              }
-            }
+            const touches = sessionEnableTouches(session);
             if (!touches.length) {
               throw new Error('Enable needs a target and a 4-byte selector. That call is the UserOp the enable runs.');
             }

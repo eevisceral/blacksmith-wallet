@@ -6,13 +6,16 @@
  * WYSIWYS summary, HITL approval gate, and `signerd` signing/submission pipeline.
  */
 import {
+  ENTRY_POINT,
+  encodeGetNonce,
   PLACEHOLDER_ECDSA,
   encodeExecute,
   encodeExecuteBatch,
   hashUserOp,
   isAddress,
 } from '../../onchain-ui/kernel.mjs';
-import { isSupportedChain, normChain } from '../../onchain-ui/chains.mjs';
+import { operationStatus } from '../userop-receipt.mjs';
+import { CHAINS, isSupportedChain, normChain } from '../../onchain-ui/chains.mjs';
 import { jrpc } from '../../onchain-ui/rpc.mjs';
 import { blacksmithHome, loadPolicy, policyEvaluate, reserveSpend } from '../policy.mjs';
 import { checkBreakerGate } from '../monitor.mjs';
@@ -89,6 +92,7 @@ export function createEip1193Provider({
   simulateFn = null,
   signAndSubmit = null,
   rpcCall = null,
+  rpc = null,
 } = {}) {
   const sender = String(account || '').trim().toLowerCase();
   if (!isAddress(sender)) {
@@ -98,6 +102,25 @@ export function createEip1193Provider({
   let localNonce = 0n;
   const listeners = new Map();
   const batchStatuses = new Map();
+
+  function endpoint(chain) {
+    return typeof rpc === 'string' ? (chain === normChain(chainId) ? rpc : null) : rpc?.[chain];
+  }
+
+  function read(method, params, chain) {
+    if (typeof rpcCall === 'function') return rpcCall(method, params, chain);
+    return jrpc(endpoint(chain) || CHAINS[chain].rpcs[0], method, Array.isArray(params) ? params : [params]);
+  }
+
+  function submissionHash(res, userOpHash) {
+    const hash = res?.txHash || res?.hash;
+    if (res?.status === 'pending_approval') throw makeProviderError(4001, 'Human approval required.', res);
+    if (live && (res?.dry_run || res?.dryRun || res?.live === false || !/^0x[0-9a-f]{64}$/i.test(hash) ||
+        hash.toLowerCase() === userOpHash.toLowerCase())) {
+      throw makeProviderError(-32603, 'No live transaction hash returned.');
+    }
+    return hash || userOpHash;
+  }
 
   function emit(event, ...args) {
     const set = listeners.get(event);
@@ -128,7 +151,13 @@ export function createEip1193Provider({
       calls.length === 1
         ? encodeExecute(calls[0].to, calls[0].value, calls[0].data)
         : encodeExecuteBatch(calls);
-    const nonce = typeof getNonce === 'function' ? BigInt(await getNonce(sender, targetChain)) : localNonce++;
+    if (live && typeof signAndSubmit !== 'function') {
+      if (!useSignerd) throw makeProviderError(4200, 'Live submission requires a backend.');
+      if (!endpoint(targetChain)) throw makeProviderError(4200, 'Live signerd submission requires an explicit RPC.');
+    }
+    const nonce = typeof getNonce === 'function' ? BigInt(await getNonce(sender, targetChain))
+      : live ? BigInt(await read('eth_call', [{ to: ENTRY_POINT, data: encodeGetNonce(sender) }, 'latest'], targetChain))
+      : localNonce++;
     const gas =
       typeof getGasParams === 'function'
         ? await getGasParams(targetChain)
@@ -227,21 +256,24 @@ export function createEip1193Provider({
     }
 
     // 7. Reserve spend atomically (including cross-chain global budget).
-    const reserveErr = reserveSpend(op, userOpHash, pol, Boolean(live), {
-      chainId: targetChain,
-      homeDir,
-      prices,
-      approved: Boolean(approved),
-    });
-    if (reserveErr) {
-      throw makeProviderError(4001, reserveErr);
+    // signerd manages its own holds and commits.
+    if (!useSignerd || typeof signAndSubmit === 'function') {
+      const reserveErr = reserveSpend(op, userOpHash, pol, Boolean(live), {
+        chainId: targetChain,
+        homeDir,
+        prices,
+        approved: Boolean(approved),
+      });
+      if (reserveErr) {
+        throw makeProviderError(4001, reserveErr);
+      }
     }
 
     // 8. Execute via signAndSubmit, signerd, or return dry-run receipt.
     if (typeof signAndSubmit === 'function') {
       const res = await signAndSubmit({ op, userOpHash, chainId: targetChain, wysiwys, live });
       return {
-        txHash: (res && (res.txHash || res.hash)) || userOpHash,
+        txHash: submissionHash(res, userOpHash),
         userOpHash,
         wysiwys,
         result: res,
@@ -251,17 +283,23 @@ export function createEip1193Provider({
     if (useSignerd) {
       const signed = await signerdCall('userop.sign', {
         chain: targetChain,
-        userOp: op,
+        rpc: endpoint(targetChain),
+        userOp: JSON.stringify(op, (_, v) => typeof v === 'bigint' ? '0x' + v.toString(16) : v),
         signer,
       });
+      if (signed?.status !== 'signed' || !signed.opJson || signed.userOpHash !== userOpHash) {
+        throw makeProviderError(4001, 'Operation was not signed.', signed);
+      }
       const submitted = await signerdCall('userop.submit', {
         chain: targetChain,
-        userOp: signed.userOp || op,
+        userOp: signed.opJson,
+        rpc: endpoint(targetChain),
+        expectedSummaryHash: signed.summaryHash,
         live: Boolean(live),
         gasPayer,
       });
       return {
-        txHash: (submitted && (submitted.txHash || submitted.hash)) || userOpHash,
+        txHash: submissionHash(submitted, userOpHash),
         userOpHash,
         wysiwys,
         result: submitted,
@@ -333,9 +371,8 @@ export function createEip1193Provider({
           batchStatuses.set(out.userOpHash, {
             id: out.userOpHash,
             chainId: '0x' + targetChain.toString(16),
-            status: live ? 'CONFIRMED' : 'PENDING',
+            txHash: out.txHash,
             wysiwysHash: out.wysiwys.summaryHash,
-            receipts: [{ transactionHash: out.txHash, status: '0x1' }],
           });
           result = { id: out.userOpHash, wysiwysHash: out.wysiwys.summaryHash };
           break;
@@ -345,7 +382,9 @@ export function createEip1193Provider({
           const id = Array.isArray(params) ? params[0] : params;
           const st = batchStatuses.get(String(id || ''));
           if (!st) throw makeProviderError(-32602, `Unknown wallet_sendCalls batch id "${id}".`);
-          result = st;
+          const { txHash, ...metadata } = st;
+          const receipt = live ? await read('eth_getTransactionReceipt', [txHash], Number(st.chainId)) : null;
+          result = { ...metadata, status: operationStatus(receipt, txHash, st.id), receipts: receipt ? [receipt] : [] };
           break;
         }
 
@@ -359,10 +398,7 @@ export function createEip1193Provider({
 
         default: {
           if (READ_ONLY_RPC_METHODS.has(method)) {
-            result =
-              typeof rpcCall === 'function'
-                ? await rpcCall(method, params, currentChainId)
-                : await jrpc(method, Array.isArray(params) ? params : [params]);
+            result = await read(method, params, currentChainId);
             break;
           }
           throw makeProviderError(4200, `Unsupported method: ${method}`);

@@ -998,13 +998,19 @@ export function compilePolicyToErc7579Config(
     onchainEnforced.push(`(target, selector) bounds (${targetSelectors.length} pairs)`);
   }
 
+  if (!hook || !limits.length) {
+    const reason = !hook ? 'no hook address' : 'hook requires a positive spend limit';
+    for (const rule of onchainEnforced.splice(0)) localOnly.push(`${rule} (${reason})`);
+  }
   let merkleRoot = '0x' + '00'.repeat(32);
   let proofs = [];
   if (compiled.permissions.length > 0) {
     const tree = sessionMerkle({ permissions: compiled.permissions });
     merkleRoot = tree.root;
     proofs = tree.proofs;
-    onchainEnforced.push(`Merkle Permission tree (${compiled.permissions.length} leaves)`);
+    const rule = `Merkle Permission tree (${compiled.permissions.length} leaves)`;
+    if (validator && sessionKey) onchainEnforced.push(rule);
+    else localOnly.push(`${rule} (requires validator and session key)`);
   }
 
   if (policy && policy.portfolio_caps) {

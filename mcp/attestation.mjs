@@ -317,7 +317,10 @@ export function verifySafetyAttestation(
   if (requireIntegrityV2 && (Number(integ.sigVersion) !== 2 || !integ.verified)) {
     errors.push('policy.json.sig v2 verified integrity manifest is required.');
   }
-  if (integ.files && typeof integ.files === 'object') {
+  if (verifyFilesOnDisk && (!integ.files || typeof integ.files !== 'object' || !Object.keys(integ.files).length)) {
+    checks.diskFilesValid = false;
+    errors.push('Disk verification requires embedded file hashes.');
+  } else if (integ.files && typeof integ.files === 'object') {
     try {
       const root = computeManifestHash(integ.files);
       if (integ.manifestHash && !hashesEqual(root, integ.manifestHash)) {

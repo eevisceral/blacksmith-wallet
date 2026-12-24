@@ -18,7 +18,7 @@ import { SUPPORTED_CHAIN_IDS } from '../onchain-ui/chains.mjs';
 
 const DEFAULT_HOLD_TTL_MS = 15 * 60 * 1000;
 const WEI_PER_ETH = 10n ** 18n;
-const ETH_NATIVE_CHAINS = new Set([1, 8453, 42161, 10]);
+const ETH_NATIVE_CHAINS = new Set([1, 8453, 84532, 42161, 10]);
 
 function defaultHome() {
   return process.env.BLACKSMITH_HOME || join(homedir(), '.blacksmith');

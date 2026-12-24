@@ -10,7 +10,7 @@ import {
 import { call as rpcCall } from '../onchain-ui/rpc.mjs';
 import { encryptKeystore, keccak256, privateToAddress, randomPrivateKeyBytes } from './eth-crypto.mjs';
 import { blacksmithHome, loadPolicy } from './policy.mjs';
-import { DEFAULT_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS } from './policy-schema.mjs';
+import { DEFAULT_SESSION_TTL_SECONDS, MAX_SESSION_TTL_SECONDS, resolveNamespacePolicy } from './policy-schema.mjs';
 import { castKeyAddress } from './cast-sign.mjs';
 import { readPassphrase, withPasswordFile } from './keystore.mjs';
 import { compilePolicyToSessionPerms, sessionMerkle, sessionPermissions } from './session-merkle.mjs';
@@ -125,11 +125,19 @@ function resolveSessionValidUntil(opts, pol) {
   return nowSec + effectiveDefault;
 }
 
+export function sessionEnableTouches(session) {
+  return sessionPermissions(session).map(({ target, sig }) => ({
+    to: target,
+    data: '0x' + String(sig).replace(/^0x/i, '').toLowerCase(),
+  }));
+}
+
 export function sessionCreate(opts = {}) {
   const pass = opts.pass || readPassphrase();
   if (!pass) throw new Error('Set BLACKSMITH_KEYSTORE_PASS_FILE (mode 0600).');
   const needStrictPolicy = opts.unrestricted === true || opts.fromPolicy === true;
-  const pol = loadPolicyBestEffort(opts.policyOpts, needStrictPolicy);
+  const ns = activeNamespace(opts.namespace);
+  const pol = resolveNamespacePolicy(loadPolicyBestEffort(opts.policyOpts, needStrictPolicy), ns);
   if (opts.unrestricted === true && !pol.allow_unrestricted_session) {
     throw new Error('An unrestricted session key is owner-equivalent on chain. Set allow_unrestricted_session true in policy.json to create one.');
   }
@@ -181,7 +189,6 @@ export function sessionCreate(opts = {}) {
   } finally {
     raw.fill(0);
   }
-  const ns = activeNamespace(opts.namespace);
   const account = opts.account && isAddress(opts.account) ? opts.account.toLowerCase() : '';
   const epoch = getRevocationEpoch({ account });
   assertKeyNotRevoked(address, { sessionEpoch: epoch, account });

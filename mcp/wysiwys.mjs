@@ -6,12 +6,12 @@
  * Zero npm dependencies.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { hashUserOp, isAddress, requiredPrefund } from '../onchain-ui/kernel.mjs';
+import { hashUserOp, isAddress } from '../onchain-ui/kernel.mjs';
 import { CHAINS } from '../onchain-ui/chains.mjs';
 import { fmtAmt } from '../onchain-ui/util.mjs';
 import { canonicalJson } from './policy.mjs';
 import { decodeCallData, decodeKnownInnerCall } from './tools-decode.mjs';
-import { parsePaymasterAndData } from './paymaster.mjs';
+import { parsePaymasterAndData, requiredPrefundV06 } from './paymaster.mjs';
 import { sanitizeChainString } from './taint.mjs';
 
 export const WYSIWYS_VERSION = 1;
@@ -418,7 +418,7 @@ export function buildWysiwysSummary({
     }
   }
 
-  const prefund = requiredPrefund(callGasLimit, verificationGasLimit, preVerificationGas, maxFeePerGas);
+  const prefund = requiredPrefundV06(userOp);
   const pm = parsePaymasterAndData(paymasterAndData);
   const decodedCalls = summarizeDecodedCallsForWysiwys(callData);
   const simulation = normalizeSimulationDiffForWysiwys(simulationDiff);

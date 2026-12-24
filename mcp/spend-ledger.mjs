@@ -307,28 +307,31 @@ export function emptyAgg() {
  */
 export function buildLifetimeBook(activeEntries, legacy) {
   const agg = emptyAgg();
+  // The snapshot already includes its listed operations. Only replay new
+  // moves against its balances, including absolute allowance replacements.
+  if (legacy) {
+    agg.native = legacy.native;
+    agg.spent = { ...legacy.spent };
+    for (const [token, allowances] of Object.entries(legacy.allow || {})) {
+      agg.allow[token] = { ...allowances };
+    }
+    for (const [hash, included] of Object.entries(legacy.ops || {})) {
+      if (included) agg.ops[hash.toLowerCase()] = true;
+    }
+  }
   for (const rec of activeEntries) {
     const h = String(rec.opHash).toLowerCase();
-    addMoveToAgg(agg, deserializeMove(rec));
+    const move = deserializeMove(rec);
+    if (agg.ops[h]) {
+      move.native = 0n;
+      move.spent = [];
+      move.allow = [];
+    }
+    addMoveToAgg(agg, move);
     agg.ops[h] = true;
     agg.opCount += 1;
     const ts = Number(rec.ts || 0);
     if (ts > agg.lastOpTs) agg.lastOpTs = ts;
-  }
-  if (legacy) {
-    if (legacy.native > agg.native) agg.native = legacy.native;
-    for (const [tok, amt] of Object.entries(legacy.spent || {})) {
-      if ((agg.spent[tok] || 0n) < amt) agg.spent[tok] = amt;
-    }
-    for (const [tok, sp] of Object.entries(legacy.allow || {})) {
-      if (!agg.allow[tok]) agg.allow[tok] = {};
-      for (const [s, amt] of Object.entries(sp || {})) {
-        if ((agg.allow[tok][s] || 0n) < amt) agg.allow[tok][s] = amt;
-      }
-    }
-    for (const [h, v] of Object.entries(legacy.ops || {})) {
-      if (v) agg.ops[h.toLowerCase()] = true;
-    }
   }
   return agg;
 }
