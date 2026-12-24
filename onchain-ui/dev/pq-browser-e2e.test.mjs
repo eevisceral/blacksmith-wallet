@@ -162,7 +162,7 @@ function startSignerDaemon(signerBin, { port, origin, dailyKs, passFile }) {
     proc.stderr.on('data', (chunk) => {
       const s = chunk.toString('utf8');
       stderrBuf += s;
-      if (s.includes('Type APPROVE to sign:')) {
+      while (approvals < stderrBuf.split('Type APPROVE to sign:').length - 1) {
         approvals += 1;
         proc.stdin.write('APPROVE\n');
       }
@@ -545,7 +545,7 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
         document.getElementById('pqHandoffBtn').click();
       })()`);
       await waitJs(
-        `document.getElementById('note')?.className.includes('err') && /401|unauthorized|not reachable/i.test(document.getElementById('note')?.textContent || '')`,
+        `document.getElementById('note')?.className.includes('err') && /401|unauthorized/i.test(document.getElementById('note')?.textContent || '')`,
         10000
       );
       const signedAfterBadToken = await js(`document.getElementById('pqSignedIn')?.value || ''`);

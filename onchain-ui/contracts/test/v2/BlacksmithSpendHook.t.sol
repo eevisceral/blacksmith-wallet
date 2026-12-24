@@ -172,8 +172,8 @@ contract BlacksmithSpendHookTest is Test {
         usdc = new MockERC20();
         router = new PullRouter();
 
-        vm.deal(address(account), 100 ether);
-        usdc.mint(address(account), 100_000e6);
+        vm.deal(address(account), 101 ether);
+        usdc.mint(address(account), 101_000e6);
     }
 
     function _installNative(uint256 limitWei, uint64 windowSec, address[] memory recipients) internal {
@@ -243,6 +243,21 @@ contract BlacksmithSpendHookTest is Test {
     // -------------------------------------------------------------------------
     // Rolling-Window Native ETH & ERC-20 Spend Ceilings
     // -------------------------------------------------------------------------
+
+    function test_loweringLimitPreservesSpendWithoutUnderflow() public {
+        _installNative(1 ether, 3600, new address[](0));
+        account.execute(MODE_SINGLE, _singleExec(ALICE, 0.8 ether, ""));
+        account.callHook(abi.encodeCall(BlacksmithSpendHook.setSpendLimit, (address(0), 0.5 ether, 3600)));
+        (uint256 rem,) = hook.remainingBudget(address(account), address(0));
+        assertEq(rem, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(BlacksmithSpendHook.SpendLimitExceeded.selector, address(0), 1, 0)
+        );
+        account.execute(MODE_SINGLE, _singleExec(ALICE, 1, ""));
+        account.callHook(abi.encodeCall(BlacksmithSpendHook.setSpendLimit, (address(0), 1 ether, 3600)));
+        (rem,) = hook.remainingBudget(address(account), address(0));
+        assertEq(rem, 0.2 ether);
+    }
 
     function test_nativeRollingWindowEnforcedAndResets() public {
         _installNative(1 ether, 3600, new address[](0));

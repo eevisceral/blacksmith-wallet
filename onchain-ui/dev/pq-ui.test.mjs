@@ -263,12 +263,14 @@ test('planV1Migration enforces L1 + Verified gate, 0.2.1 single-leg vs 0.2.4 bat
     destEvidenceState: EVIDENCE_STATE.VERIFIED,
     prefundWei: prefund,
     testTransferWei: 10n ** 15n,
+    batchPrefundWei: prefund * 2n,
   });
   assert.equal(v24.ok, true);
   assert.equal(v24.canBatch, true);
   assert.equal(v24.steps.length, 2);
   assert.equal(v24.steps[0].id, 'test');
   assert.equal(v24.steps[1].id, 'batch');
+  assert.equal(BigInt(v24.steps[1].depositWei), 5n * 10n ** 16n - 2n * prefund);
 });
 
 test('evaluateRetryGuardrail enforces explicit Link (ordinarySeq/VOID) or Wait (finalizedTimestamp >= validUntil)', () => {
@@ -633,6 +635,14 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     const batchDecoded = decodeOperation(hexToBytes(JSON.parse(els.get('pqDraftOut').value).intent.opHex));
     assert.equal(batchDecoded.legs.length, 2, 'batch send must encode 2 legs');
 
+    els.get('pqSignedIn').value = 'stale';
+    await els.get('pqBatchToggle').click();
+    assert.equal(els.get('pqSignedIn').value, '');
+    els.get('pqToIn').value = '';
+    els.get('pqAmtIn').value = '';
+    await els.get('pqDraftBtn').click();
+    assert.equal(els.get('pqDraftOut').value, '', 'hidden batch legs must never be drafted');
+
     // Security & Recovery draft (ROTATE)
     els.get('pqOpKind').value = 'ROTATE';
     els.get('pqChangeMask').value = '1';
@@ -664,4 +674,26 @@ test('pq-ui anchors validFrom to latestBlock.timestamp, fails closed on Beacon o
     globalThis.document = realDoc;
     globalThis.localStorage = realLs;
   }
+});
+
+test('migration requires successful matching Kernel event even when handleOps succeeds', async () => {
+  const { ENTRY_POINT, USER_OP_TOPIC } = await import('../kernel.mjs');
+  const { migrationStatus } = await import('../pq-migrate.mjs');
+  const step = { txHash: '0x' + '11'.repeat(32), userOpHash: '0x' + '22'.repeat(32) };
+  const receipt = { transactionHash: step.txHash, status: '0x1', logs: [] };
+  const status = () => migrationStatus(step, LEGACY_AA, receipt);
+  assert.equal(status(), 'submitted');
+  const log = {
+    address: ENTRY_POINT,
+    topics: [USER_OP_TOPIC, step.userOpHash, '0x' + LEGACY_AA.slice(2).padStart(64, '0')],
+    data: '0x' + '0'.repeat(256),
+  };
+  receipt.logs.push(log);
+  assert.equal(status(), 'reverted');
+  log.data = '0x' + '0'.repeat(127) + '1' + '0'.repeat(128);
+  assert.equal(status(), 'confirmed');
+  log.topics[1] = step.txHash;
+  assert.equal(status(), 'submitted');
+  receipt.status = '0x0';
+  assert.equal(status(), 'reverted');
 });
