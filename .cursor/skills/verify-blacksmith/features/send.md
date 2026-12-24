@@ -1,13 +1,13 @@
 # Send
 
-After connect, To is already the connected wallet. Max checks the ETH row and fills an amount below the Kernel ETH balance. The amount holds back the UserOp prefund and a buffer of 10% of the prefund (at least 1000 wei). The tip is 1 gwei when the base fee is at least 0.05 gwei, and otherwise tracks the base fee. Deposit can cover the prefund. Tokens pay neither. Send stays disabled until the Kernel exists on this chain, the owner wallet has ETH, no send is pending, that row is checked, an amount is set, and To is an address. A one-chain fork hides `#chains`. A dual fork shows Ethereum and Base under the Kernel address. `#chainGo1` and `#chainGo8453` create on the other chain. They are hidden on the one-chain playground.
+After connect, To is already the connected wallet. Max checks the ETH row and fills an amount below the Kernel ETH balance. The amount holds back the UserOp prefund and a buffer of 10% of the prefund (at least 1000 wei). The tip is 1 gwei when the base fee is at least 0.05 gwei, and otherwise tracks the base fee with a 1,000 wei minimum. Deposit can cover the prefund. Tokens pay neither. Send stays disabled until the Kernel exists on this chain, the owner wallet has ETH, no send is pending, that row is checked, an amount is set, and To is an address. A one-chain fork hides `#chains`. A dual fork shows Ethereum and Base under the Kernel address. `#chainGo1` and `#chainGo8453` create on the other chain. They are hidden on the one-chain playground.
 
 ## Sub-features
 
 - `send-max` checks Max and leaves a gas reserve.
 - `send-disabled` leaves `#go` disabled with an empty recipient.
 - `send-refuse` stops a send whose Kernel call would revert, before any signature. `#note` reads `This send would fail… Nothing was signed or sent.` and the EOA sends no transaction.
-- `send-ok` sends 0.001 ETH on the fork. `#note` reads `Sent.` and the recipient balance grows by exactly 1e15 wei.
+- `send-ok` sends 0.001 ETH on the fork. `#note` reads `Sent. You can send again.` and the recipient balance grows by exactly 1e15 wei.
 
 ## How to get to it (user POV)
 

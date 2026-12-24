@@ -78,7 +78,7 @@ while (Date.now() < until) {
   snap = await js(`(() => {
     const aa = document.getElementById('aa')?.title || '';
     const bal = document.getElementById('ethBal')?.textContent || '';
-    return aa.length === 42 && bal !== '-' ? { aa, bal } : null;
+    return /^0x[0-9a-f]{40}$/i.test(aa) && bal.trim() && bal !== '-' ? { aa, bal } : null;
   })()`);
   if (snap) break;
   await new Promise((r) => setTimeout(r, 200));
