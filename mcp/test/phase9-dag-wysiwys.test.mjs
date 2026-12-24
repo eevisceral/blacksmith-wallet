@@ -398,6 +398,7 @@ test('DAG preconditions (balance_floor, allowance_check, prior_tx_receipt, block
   const executed = [];
   let rollbackInfo = null;
   const runRes = await runPlan(plan.plan_id, {
+    live: true,
     policy: pol,
     homeDir: dir,
     jrpcFn: mockJrpc,
@@ -455,14 +456,14 @@ test('DAG persistent resumable execution across HITL pause and resume', async (t
     return { status: 'completed', txHash: TX_OK };
   };
 
-  const first = await runPlan(plan.plan_id, { policy: pol, homeDir: dir, executeStep: execStep });
+  const first = await runPlan(plan.plan_id, { policy: pol, homeDir: dir, live: true, executeStep: execStep });
   assert.equal(first.status, PLAN_STATUSES.PAUSED);
   assert.equal(first.waiting_step, 'step2');
   assert.deepEqual(ran, ['step1', 'step2']);
 
   // Simulate operator approval, then resume from disk.
   approvedStep2 = true;
-  const resumed = await runPlan(plan.plan_id, { policy: pol, homeDir: dir, executeStep: execStep });
+  const resumed = await runPlan(plan.plan_id, { policy: pol, homeDir: dir, live: true, executeStep: execStep });
   assert.equal(resumed.status, PLAN_STATUSES.COMPLETED);
   // step1 was already completed and must NOT be re-executed.
   assert.deepEqual(ran, ['step1', 'step2', 'step2', 'step3']);
@@ -830,4 +831,64 @@ test('PBT: Aggregate DAG policy pre-flight enforces cumulative ceiling across ra
       assert.equal(pre.ok, true, `Cumulative ${totalNative} <= cap ${cap} must be allowed`);
     }
   }
+});
+
+test('plan previews never consume live steps or persist simulated failures', async (t) => {
+  const { dir } = withTempHome(t);
+  const opts = { policy: makePolicy(), homeDir: dir };
+  const { plan_id } = createPlan({
+    chain: 1,
+    steps: [{ step_id: 'payment', user_op: makeOp() }],
+  }, opts);
+  const before = getPlan(plan_id, opts);
+  const preview = await runPlan(plan_id, {
+    ...opts, live: false,
+    executeStep: async () => ({ status: 'completed', dry_run: true }),
+  });
+  assert.deepEqual(getPlan(plan_id, opts), before);
+  assert.equal(preview.plan.dry_run, true);
+  const failed = await runPlan(plan_id, {
+    ...opts, live: false,
+    executeStep: async () => { throw new Error('preview unavailable'); },
+  });
+  assert.equal(failed.status, PLAN_STATUSES.ABORTED);
+  assert.deepEqual(getPlan(plan_id, opts), before);
+  let executed = 0;
+  const result = await runPlan(plan_id, {
+    ...opts, live: true,
+    executeStep: async () => {
+      executed++;
+      return { status: 'completed', txHash: TX_OK };
+    },
+  });
+  assert.equal(executed, 1);
+  assert.equal(result.plan.steps[0].tx_hash, TX_OK);
+  assert.equal(getPlan(plan_id, opts).status, PLAN_STATUSES.COMPLETED);
+});
+
+test('resuming an independent approval does not retry a failed step', async (t) => {
+  const { dir } = withTempHome(t);
+  const opts = { policy: makePolicy(), homeDir: dir, live: true };
+  const { plan_id } = createPlan({
+    chain: 1, abort_on_failure: false,
+    steps: ['first', 'second'].map(step_id => ({ step_id, user_op: makeOp() })),
+  }, opts);
+  const paused = await runPlan(plan_id, {
+    ...opts, executeStep: async ({ step }) => {
+      if (step.step_id === 'first') throw new Error('submission failed');
+      return { status: 'pending_approval', approval_id: 'approval' };
+    },
+  });
+  assert.equal(paused.status, PLAN_STATUSES.PAUSED);
+  const calls = [];
+  const resumed = await runPlan(plan_id, {
+    ...opts, executeStep: async ({ step }) => {
+      calls.push(step.step_id);
+      return { status: 'completed', txHash: TX_OK };
+    },
+  });
+  assert.deepEqual(calls, ['second']);
+  assert.equal(resumed.status, PLAN_STATUSES.FAILED);
+  assert.equal(resumed.failed_step, 'first');
+  assert.equal(resumed.error, 'submission failed');
 });

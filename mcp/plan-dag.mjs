@@ -624,7 +624,7 @@ export function preflightPlanPolicy(plan, policy = loadPolicy(), opts = {}) {
   const stepMap = new Map(plan.steps.map((s) => [s.step_id, s]));
   const pendingIds = (plan.order || plan.steps.map((s) => s.step_id)).filter((id) => {
     const s = stepMap.get(id);
-    return s && s.status !== STEP_STATUSES.COMPLETED;
+    return s && ![STEP_STATUSES.COMPLETED, STEP_STATUSES.ABORTED, STEP_STATUSES.FAILED].includes(s.status);
   });
 
   const aggregate = {
@@ -1238,7 +1238,7 @@ async function defaultExecuteStep({ step, plan, planGraph, opts }) {
     };
   }
   if (submitted.dry_run) {
-    if (submitted.simulation && /reverted|failed|AA2/i.test(submitted.simulation) && !/succeeded/i.test(submitted.simulation)) {
+    if (submitted.simulationOk !== true) {
       throw new Error(`Dry-run simulation failed for step "${step.step_id}": ${submitted.simulation}`);
     }
     return {
@@ -1259,20 +1259,32 @@ async function defaultExecuteStep({ step, plan, planGraph, opts }) {
 
 /**
  * Execute (or resume) a persisted sequential DAG plan.
- * Evaluates per-step preconditions before each step, persists state after every transition,
+ * Evaluates per-step preconditions before each step, persists live transitions only,
  * and enforces abort-on-failure / rollback semantics cleanly.
  */
 export async function runPlan(planId, opts = {}) {
   const homeDir = opts.homeDir || blacksmithHome();
   const nowFn = typeof opts.now === 'function' ? opts.now : () => (opts.now != null ? Number(opts.now) : Date.now());
-  const save = (p) =>
-    withPlansLock(homeDir, () => {
+  const preview = opts.live !== true;
+  const auditTransition = (entry, context) => recordAuditSafe(
+    preview ? { ...entry, event: entry.event.replace('PLAN_', 'PLAN_PREVIEW_') } : entry,
+    context,
+  );
+  // Keep a preview's dependency state in memory. Only a live run advances
+  // persisted steps, including when a preview pauses or fails.
+  const save = (p) => {
+    if (preview) return;
+    return withPlansLock(homeDir, () => {
       p.updated_at = nowFn();
       return writePlanRecord(p, homeDir);
     });
+  };
 
   const plan = getPlan(planId, { homeDir });
   if (!plan) throw new Error(`Plan ${planId} not found.`);
+  if (!preview && plan.steps.some((step) => step.status === STEP_STATUSES.COMPLETED && !step.tx_hash)) {
+    throw new Error('This plan contains a completed step without a transaction hash. Reconcile its history before creating a new plan.');
+  }
   if (plan.status === PLAN_STATUSES.COMPLETED) {
     return { status: PLAN_STATUSES.COMPLETED, plan };
   }
@@ -1283,6 +1295,7 @@ export async function runPlan(planId, opts = {}) {
     throw new Error(`Plan ${planId} failed (${plan.abort_reason || 'failed'}) and cannot be resumed.`);
   }
 
+  if (preview) plan.dry_run = true;
   const startNow = nowFn();
   if (startNow >= Number(plan.expires_at)) {
     plan.status = PLAN_STATUSES.ABORTED;
@@ -1314,7 +1327,7 @@ export async function runPlan(planId, opts = {}) {
       }
     }
     save(plan);
-    recordAuditSafe(
+    auditTransition(
       {
         event: 'PLAN_ABORTED',
         chain_id: plan.chain_id,
@@ -1334,14 +1347,15 @@ export async function runPlan(planId, opts = {}) {
 
   const stepMap = new Map(plan.steps.map((s) => [s.step_id, s]));
   const execFn = typeof opts.executeStep === 'function' ? opts.executeStep : defaultExecuteStep;
-  let anyFailed = false;
-  let firstFailedStep = '';
-  let firstError = '';
+  const priorFailure = plan.order.map(id => stepMap.get(id)).find(s => s?.status === STEP_STATUSES.FAILED);
+  let anyFailed = Boolean(priorFailure);
+  let firstFailedStep = priorFailure?.step_id || '';
+  let firstError = priorFailure?.error || '';
 
   for (let i = 0; i < plan.order.length; i++) {
     const id = plan.order[i];
     const step = stepMap.get(id);
-    if (!step || step.status === STEP_STATUSES.COMPLETED || step.status === STEP_STATUSES.ABORTED) {
+    if (!step || [STEP_STATUSES.COMPLETED, STEP_STATUSES.ABORTED, STEP_STATUSES.FAILED].includes(step.status)) {
       continue;
     }
 
@@ -1402,12 +1416,12 @@ export async function runPlan(planId, opts = {}) {
             rem.error = `Aborted due to precondition failure in step "${id}".`;
           }
         }
-        if (typeof opts.onRollback === 'function') {
+        if (!preview && typeof opts.onRollback === 'function') {
           const completedSteps = plan.steps.filter((s) => s.status === STEP_STATUSES.COMPLETED);
           plan.rollback_report = await opts.onRollback({ plan, failedStep: step, completedSteps });
         }
         save(plan);
-        recordAuditSafe(
+        auditTransition(
           {
             event: 'PLAN_ABORTED',
             chain_id: plan.chain_id,
@@ -1457,12 +1471,15 @@ export async function runPlan(planId, opts = {}) {
           plan,
         };
       }
+      if (!res || res.status !== 'completed' || (!preview && (res.dry_run || !(res.txHash || res.tx_hash)))) {
+        throw new Error('Step execution did not return a confirmed result for the requested mode.');
+      }
       step.status = STEP_STATUSES.COMPLETED;
       step.tx_hash = String((res && (res.txHash || res.tx_hash)) || '').toLowerCase();
       step.completed_at = nowFn();
       step.error = '';
       save(plan);
-      recordAuditSafe(
+      auditTransition(
         {
           event: 'PLAN_STEP_COMPLETED',
           chain_id: plan.chain_id,
@@ -1497,12 +1514,12 @@ export async function runPlan(planId, opts = {}) {
             rem.error = `Aborted due to execution failure in step "${id}".`;
           }
         }
-        if (typeof opts.onRollback === 'function') {
+        if (!preview && typeof opts.onRollback === 'function') {
           const completedSteps = plan.steps.filter((s) => s.status === STEP_STATUSES.COMPLETED);
           plan.rollback_report = await opts.onRollback({ plan, failedStep: step, completedSteps });
         }
         save(plan);
-        recordAuditSafe(
+        auditTransition(
           {
             event: 'PLAN_ABORTED',
             chain_id: plan.chain_id,
@@ -1536,7 +1553,7 @@ export async function runPlan(planId, opts = {}) {
     plan.abort_reason = firstError;
   }
   save(plan);
-  recordAuditSafe(
+  auditTransition(
     {
       event: anyFailed ? 'PLAN_FAILED' : 'PLAN_COMPLETED',
       chain_id: plan.chain_id,

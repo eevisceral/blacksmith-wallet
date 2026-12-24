@@ -1630,6 +1630,7 @@ async function submitUserOpTool(a) {
 
 function formatPlanSummary(plan) {
   const lines = [
+    ...(plan.dry_run ? ['Dry run only. Saved plan progress is unchanged.'] : []),
     `plan_id: ${plan.plan_id}`,
     `status: ${plan.status}`,
     `chain_id: ${plan.chain_id} · sender: ${plan.sender}`,

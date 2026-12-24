@@ -1210,6 +1210,7 @@ export async function submitUserOp(
         }
         return {
           dry_run: true,
+          simulationOk: false,
           userOpHash: hash,
           simulation: diffSim.error,
           stateDiffSummary: formatStateDiffSummary(diffSim),
@@ -1244,6 +1245,7 @@ export async function submitUserOp(
       }
       return {
         dry_run: true,
+        simulationOk: sim.ok,
         userOpHash: hash,
         simulation: sim.text,
         stateDiffSummary: diffSim ? formatStateDiffSummary(diffSim) : '',
