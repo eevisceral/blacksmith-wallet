@@ -18,7 +18,11 @@ import { launchChrome } from './chrome.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const uiRoot = join(here, '..');
 const RPC = process.env.FORK_RPC || 'http://127.0.0.1:8545';
-const BASE_RPC = process.env.BASE_RPC || 'http://127.0.0.1:8546';
+// BASE_RPC may be the live upstream used to seed Anvil.
+const localRpc = /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/?$/i;
+const BASE_RPC = process.env.BASE_FORK_RPC ||
+  (localRpc.test(process.env.BASE_RPC) ? process.env.BASE_RPC : 'http://127.0.0.1:8546');
+if (!localRpc.test(RPC) || !localRpc.test(BASE_RPC)) fail('UI smoke requires local Ethereum and Base forks');
 const UNI = '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984';
 const FAKE_HOST = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SKIP_LOG_SCAN = 9e15;
@@ -129,6 +133,41 @@ async function withChrome(url, extraArgs, fn) {
   }
 }
 
+async function smokeSessions(origin) {
+  await withChrome(origin + '/sessions.html', [], async ({ js, waitJs, send }) => {
+    // Direct the session page's public reads to the local fork only.
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      const listeners = {};
+      window.testChain = '0x99';
+      window.ethereum = {
+        on: (name, fn) => { listeners[name] = fn; },
+        request: async ({method}) => {
+          if (method === 'eth_chainId') return window.testChain;
+          if (['eth_accounts', 'eth_requestAccounts'].includes(method)) return ['${ANVIL_EOA}'];
+          throw new Error('Unexpected method ' + method);
+        },
+      };
+      window.changeWallet = () => listeners.accountsChanged([]);
+      const localFetch = window.fetch.bind(window);
+      window.fetch = (url, options) => {
+        if (window.failReads) throw new Error('Session read unavailable');
+        return localFetch(${JSON.stringify(RPC)}, options);
+      };
+    ` });
+    await send('Page.reload');
+    await waitJs(`window.testChain && document.readyState === 'complete' && !!document.getElementById('connect').onclick`);
+    await js(`document.getElementById('connect').click()`);
+    await waitJs(`document.getElementById('note').textContent.includes('Switch to Ethereum or Base')`);
+    await js(`window.testChain = '0x1'; document.getElementById('connect').click()`);
+    await waitJs(`document.getElementById('aa').title.length === 42`, 30000);
+    await js(`window.failReads = true; document.getElementById('sessIn').value = '${ANVIL_EOA}'; document.getElementById('sessCheck').click()`);
+    await waitJs(`document.getElementById('sessList').textContent.includes('Read failed')`);
+    await js('window.changeWallet()');
+    await waitJs(`!document.getElementById('aa').title && !document.getElementById('sessList').children.length`);
+  });
+  console.log('ok session network, unavailable reads and wallet changes');
+}
+
 async function main() {
   try {
     await waitForRpc(RPC, 8);
@@ -217,6 +256,7 @@ async function main() {
     rpcEth: RPC,
   });
   try {
+    await smokeSessions(ui.origin);
     await withChrome(`http://127.0.0.1:${ui.port}/`, [], async ({ js, waitJs, send, waitEvent }) => {
       // Wait for the deferred app.mjs module to load and wire up connectLand before clicking.
       await waitJs(`document.readyState === 'complete' && !!document.getElementById('connectLand')`);
