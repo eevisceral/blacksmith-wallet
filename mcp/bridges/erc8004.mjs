@@ -28,7 +28,7 @@ function selectorOf(sig) {
 export const ERC8004_SELECTORS = Object.freeze({
   register: selectorOf('register(string)'),
   setAgentURI: selectorOf('setAgentURI(uint256,string)'),
-  giveFeedback: selectorOf('giveFeedback(uint256,int128,uint8,string,string,string,bytes32)'),
+  giveFeedback: selectorOf('giveFeedback(uint256,int128,uint8,string,string,string,string,bytes32)'),
   getSummary: selectorOf('getSummary(uint256,address[],string,string)'),
 });
 
@@ -43,7 +43,7 @@ function isSafeUri(uri) {
 
 function u256(n) {
   const v = BigInt(n);
-  if (v < 0n) throw new Error('erc8004: uint256 value must be non-negative.');
+  if (v < 0n || v >= 1n << 256n) throw new Error('erc8004: uint256 value out of range.');
   return v.toString(16).padStart(64, '0');
 }
 
@@ -191,7 +191,7 @@ export function encodeSetAgentURICall({ agentId, agentURI } = {}) {
 }
 
 /**
- * ABI-encode `giveFeedback(uint256 agentId, int128 value, uint8 valueDecimals, string tag1, string tag2, string feedbackURI, bytes32 feedbackHash)`.
+ * ABI-encode `giveFeedback(uint256 agentId, int128 value, uint8 valueDecimals, string tag1, string tag2, string endpoint, string feedbackURI, bytes32 feedbackHash)`.
  */
 export function encodeGiveFeedbackCall({
   agentId,
@@ -199,6 +199,7 @@ export function encodeGiveFeedbackCall({
   valueDecimals = 0,
   tag1 = '',
   tag2 = '',
+  endpoint = '',
   feedbackURI = '',
   feedbackHash = '0x' + '00'.repeat(32),
 } = {}) {
@@ -215,11 +216,12 @@ export function encodeGiveFeedbackCall({
   }
   const s1 = encodeString(sanitizeChainText(tag1, 64));
   const s2 = encodeString(sanitizeChainText(tag2, 64));
-  const s3 = encodeString(feedbackURI);
-  // Head has 7 words = 224 bytes.
-  const off1 = 224;
+  const s3 = encodeString(endpoint);
+  const s4 = encodeString(feedbackURI);
+  const off1 = 8 * 32;
   const off2 = off1 + s1.length / 2;
   const off3 = off2 + s2.length / 2;
+  const off4 = off3 + s3.length / 2;
   return (
     '0x' +
     ERC8004_SELECTORS.giveFeedback +
@@ -229,10 +231,12 @@ export function encodeGiveFeedbackCall({
     u256(off1) +
     u256(off2) +
     u256(off3) +
+    u256(off4) +
     fh +
     s1 +
     s2 +
-    s3
+    s3 +
+    s4
   );
 }
 

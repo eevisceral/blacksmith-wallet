@@ -812,13 +812,13 @@ export async function attachEnableSignature(op, chainId, kernel, session, nonce,
   if (!gate.allowed) throw new Error(gate.error);
   const asEnable = { ...op, signature: '0x' + SIG_MODE_ENABLE };
   const pol = loadPolicy(opts.policyOpts);
-  const denied = policyCheck(asEnable, pol);
+  const denied = policyCheck(asEnable, pol, { namespace: opts.namespace });
   if (denied) throw new Error(denied);
   const pack = signEnableMode({ op, chainId, kernel, session, nonce, version });
   const hash = await userOpHashOf({ ...op, signature: '0x' }, chainId);
-  const held = reserveSpend(asEnable, hash, pol, false, { chainId, session: session.address });
+  const held = reserveSpend(asEnable, hash, pol, false, { chainId, session: session.address, namespace: opts.namespace });
   if (held) throw new Error(held);
-  const sessionSig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }));
+  const sessionSig = withUnlockedSession((file, pw) => castSign(file, pw, hash, { personal: true }), opts.namespace);
   let validatorSig = session.address.replace(/^0x/i, '').toLowerCase() + strip(sessionSig);
   if (!session.unrestricted) {
     const decoded = decodeCallData(op.callData);

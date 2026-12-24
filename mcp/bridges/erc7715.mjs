@@ -123,6 +123,11 @@ export function grantPermissionsToPolicy(request, { nowSec = Math.floor(Date.now
   }
 
   const perms = normalizePermissionList(request);
+  // Exported lifetime limits and rolling windows constrain the same spend.
+  // Only derive a lifetime fallback when no explicit transfer limit exists.
+  const hasNativeCap = perms.some(p => String(p?.type || '').trim().toLowerCase() === 'native-token-transfer');
+  const cappedTokens = new Set(perms.filter(p => String(p?.type || '').trim().toLowerCase() === 'erc20-token-transfer')
+    .map(p => String(p.data?.tokenAddress || p.data?.token || '').trim().toLowerCase()));
   let maxNativeWei = 0n;
   const maxErc20 = {};
   const allowRecipients = new Set();
@@ -152,7 +157,7 @@ export function grantPermissionsToPolicy(request, { nowSec = Math.floor(Date.now
       const durKey = periodKeyFromSeconds(data.periodDuration);
       const win = ensureWin(durKey);
       win.max_native_wei = (win.max_native_wei ? BigInt(win.max_native_wei) : 0n) + amt;
-      maxNativeWei += amt;
+      if (!hasNativeCap) maxNativeWei += amt;
       if (data.recipient && isAddress(data.recipient)) allowRecipients.add(data.recipient.toLowerCase());
     } else if (type === 'native-token-stream') {
       const rate = parseBigIntField(data.amountPerSecond, `permissions[${i}].data.amountPerSecond`);
@@ -176,7 +181,7 @@ export function grantPermissionsToPolicy(request, { nowSec = Math.floor(Date.now
       const durKey = periodKeyFromSeconds(data.periodDuration);
       const win = ensureWin(durKey);
       win.max_erc20[tok] = ((win.max_erc20[tok] ? BigInt(win.max_erc20[tok]) : 0n) + amt).toString();
-      maxErc20[tok] = (maxErc20[tok] ? BigInt(maxErc20[tok]) : 0n) + amt;
+      if (!cappedTokens.has(tok)) maxErc20[tok] = (maxErc20[tok] ? BigInt(maxErc20[tok]) : 0n) + amt;
       if (data.recipient && isAddress(data.recipient)) allowRecipients.add(data.recipient.toLowerCase());
     } else if (type === 'erc20-token-stream') {
       const tok = String(data.tokenAddress || data.token || '').trim().toLowerCase();

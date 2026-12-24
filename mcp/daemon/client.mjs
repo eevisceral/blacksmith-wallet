@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { blacksmithHome } from '../policy.mjs';
+import { activeNamespace } from '../namespace.mjs';
 import { vsockRpcCall } from './vsock-transport.mjs';
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -50,6 +51,9 @@ function jsonSafe(value) {
 }
 
 export function signerdCall(method, params = {}, opts = {}) {
+  if (/^(session|userop|plan)\./.test(method) && params?.namespace == null && process.env.BLACKSMITH_NAMESPACE) {
+    params = { ...params, namespace: activeNamespace() };
+  }
   const timeoutMs = Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
   const auth = opts.authToken !== undefined ? String(opts.authToken) : readAuthToken(opts.tokenFile);
   const id = nextId++;

@@ -57,11 +57,11 @@ function bytes32Word(val) {
   if (/^0x[0-9a-fA-F]{1,64}$/.test(s)) {
     return s.slice(2).toLowerCase().padStart(64, '0');
   }
-  if (/^[0-9a-fA-F]{64}$/.test(s)) {
-    return s.toLowerCase();
-  }
   if (/^\d+$/.test(s)) {
     return word(BigInt(s));
+  }
+  if (/^[0-9a-fA-F]{64}$/.test(s)) {
+    return s.toLowerCase();
   }
   throw new Error(`Invalid bytes32 param value: ${val}`);
 }

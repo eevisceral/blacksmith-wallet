@@ -21,6 +21,17 @@ const MAX_U256 = (1n << 256n) - 1n;
 
 export { parseEip7702Delegate, checkEip7702Recipients };
 
+function exactInteger(value) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new Error('eip7702: use a string or bigint for integers outside the safe range.');
+  }
+  return BigInt(value);
+}
+
+function jsonInteger(value) {
+  return BigInt(value) > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(value).toString() : Number(value);
+}
+
 // --- Minimal exact RLP encoder for EIP-7702 [chain_id, address, nonce] ---
 
 function bigIntToMinimalBytes(n) {
@@ -91,7 +102,7 @@ export async function getDelegationStatus(address, { getCode, chainId = 1, polic
 
   return {
     address: addr.toLowerCase(),
-    chainId: Number(chainId),
+    chainId: jsonInteger(chainId),
     ...info,
     policyAllowed,
     policyReason,
@@ -102,7 +113,7 @@ export async function getDelegationStatus(address, { getCode, chainId = 1, polic
  * Encode EIP-7702 authorization payload: `0x05 || rlp([chain_id, address, nonce])`.
  */
 export function encodeAuthorizationPayload({ chainId = 0, address, nonce = 0 } = {}) {
-  const cid = BigInt(chainId);
+  const cid = exactInteger(chainId);
   if (cid < 0n || cid > MAX_U256) {
     throw new Error('eip7702: chainId must be a uint256.');
   }
@@ -110,7 +121,7 @@ export function encodeAuthorizationPayload({ chainId = 0, address, nonce = 0 } =
   if (!isAddress(addr)) {
     throw new Error(`eip7702: invalid delegate address "${address}".`);
   }
-  const n = BigInt(nonce);
+  const n = exactInteger(nonce);
   if (n < 0n || n > MAX_U64) {
     throw new Error('eip7702: nonce must be a uint64 (0 <= nonce < 2^64).');
   }
@@ -177,9 +188,9 @@ export function signAuthorizationTuple({
     throw new Error(`eip7702: invalid recovery yParity (${rawV}).`);
   }
   return {
-    chainId: Number(chainId),
+    chainId: jsonInteger(chainId),
     address: String(address).toLowerCase(),
-    nonce: Number(nonce),
+    nonce: jsonInteger(nonce),
     yParity,
     r,
     s,
@@ -211,8 +222,8 @@ export function verifyAuthorizationTuple(
   let nonce;
   let delegate;
   try {
-    cid = BigInt(auth.chainId ?? 0);
-    nonce = BigInt(auth.nonce ?? 0);
+    cid = exactInteger(auth.chainId ?? 0);
+    nonce = exactInteger(auth.nonce ?? 0);
     delegate = String(auth.address || '').trim().toLowerCase();
     hash = authorizationHash({ chainId: cid, address: delegate, nonce });
   } catch (e) {
@@ -224,7 +235,7 @@ export function verifyAuthorizationTuple(
       ok: false,
       hash,
       delegate,
-      chainId: Number(cid),
+      chainId: jsonInteger(cid),
       error: `eip7702: authorization chainId ${cid} does not match expected chain ${expectedChainId}.`,
     };
   }
@@ -293,9 +304,9 @@ export function verifyAuthorizationTuple(
   return {
     ok: true,
     hash,
-    chainId: Number(cid),
+    chainId: jsonInteger(cid),
     delegate,
-    nonce: Number(nonce),
+    nonce: jsonInteger(nonce),
     yParity: rawY,
     isClearing,
     authority: authority || null,

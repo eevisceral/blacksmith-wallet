@@ -441,7 +441,7 @@ export async function createVsockServer({
  * Perform a single JSON-RPC call over a vsock-framed transport with mutual
  * attestation quote verification.
  */
-export function vsockRpcCall({
+export async function vsockRpcCall({
   vsock,
   bridgeHost = '127.0.0.1',
   bridgePort = null,
@@ -458,7 +458,7 @@ export function vsockRpcCall({
   const addr = parseVsockAddress(vsock);
   const nonce = randomBytes(16).toString('hex');
   const resolvedClientQuote =
-    clientQuote ||
+    (typeof clientQuote === 'function' ? await clientQuote({ nonce, cid: VMADDR_CID_HOST, port: addr.port }) : clientQuote) ||
     (clientMeasurement
       ? buildAttestationQuote({
           teeType: clientTeeType,

@@ -586,6 +586,7 @@ export async function startSignerd(opts = {}) {
             return reconcileSessions({
               account: aa,
               chainId: chain,
+              namespace: params?.namespace,
               extraKeys: Array.isArray(params && params.extra_sessions) ? params.extra_sessions : [],
             });
           });
@@ -603,8 +604,8 @@ export async function startSignerd(opts = {}) {
             if (!modes.length || !version) {
               throw new Error('This Kernel implementation cannot enable a session key. Owner sudo can still send.');
             }
-            sessionUnlock(params && params.session);
-            const session = unlockedSession();
+            sessionUnlock(params && params.session, params?.namespace);
+            const session = unlockedSession(params?.namespace);
             const nonceRaw = String(
               await call(SESSION_KEY_VALIDATOR, '0x7ecebe00' + String(r.picked.aa).replace(/^0x/i, '').toLowerCase().padStart(64, '0')),
             ).replace(/^0x/i, '');
@@ -655,7 +656,7 @@ export async function startSignerd(opts = {}) {
                     ? encodeExecute(legs[0].to, 0n, legs[0].data)
                     : encodeExecuteBatch(legs.map((leg) => ({ to: leg.to, value: 0n, data: leg.data }))),
               };
-              const signed = await attachEnableSignature(op, chain, r.picked.aa, session, sessNonce + BigInt(n), version, { policyOpts });
+              const signed = await attachEnableSignature(op, chain, r.picked.aa, session, sessNonce + BigInt(n), version, { policyOpts, namespace: params?.namespace });
               const opText = signedOpJson(signed.op);
               parts.push(mode, opText, `userOpHash ${signed.userOpHash}`, '');
               ops.push({ mode, opJson: opText, userOpHash: signed.userOpHash });

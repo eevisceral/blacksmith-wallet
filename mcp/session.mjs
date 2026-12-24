@@ -493,6 +493,7 @@ function expectedMerkleRootForLocal(rec) {
 export async function reconcileSessions({
   account,
   chainId = null,
+  namespace,
   extraKeys = [],
   callFn = rpcCall,
   now = Date.now(),
@@ -502,7 +503,7 @@ export async function reconcileSessions({
   if (!isAddress(aa)) throw new Error('reconcileSessions requires a valid Kernel account address.');
 
   const nowSec = Math.floor(Number(now) / 1000);
-  const localKeys = sessionListLocal();
+  const localKeys = sessionListLocal(namespace);
   const localMap = new Map(localKeys.map((k) => [k.address, k]));
 
   const allKeys = new Set(localMap.keys());

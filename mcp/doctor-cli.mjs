@@ -390,7 +390,7 @@ export async function runDoctorCli(argv, io = {}) {
   const report = await runDoctor({
     homeDir: flags.home,
     rpcUrl: flags.rpc,
-    chainId: flags.chain != null ? Number(flags.chain) : null,
+    chainId: flags.chain != null ? Number(flags.chain) : 1,
     namespace: flags.namespace,
     offline: Boolean(flags.offline),
     jrpcFn: io.jrpcFn,

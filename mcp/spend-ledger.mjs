@@ -307,6 +307,7 @@ export function emptyAgg() {
  */
 export function buildLifetimeBook(activeEntries, legacy) {
   const agg = emptyAgg();
+  const journal = emptyAgg();
   // The snapshot already includes its listed operations. Only replay new
   // moves against its balances, including absolute allowance replacements.
   if (legacy) {
@@ -322,6 +323,7 @@ export function buildLifetimeBook(activeEntries, legacy) {
   for (const rec of activeEntries) {
     const h = String(rec.opHash).toLowerCase();
     const move = deserializeMove(rec);
+    if (legacy) addMoveToAgg(journal, move);
     if (agg.ops[h]) {
       move.native = 0n;
       move.spent = [];
@@ -332,6 +334,17 @@ export function buildLifetimeBook(activeEntries, legacy) {
     agg.opCount += 1;
     const ts = Number(rec.ts || 0);
     if (ts > agg.lastOpTs) agg.lastOpTs = ts;
+  }
+  // A stale snapshot must not reduce independently reconstructible totals.
+  if (journal.native > agg.native) agg.native = journal.native;
+  for (const [token, amount] of Object.entries(journal.spent)) {
+    if (amount > (agg.spent[token] || 0n)) agg.spent[token] = amount;
+  }
+  for (const [token, allowances] of Object.entries(journal.allow)) {
+    agg.allow[token] ||= {};
+    for (const [spender, amount] of Object.entries(allowances)) {
+      if (amount > (agg.allow[token][spender] || 0n)) agg.allow[token][spender] = amount;
+    }
   }
   return agg;
 }

@@ -258,11 +258,11 @@ export function normalizePlanGraphForWysiwys(planGraph) {
   };
 }
 
-function formatCallLine(c, idx) {
+function formatCallLine(c, idx, symbol) {
   const n = idx + 1;
   if (c.kind === 'native_transfer') {
     const val = BigInt(c.value_wei);
-    return `Action ${n}: Send ${fmtAmt(val, 18, 'ETH', Infinity)} (${c.value_wei} wei) -> ${c.to}`;
+    return `Action ${n}: Send ${fmtAmt(val, 18, symbol, Infinity)} (${c.value_wei} wei) -> ${c.to}`;
   }
   if (c.kind === 'erc20_transfer') {
     return `Action ${n}: ERC-20 transfer ${c.amount} base units of ${c.to} -> ${c.recipient}`;
@@ -278,12 +278,13 @@ function formatCallLine(c, idx) {
   }
   if (c.kind === 'ep_withdrawTo') {
     const val = BigInt(c.amount);
-    return `Action ${n}: EntryPoint withdrawTo ${fmtAmt(val, 18, 'ETH', Infinity)} (${c.amount} wei) -> ${c.recipient}`;
+    return `Action ${n}: EntryPoint withdrawTo ${fmtAmt(val, 18, symbol, Infinity)} (${c.amount} wei) -> ${c.recipient}`;
   }
   return `Action ${n}: Contract call ${c.to || '(outer)'} selector=${c.selector || '0x'} value=${c.value_wei} wei (${c.data_bytes} bytes)`;
 }
 
 function renderSummaryLines(payload) {
+  const symbol = payload.chain_id === 137 ? 'POL' : 'ETH';
   const chainInfo = payload.chain_id != null && CHAINS[payload.chain_id] ? CHAINS[payload.chain_id] : null;
   const chainLabel = chainInfo
     ? `${chainInfo.name} (${payload.chain_id})`
@@ -302,15 +303,15 @@ function renderSummaryLines(payload) {
   if (!payload.decoded_calls.length) {
     lines.push('Actions: none');
   } else {
-    payload.decoded_calls.forEach((c, i) => lines.push(formatCallLine(c, i)));
+    payload.decoded_calls.forEach((c, i) => lines.push(formatCallLine(c, i, symbol)));
   }
 
   const sim = payload.simulation;
   if (sim.supported) {
     const parts = [`method=${sim.method}`];
     if (sim.state_diff_hash) parts.push(`diffHash=${sim.state_diff_hash}`);
-    if (BigInt(sim.kernel_native_out_wei) > 0n) parts.push(`ETH out=${sim.kernel_native_out_wei} wei`);
-    if (BigInt(sim.kernel_native_in_wei) > 0n) parts.push(`ETH in=${sim.kernel_native_in_wei} wei`);
+    if (BigInt(sim.kernel_native_out_wei) > 0n) parts.push(`${symbol} out=${sim.kernel_native_out_wei} wei`);
+    if (BigInt(sim.kernel_native_in_wei) > 0n) parts.push(`${symbol} in=${sim.kernel_native_in_wei} wei`);
     for (const [tok, amt] of Object.entries(sim.kernel_erc20_out)) {
       parts.push(`ERC20 out ${tok}=${amt}`);
     }
@@ -332,7 +333,7 @@ function renderSummaryLines(payload) {
   const maxFee = BigInt(gb.max_fee_per_gas_wei);
   const maxPrio = BigInt(gb.max_priority_fee_per_gas_wei);
   lines.push(
-    `Gas Bounds: prefund=${gb.required_prefund_wei} wei (${fmtAmt(prefund, 18, 'ETH', Infinity)}) | callGas=${gb.call_gas_limit} | verGas=${gb.verification_gas_limit} | preVerGas=${gb.pre_verification_gas} | maxFee=${fmtAmt(maxFee, 9, 'gwei', Infinity)} | priority=${fmtAmt(maxPrio, 9, 'gwei', Infinity)}`,
+    `Gas Bounds: prefund=${gb.required_prefund_wei} wei (${fmtAmt(prefund, 18, symbol, Infinity)}) | callGas=${gb.call_gas_limit} | verGas=${gb.verification_gas_limit} | preVerGas=${gb.pre_verification_gas} | maxFee=${fmtAmt(maxFee, 9, 'gwei', Infinity)} | priority=${fmtAmt(maxPrio, 9, 'gwei', Infinity)}`,
   );
 
   const pm = payload.paymaster;
