@@ -16,3 +16,7 @@ pq-evidence.workspace = true
 pq-keystore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

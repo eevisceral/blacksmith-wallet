@@ -221,12 +221,14 @@ dependencies = [
 name = "pq-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pq-core",
  "pq-daemon",
  "pq-evidence",
  "pq-keystore",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -276,6 +278,7 @@ dependencies = [
  "chacha20poly1305",
  "getrandom",
  "hex",
+ "libc",
  "pq-core",
  "serde",
  "serde_json",
