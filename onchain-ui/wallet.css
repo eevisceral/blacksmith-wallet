@@ -1086,11 +1086,6 @@
       .tabs { margin-block-end: var(--s2); }
       .dock { padding-block-start: var(--s2); padding-block-end: max(var(--s2), var(--sb)); }
     }
-    @media (prefers-reduced-motion: reduce) {
-      button, input, html, .icon-btn .copy, .icon-btn .ok, #theme .i, .ask-list .ask-sum::after, .pq-fold-sum::after, .pq-disclose::after { transition: none; }
-      button:active:not(:disabled) { transform: none; }
-      .receipt.ok, #note { animation: none; }
-    }
     .panel-pq { display: flex; flex-direction: column; gap: var(--s4); width: 100%; max-width: 48rem; margin-inline: auto; padding-block-end: var(--s6); }
     .pq-head, .pq-ov-top, .pq-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }
     .pq-ov-top { align-items: flex-start; }
@@ -1146,4 +1141,8 @@
     @media (max-width: 30rem) {
       .tabs { gap: var(--s3); }
     }
-  
+    @media (prefers-reduced-motion: reduce) {
+      button, input, html, .icon-btn .copy, .icon-btn .ok, #theme .i, .ask-list .ask-sum::after, .pq-fold-sum::after, .pq-disclose::after { transition: none; }
+      button:active:not(:disabled) { transform: none; }
+      .receipt.ok, #note { animation: none; }
+    }
