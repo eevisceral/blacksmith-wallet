@@ -53,8 +53,13 @@ export function serveUiRoot({
         return;
       }
     }
-    const file = normalize(join(uiRoot, rel));
-    if (relative(uiRoot, file).startsWith('..') || !existsSync(file)) {
+    // Browser imports resolve relative to the URL root, including imports
+    // from the sibling protocol directory back into onchain-ui.
+    const protocol = /^\/pq-protocol\/[a-z-]+\.mjs$/.test(rel);
+    const root = protocol ? resolve(uiRoot, '..') : uiRoot;
+    if (rel === '/onchain-ui/keccak.mjs') rel = '/keccak.mjs';
+    const file = normalize(join(root, rel));
+    if (relative(root, file).startsWith('..') || !existsSync(file)) {
       res.writeHead(404, { 'cache-control': 'no-store' });
       res.end();
       return;
