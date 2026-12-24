@@ -371,6 +371,9 @@ test('lifetime spend stops a second prefund and a stacked increaseAllowance', ()
   const inc = (n) =>
     '0x39509351' + DEST.slice(2).toLowerCase().padStart(64, '0') + BigInt(n).toString(16).padStart(64, '0');
   const allowOp = { sender: AA, callData: encodeExecute(USDC, 0n, inc(60)) };
+  assert.match(reserveSpend(allowOp, '0x' + '44'.repeat(32), pol), /lifetime native/,
+    'the outstanding h2 hold still counts on top of the external spend');
+  home(); // Isolate the allowance check from the exhausted native budget.
   assert.equal(reserveSpend(allowOp, '0x' + '44'.repeat(32), pol), '');
   assert.match(reserveSpend({ sender: AA, callData: encodeExecute(USDC, 0n, inc(50)) }, '0x' + '55'.repeat(32), pol), /allowance/);
 });

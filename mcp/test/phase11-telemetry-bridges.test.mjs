@@ -510,6 +510,9 @@ test('bridge/erc7715: grantPermissions <-> Policy v2 round-trip, fail-closed val
       expiry: nowSec + 86400,
     });
     assert.equal(roundTripped.chainId, '0x2105');
+    const reimport = grantPermissionsToPolicy(roundTripped, { nowSec }).policy;
+    assert.equal(reimport.max_native_wei, translated.policy.max_native_wei);
+    assert.deepEqual(reimport.max_erc20, translated.policy.max_erc20);
     assert.ok(roundTripped.permissions.some((p) => p.type === 'native-token-periodic'));
     assert.ok(roundTripped.permissions.some((p) => p.type === 'erc20-token-periodic'));
     assert.ok(roundTripped.permissions.some((p) => p.type === 'contract-call'));
