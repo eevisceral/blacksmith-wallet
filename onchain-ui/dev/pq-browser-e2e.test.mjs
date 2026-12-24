@@ -21,7 +21,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ETHEREUM_L1_GENESIS_HASH } from '../../pq-protocol/evidence.mjs';
-import { FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
+import { confirmDestination, localVault } from '../pq-create2.mjs';
+import { VAULT_SELECTORS } from '../../pq-protocol/abi.mjs';
+import { FIRST_RELEASE_VERIFIER_ADDRESS, FIRST_RELEASE_FACTORY_ADDRESS, FIRST_RELEASE_PROFILE_ID } from '../../pq-protocol/manifest.mjs';
 import { hexToBytes } from '../../pq-protocol/codec.mjs';
 import { keccak256 } from '../keccak.mjs';
 import { launchChrome } from './chrome.mjs';
@@ -518,7 +520,7 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
           gridText: document.getElementById('pqStatusGrid')?.textContent || '',
         };
       })()`);
-      assert.equal(inspected.badge, 'Verified');
+      assert.equal(inspected.badge, 'Custom code hash');
       assert.match(inspected.balance, /2\s*ETH/);
       assert.equal(inspected.setupCollapsed, true, 'Vault & signer settings must auto-collapse when Verified');
       assert.equal(inspected.receiveToggleVisible, true);
@@ -589,7 +591,7 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
         document.getElementById('pqInspectBtn').click();
       })()`);
       await waitJs(
-        `!document.getElementById('pqInspectBtn')?.disabled && document.getElementById('pqEvBadge')?.dataset?.state === 'verified' && /PQ Vault inspected \\(Verified\\)/i.test(document.getElementById('note')?.textContent || '')`,
+        `!document.getElementById('pqInspectBtn')?.disabled && document.getElementById('pqEvBadge')?.dataset?.state === 'verified' && /PQ Vault inspected \\(Custom code hash\\)/i.test(document.getElementById('note')?.textContent || '')`,
         15000
       );
 
@@ -662,4 +664,36 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
     if (anvilProc) anvilProc.kill('SIGTERM');
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+
+test('finalized migration evidence accepts pinned runtime and matching keys only', async () => {
+  ensureContractsBuilt();
+  const daily = '0x' + '11'.repeat(32);
+  const recovery = '0x' + '22'.repeat(32);
+  const vault = localVault(FIRST_RELEASE_FACTORY_ADDRESS, daily, recovery, '0x' + '00'.repeat(32));
+  const artifact = JSON.parse(readFileSync(join(repoRoot, 'contracts-pq/out/PQVault.sol/PQVault.json')));
+  const { object, immutableReferences } = artifact.deployedBytecode;
+  const runtime = Buffer.from(object.slice(2), 'hex');
+  const args = [FIRST_RELEASE_VERIFIER_ADDRESS, FIRST_RELEASE_PROFILE_ID];
+  // Solidity orders the two immutable declarations as verifier, then profile.
+  Object.values(immutableReferences).forEach((refs, i) => {
+    for (const { start } of refs) Buffer.from(args[i].slice(2).padStart(64, '0'), 'hex').copy(runtime, start);
+  });
+  const read = async (method, params) => {
+    if (method === 'eth_chainId') return '0x1';
+    if (method === 'eth_getBlockByNumber') return params[0] === '0x0' ? { hash: ETHEREUM_L1_GENESIS_HASH } :
+      { number: '0x11', timestamp: '0x10', hash: '0x' + 'ab'.repeat(32) };
+    assert.equal(params[1].requireCanonical, true);
+    if (method === 'eth_getCode') return '0x' + runtime.toString('hex');
+    assert.equal(params[0].to, vault);
+    if (params[0].data === VAULT_SELECTORS.verifier) return '0x' + args[0].slice(2).padStart(64, '0');
+    if (params[0].data === VAULT_SELECTORS.profileId) return args[1];
+    assert.equal(params[0].data, VAULT_SELECTORS.vaultState);
+    return daily + recovery.slice(2) + '0'.repeat(320);
+  };
+  const readers = [read, (...args) => read(...args)];
+  await confirmDestination(readers, vault, { daily, recovery }, 17000);
+  await assert.rejects(confirmDestination(readers, vault, { daily: recovery, recovery }, 17000), /keys/);
+  await assert.rejects(confirmDestination(readers, vault, { daily, recovery }, 4000000), /Stale/);
 });

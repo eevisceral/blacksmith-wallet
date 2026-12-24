@@ -296,6 +296,13 @@ contract BlacksmithSpendHookTest is Test {
         assertEq(ALICE.balance, 1.9 ether);
     }
 
+    function test_standingAllowanceRejectedWithoutAllowlists() public {
+        account.installHook(hook, abi.encode(address(usdc), uint256(1_000e6), uint64(86400), new address[](0)));
+        bytes memory grant = abi.encodeCall(usdc.approve, (ALICE, 1));
+        vm.expectRevert(abi.encodeWithSelector(BlacksmithSpendHook.TargetSelectorNotAllowed.selector, address(usdc), usdc.approve.selector));
+        account.execute(MODE_SINGLE, _singleExec(address(usdc), 0, grant));
+    }
+
     function test_erc20DirectAndIndirectDrainCaughtByPostCheck() public {
         bytes memory initData = abi.encode(address(usdc), uint256(1_000e6), uint64(86400), new address[](0));
         account.installHook(hook, initData);
@@ -377,9 +384,9 @@ contract BlacksmithSpendHookTest is Test {
         vm.expectRevert(abi.encodeWithSelector(BlacksmithSpendHook.RecipientNotAllowed.selector, EVE));
         account.execute(MODE_SINGLE, _singleExec(address(usdc), 0, badXfer));
 
-        // ERC-20 approve extracts `spender`
+        // Standing allowances are refused before recipient checks.
         bytes memory badApprove = abi.encodeWithSelector(MockERC20.approve.selector, EVE, 100e6);
-        vm.expectRevert(abi.encodeWithSelector(BlacksmithSpendHook.RecipientNotAllowed.selector, EVE));
+        vm.expectRevert(abi.encodeWithSelector(BlacksmithSpendHook.TargetSelectorNotAllowed.selector, address(usdc), usdc.approve.selector));
         account.execute(MODE_SINGLE, _singleExec(address(usdc), 0, badApprove));
 
         // Batch with one disallowed recipient reverts entire batch

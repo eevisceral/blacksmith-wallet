@@ -466,7 +466,7 @@ test('PBT: global cross-chain budget conservation invariant across 250 randomize
 // 4. Standards Bridges (ERC-7715, EIP-7702, ERC-8004, EIP-1193)
 // ============================================================================
 
-test('bridge/erc7715: grantPermissions <-> Policy v2 round-trip, fail-closed validation, and tombstone revoke', () => {
+test('bridge/erc7715: grantPermissions <-> Policy v2 round-trip, fail-closed validation, and grant-scoped revoke', () => {
   const homeDir = mkTempHome();
   const nowSec = 1_750_000_000;
   try {
@@ -528,18 +528,24 @@ test('bridge/erc7715: grantPermissions <-> Policy v2 round-trip, fail-closed val
     );
 
     // Full JSON-RPC grant + revoke handler lifecycle.
-    const granted = handleWalletGrantPermissions(grantReq, { homeDir, now: nowSec * 1000 });
+    const authority = { principal: 'test-app', chainId: 8453, account: AA,
+      approve: g => g.signerAddress === SESSION_KEY_1 && g.expiry === grantReq.expiry && !!g.rawPolicy };
+    assert.throws(() => handleWalletGrantPermissions(grantReq, { homeDir, now: nowSec * 1000 }), /approval/);
+    const granted = handleWalletGrantPermissions(grantReq, { homeDir, now: nowSec * 1000, authority });
+    assert.throws(() => handleWalletRevokePermissions(granted, {
+      homeDir, authority: { ...authority, principal: 'other' },
+    }), /approval/);
     assert.ok(granted.permissionsContext.startsWith('0x'));
 
     const revoked = handleWalletRevokePermissions(
       { permissionsContext: granted.permissionsContext },
-      { homeDir, now: nowSec * 1000 + 5000, validator: VALIDATOR },
+      { homeDir, now: nowSec * 1000 + 5000, validator: VALIDATOR, authority },
     );
     assert.equal(revoked.ok, true);
-    assert.equal(revoked.tombstonedSigner, SESSION_KEY_1);
+    assert.equal(revoked.tombstonedSigner, null);
     assert.ok(revoked.disableCallData.startsWith('0x'));
     assert.ok(revoked.bumpEpochCallData.startsWith('0x'));
-    assert.ok(isKeyTombstoned(SESSION_KEY_1, { homeDir }));
+    assert.equal(isKeyTombstoned(SESSION_KEY_1, { homeDir }), null);
   } finally {
     rmSync(homeDir, { recursive: true, force: true });
   }

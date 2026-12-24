@@ -39,7 +39,7 @@ Required flags:
 Optional flags:
   --pass-file <file>              Mode-0600 passphrase file (required when non-interactive)
   --recovery-pass-file <file>     Separate mode-0600 passphrase file for Recovery keystore
-  --from-master-phrase <bkv1m-..> Deterministically derive both keys from a master phrase
+  --master-phrase-file <file>     Deterministically derive both keys from a mode-0600 master phrase file
   --print-backup                  Print paper backup seeds (bkv1-...) to stderr
   --fast-kdf                      Use fast Argon2id parameters (tests/dev only)
   --force                         Overwrite existing keystore files at output paths
@@ -92,7 +92,6 @@ Required flags:
 
 Optional flags:
   --seed-file <file>       Read paper backup seed (bkv1-...) from a mode-0600 file (recommended)
-  --seed <bkv1-...>        Paper backup seed string (required unless --seed-file or TTY)
   --pass-file <file>       Mode-0600 passphrase file (required when non-interactive)
   --fast-kdf               Use fast Argon2id parameters (tests/dev only)
   --force                  Overwrite an existing keystore even if its key differs

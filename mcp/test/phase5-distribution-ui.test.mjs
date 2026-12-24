@@ -17,7 +17,7 @@ import {
   readSessionStatus,
 } from '../../onchain-ui/sessions.mjs';
 import { checkDist, checkRecords } from '../../onchain-ui/dev/pin-check.mjs';
-import { PAGE_BYTES } from '../../onchain-ui/host-pin.mjs';
+import { PAGE_BYTES, PAGE_CHUNKS } from '../../onchain-ui/host-pin.mjs';
 import { encryptKeystore, keccak256 } from '../eth-crypto.mjs';
 import {
   castKeyAddress,
@@ -536,7 +536,8 @@ test('onchain-ui session-key visibility & revoke UI helpers, parity, and EIP-170
   // 5. V1 freeze pin stays intact and projected V2 freeze stays well under 16 EIP-170 chunks (393,216 B)
   const pin = checkRecords();
   const dist = checkDist(pin);
-  assert.equal(dist.chunks, 10);
+  assert.equal(dist.chunks, PAGE_CHUNKS);
+  assert.equal(dist.chunks, Math.ceil(PAGE_BYTES / 24576));
   const sessionsBytes =
     readFileSync(join(ROOT_DIR, 'onchain-ui/sessions.mjs')).length +
     readFileSync(join(ROOT_DIR, 'onchain-ui/sessions-ui.mjs')).length;

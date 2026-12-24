@@ -366,13 +366,15 @@ impl DaemonState {
             Err(e) => return write_error(stream, 400, origin, "INVALID_JSON", e.to_string()),
         };
 
-        if req.correlation_id.trim().is_empty() || req.correlation_id.len() > 128 {
+        if req.correlation_id.is_empty() || req.correlation_id.len() > 128
+            || !req.correlation_id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+        {
             return write_error(
                 stream,
                 400,
                 origin,
                 "INVALID_CORRELATION_ID",
-                "correlationId must be 1..=128 characters",
+                "correlationId requires 1..=128 ASCII identifier characters",
             );
         }
 
@@ -985,9 +987,9 @@ mod tests {
         .unwrap();
         let addr = daemon.local_addr();
 
-        // Spawn handler for 6 sequential test requests
+        // Spawn handler for 11 sequential test requests
         let handle = thread::spawn(move || {
-            for _ in 0..6 {
+            for _ in 0..11 {
                 daemon.handle_one().unwrap();
             }
         });
@@ -1034,6 +1036,16 @@ mod tests {
             expires_at: future_exp,
             intent: make_pay_intent(),
         };
+        for invalid in ["line\nbreak", "tab\t", "bidi\u{202e}", "split\u{2028}", "esc\u{1b}"] {
+            let mut request = serde_json::to_value(&sign_req).unwrap();
+            request["correlationId"] = serde_json::json!(invalid);
+            let json = request.to_string();
+            let (status, _, body) = send_raw_http(addr, &format!(
+                "POST /v1/sign HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nAuthorization: Bearer {token_str}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}", json.len()
+            ));
+            assert_eq!(status, 400);
+            assert!(body.contains("INVALID_CORRELATION_ID"));
+        }
         let sign_json = serde_json::to_string(&sign_req).unwrap();
         let (st, _, body) = send_raw_http(
             addr,

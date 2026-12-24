@@ -5,7 +5,7 @@ Read this index, then the feature file. A passing connect run does not verify se
 ## Baseline preconditions
 
 - Fork features use `http://127.0.0.1:8765/` from `node onchain-ui/dev/run.mjs`. Anvil on `http://127.0.0.1:8545` answers chain id `0x1`. The Base fork is `node onchain-ui/dev/run.mjs base` and answers `0x2105`. Run one at a time.
-- Production pin checks `html()` on chain, then the landing at `https://0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2.w3eth.io/`. No Anvil. `host empty` from `pin-check --live` means this freeze is not deployed, and the command exits 1. Ethereum `*.1.w3link.io` also serves this host.
+- Production pin checks `html()` on chain, then the landing at `https://0x7ef249f8F2260b75ad6fde3da7B210EB00B7D47a.w3eth.io/`. No Anvil. `host empty` from `pin-check --live` means this freeze is not deployed, and the command exits 1. Ethereum `*.1.w3link.io` also serves this host.
 - Doctor in `../SKILL.md` passed for the path you are driving.
 - Use only the Anvil and page started by this run. The launcher refuses an occupied fork port.
 

@@ -1,3 +1,4 @@
+import { checkSessionSelectors } from './session-merkle.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -174,6 +175,7 @@ export function sessionCreate(opts = {}) {
   if (!targets.length || !sels.length) {
     throw new Error('Pass targets and selectors. Session enable runs a call to a target with its selector, so even an unrestricted session needs one.');
   }
+  checkSessionSelectors([...sels, ...(normalizedPerms || []).map(p => p.sig)]);
   for (const sig of sels) {
     const hex = String(sig).replace(/^0x/i, '').toLowerCase();
     if (!/^[0-9a-f]{8}$/.test(hex) || hex === '00000000') {

@@ -490,7 +490,7 @@
           <button type="button" id="pqMigReset" class="badge quiet" disabled>Reset journal</button>
         </div>
         <div id="pqMigOut" class="pq-mig-out" aria-live="polite">
-          <p class="muted pq-p">Verify an Ethereum L1 PQ Vault above, then click Plan migration.</p>
+          <p class="muted pq-p">Verify the vault above. Enter its original public keys and salt in the deployment section, then allow independent checks. Migration requires unchanged keys.</p>
         </div>
       </div>
     </div>
@@ -521,6 +521,7 @@
             <input id="pqDeployRecoveryIn" type="text" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" />
           </div>
         </div>
+        <label class="pq-chk"><input id="pqIndependent" type="checkbox" /> Allow PublicNode and dRPC to check the factory and vault address on Ethereum before deployment or migration, even with a custom RPC.</label>
         <p id="pqDeployPredict" class="muted pq-p" aria-live="polite" hidden></p>
         <div class="pq-acts">
           <button type="button" id="pqPredictBtn" class="badge quiet">Predict address</button>

@@ -205,14 +205,14 @@ fn format_grouped_hex(prefix: &str, bytes: &[u8]) -> String {
 }
 
 fn parse_grouped_hex(input: &str, expected_prefix: &str, expected_len: usize) -> Result<Vec<u8>, KeystoreError> {
-    let trimmed = input.trim().to_ascii_lowercase();
+    let trimmed = zeroize::Zeroizing::new(input.trim().to_ascii_lowercase());
     let body = trimmed
         .strip_prefix(expected_prefix)
         .unwrap_or(&trimmed);
-    let cleaned: String = body
+    let cleaned = zeroize::Zeroizing::new(body
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
-        .collect();
+        .collect::<String>());
     if cleaned.len() != expected_len * 2 {
         return Err(KeystoreError::InvalidFormat(format!(
             "backup string must decode to {expected_len} bytes ({} hex chars), got {} chars",
@@ -220,7 +220,7 @@ fn parse_grouped_hex(input: &str, expected_prefix: &str, expected_len: usize) ->
             cleaned.len()
         )));
     }
-    hex::decode(&cleaned).map_err(|e| KeystoreError::InvalidFormat(format!("invalid hex in backup: {e}")))
+    hex::decode(cleaned.as_str()).map_err(|e| KeystoreError::InvalidFormat(format!("invalid hex in backup: {e}")))
 }
 
 fn checksum2(domain: &[u8], payload: &[u8]) -> [u8; 2] {
@@ -534,33 +534,57 @@ pub fn write_keystore_file(path: &Path, ks: &EncryptedKeystore) -> Result<(), Ke
     let json = serde_json::to_vec_pretty(ks)
         .map_err(|e| KeystoreError::InvalidFormat(e.to_string()))?;
 
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let io_err = |e: std::io::Error| KeystoreError::Io(e.to_string());
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::MetadataExt;
+        let dir = fs::File::open(parent).map_err(io_err)?;
+        let metadata = dir.metadata().map_err(io_err)?;
+        // SAFETY: geteuid has no arguments or preconditions.
+        let owner = unsafe { libc::geteuid() };
+        if !metadata.is_dir() || (metadata.uid() != owner && metadata.uid() != 0) {
+            return Err(KeystoreError::InsecurePermissions("untrusted output owner".into()));
+        }
+        let mode = metadata.mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(KeystoreError::InsecurePermissions("untrusted output directory".into()));
+        }
+        dir
+    };
+    let mut nonce = [0u8; 16];
+    fill_random(&mut nonce)?;
+    let tmp_path = parent.join(format!(".keystore-{}.tmp", hex::encode(nonce)));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| KeystoreError::Io(e.to_string()))?;
-    file.write_all(&json)
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all())
-        .map_err(|e| KeystoreError::Io(e.to_string()))?;
-    drop(file);
-
+    let mut file = opts.open(&tmp_path).map_err(io_err)?;
+    let result = (|| -> std::io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_file() { return Err(std::io::ErrorKind::InvalidData.into()); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        file.write_all(&json)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io_err(e));
+    }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| KeystoreError::Io(e.to_string()))?;
-    }
-
-    fs::rename(&tmp_path, path).map_err(|e| KeystoreError::Io(e.to_string()))?;
+    dir.sync_all().map_err(io_err)?;
     Ok(())
 }
 
@@ -590,7 +614,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("blacksmith-pq-ks-{name}-{nanos}.json"))
+        let dir = std::env::temp_dir().join(format!("blacksmith-pq-ks-{name}-{nanos}"));
+        fs::create_dir(&dir).unwrap();
+        dir.join("key.json")
     }
 
     #[test]
@@ -621,7 +647,11 @@ mod tests {
 
         let daily_path = tmp_file("daily");
         let rec_path = tmp_file("recovery");
+        let legacy_temp = daily_path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&legacy_temp, b"existing").unwrap();
         write_keystore_file(&daily_path, &daily_ks).unwrap();
+        assert_eq!(fs::read(&legacy_temp).unwrap(), b"existing");
+        fs::remove_file(legacy_temp).unwrap();
         write_keystore_file(&rec_path, &rec_ks).unwrap();
 
         let loaded_daily = read_keystore_file(&daily_path).unwrap();
@@ -648,7 +678,9 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&daily_path);
+        fs::remove_dir(daily_path.parent().unwrap()).unwrap();
         let _ = fs::remove_file(&rec_path);
+        fs::remove_dir(rec_path.parent().unwrap()).unwrap();
     }
 
     #[cfg(unix)]
@@ -668,6 +700,7 @@ mod tests {
             Err(KeystoreError::InsecurePermissions(_))
         ));
         let _ = fs::remove_file(&path);
+        fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[test]

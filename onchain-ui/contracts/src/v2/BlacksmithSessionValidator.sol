@@ -424,6 +424,8 @@ contract BlacksmithSessionValidator {
                 gotSel := mload(add(data, 32))
             }
             if (gotSel != perm.sig) return false;
+            // No standing withdrawal authority for session keys.
+            if (gotSel == 0x095ea7b3 || gotSel == 0x39509351 || gotSel == 0xa22cb465) return false;
         }
 
         // 3. Verify ParamRule[] against callData arguments

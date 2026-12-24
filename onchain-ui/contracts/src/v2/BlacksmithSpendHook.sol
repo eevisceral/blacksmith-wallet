@@ -252,22 +252,10 @@ contract BlacksmithSpendHook {
         if (_getLock(account)) revert ReentrancyDetected(account);
 
         if (msgData.length >= 4 && bytes4(msgData[:4]) == ERC7579_EXECUTE_SELECTOR) {
-            if (!st.recipientAllowlistEnabled && !st.targetSelectorAllowlistEnabled) {
-                if (msgData.length < 36) revert MalformedExecutionCalldata();
-                bytes1 callType = msgData[4];
-                if (callType == CALLTYPE_DELEGATECALL) revert DelegateCallNotAllowed();
-                if (callType != CALLTYPE_SINGLE && callType != CALLTYPE_BATCH) {
-                    revert UnsupportedCallType(callType);
-                }
-            } else {
-                _checkExecuteCalldata(
-                    account,
-                    st.configVersion,
-                    st.recipientAllowlistEnabled,
-                    st.targetSelectorAllowlistEnabled,
-                    msgData[4:]
-                );
-            }
+            // Always inspect calls. An allowance grant has no immediate balance delta.
+            _checkExecuteCalldata(
+                account, st.configVersion, st.recipientAllowlistEnabled, st.targetSelectorAllowlistEnabled, msgData[4:]
+            );
         }
 
         // Effects (EIP-1153 transient reentrancy lock before external balance staticcalls)
@@ -451,6 +439,9 @@ contract BlacksmithSpendHook {
     ) internal view {
         bytes4 sel = data.length >= 4 ? _readSelector(data) : bytes4(0);
 
+        if (sel == ERC20_APPROVE_SELECTOR || sel == 0x39509351 || sel == 0xa22cb465) {
+            revert TargetSelectorNotAllowed(target, sel);
+        }
         if (checkTargetSel) {
             bytes32 key = keccak256(abi.encodePacked(target, sel));
             if (!_allowedTargetSelectors[account][ver][key]) {
@@ -471,7 +462,7 @@ contract BlacksmithSpendHook {
         pure
         returns (address)
     {
-        if (sel == ERC20_TRANSFER_SELECTOR || sel == ERC20_APPROVE_SELECTOR) {
+        if (sel == ERC20_TRANSFER_SELECTOR) {
             if (data.length < 68) revert MalformedExecutionCalldata();
             return _readAddressAt(data, 4);
         }

@@ -238,7 +238,7 @@ export async function verifyAttestationQuote(
   if (typeof verifyQuoteHook === 'function') {
     try {
       const hookRes = await verifyQuoteHook(quote);
-      if (hookRes === false) {
+      if (hookRes !== true && typeof hookRes?.ok !== 'boolean') {
         return { ok: false, error: 'ATTESTATION_FAILED: quote verification hook rejected quote.' };
       }
       if (hookRes && typeof hookRes === 'object' && hookRes.ok === false) {
@@ -284,6 +284,9 @@ export async function createVsockServer({
   if (typeof onRpc !== 'function') {
     throw new Error('vsock: onRpc handler function is required.');
   }
+  if (!requireClientQuote || !HASH32_RE.test(expectedClientMeasurement) || typeof verifyClientQuote !== 'function') {
+    throw new Error('vsock: require a pinned client identity and verification hook.');
+  }
   const cleanHost = String(bridgeHost || '127.0.0.1').trim();
   if (!serverFactory && cleanHost !== '127.0.0.1') {
     throw new Error(`vsock: loopback bridge only permits 127.0.0.1, got "${cleanHost}".`);
@@ -295,6 +298,7 @@ export async function createVsockServer({
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
 
+    let handshaking = false;
     let attested = false;
     let peerQuote = null;
 
@@ -315,12 +319,17 @@ export async function createVsockServer({
     const decode = createVsockFrameDecoder(
       (frame) => {
         if (!attested) {
-          if (frame.type !== VSOCK_FRAME_TYPES.HELLO) {
+          if (handshaking || frame.type !== VSOCK_FRAME_TYPES.HELLO) {
             failAndClose('ATTESTATION_FAILED: expected HELLO handshake frame before RPC.');
             return;
           }
+          handshaking = true;
           const hello = frame.payload || {};
           const nonce = String(hello.nonce || '').trim();
+          if (!/^[0-9a-f]{32}$/i.test(nonce)) {
+            failAndClose('ATTESTATION_FAILED: missing handshake nonce.');
+            return;
+          }
           const clientQuote = hello.clientQuote || null;
 
           Promise.resolve()

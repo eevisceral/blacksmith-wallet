@@ -7,6 +7,7 @@ mod self_test;
 mod vault_cmd;
 
 use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroizing;
 use std::env;
 use std::fs;
 #[cfg(unix)]
@@ -32,9 +33,8 @@ use pq_keystore::{
 };
 use serde_json::json;
 
-fn print_human_summary(correlation_id: &str, summary: &HumanSummary) {
+fn print_human_summary(_correlation_id: &str, summary: &HumanSummary) {
     eprintln!("\n=== BLACKSMITH PQ SIGNER APPROVAL REQUEST ===");
-    eprintln!("Correlation ID : {correlation_id}");
     eprintln!("Operation ID   : {}", summary.operation_id);
     eprintln!("Operation Kind : {}", summary.op_kind);
     eprintln!("Summary        : {}", summary.summary_line);
@@ -97,65 +97,60 @@ impl ApprovalBoundary for TerminalApprover {
 
 /// Read a secret line from the controlling TTY with echo disabled on Unix.
 /// Callers must check `io::stdin().is_terminal()` before invoking this so headless runs fail fast.
-fn read_secret_line(prompt: &str) -> Result<String, String> {
+fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>, String> {
     eprint!("{prompt}");
-    let _ = io::stderr().flush();
-
     #[cfg(unix)]
     {
         use std::process::{Command, Stdio};
-        if let Ok(tty_file) = fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
-            let set_echo = |enable: bool| {
-                let flag = if enable { "echo" } else { "-echo" };
-                if let Ok(stdin_tty) = fs::File::open("/dev/tty") {
-                    let _ = Command::new("stty")
-                        .arg(flag)
-                        .stdin(Stdio::from(stdin_tty))
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            };
-            set_echo(false);
-            let mut reader = io::BufReader::new(tty_file);
-            let mut line = String::new();
-            let read_res = reader.read_line(&mut line);
-            set_echo(true);
-            eprintln!();
-            read_res.map_err(|e| format!("failed to read secret from /dev/tty: {e}"))?;
-            return Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string());
-        }
+        let tty = fs::File::open("/dev/tty").map_err(|e| e.to_string())?;
+        let set_echo = |flag: &str| -> Result<(), String> {
+            let input = tty.try_clone().map_err(|e| e.to_string())?;
+            let status = Command::new("/bin/stty").arg(flag).stdin(Stdio::from(input))
+                .status().map_err(|e| e.to_string())?;
+            if !status.success() { return Err("cannot control terminal echo".into()); }
+            Ok(())
+        };
+        set_echo("-echo")?;
+        let mut line = Zeroizing::new(String::new());
+        let result = io::BufReader::new(&tty).read_line(&mut line);
+        set_echo("echo")?;
+        eprintln!();
+        result.map_err(|e| e.to_string())?;
+        while line.ends_with(['\r', '\n']) { line.pop(); }
+        Ok(line)
     }
-
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read secret from stdin: {e}"))?;
-    eprintln!();
-    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+    #[cfg(not(unix))]
+    Err("Protected prompt unavailable. Use a private input file.".into())
 }
 
-fn read_secret_file(path: &Path, label: &str) -> Result<String, String> {
+fn read_secret_file(path: &Path, label: &str) -> Result<Zeroizing<String>, String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{label} {} has insecure permissions {:04o} (expected 0600; run `chmod 600 {}`)",
-                path.display(),
-                mode,
-                path.display()
-            ));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if path.is_symlink() { return Err("Refusing symbolic link".into()); }
+    let file = opts.open(path).map_err(|e| format!("read {label}: {e}"))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() { return Err(format!("{label} must be a regular file")); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or preconditions.
+        if meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(format!("{label} requires owner-only mode 0600"));
         }
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
-    if trimmed.is_empty() {
-        return Err(format!("{label} {} is empty", path.display()));
-    }
-    Ok(trimmed)
+    let mut raw = Zeroizing::new(String::new());
+    file.take(4097).read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    if raw.len() > 4096 { return Err(format!("{label} too long")); }
+    while raw.ends_with(['\r', '\n']) { raw.pop(); }
+    if raw.is_empty() { return Err(format!("{label} is empty")); }
+    Ok(raw)
 }
 
 fn prompt_passphrase(label: &str, confirm: bool) -> Result<Passphrase, String> {
@@ -166,7 +161,7 @@ fn prompt_passphrase(label: &str, confirm: bool) -> Result<Passphrase, String> {
             return Err("passphrases did not match".into());
         }
     }
-    Passphrase::new(first).map_err(|e| e.to_string())
+    Passphrase::new(first.as_str()).map_err(|e| e.to_string())
 }
 
 fn resolve_passphrase(
@@ -272,7 +267,7 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
             "--recovery-out",
             "--pass-file",
             "--recovery-pass-file",
-            "--from-master-phrase",
+            "--master-phrase-file",
         ],
         &["--print-backup", "--fast-kdf", "--force"],
     )?;
@@ -318,8 +313,8 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
         KdfParams::default()
     };
 
-    let bundle = if let Some(phrase) = flags.get("--from-master-phrase") {
-        derive_vault_bundle_from_master_phrase(phrase).map_err(|e| e.to_string())?
+    let bundle = if let Some(phrase) = flags.get("--master-phrase-file") {
+        derive_vault_bundle_from_master_phrase(&read_secret_file(Path::new(phrase), "master phrase")?).map_err(|e| e.to_string())?
     } else {
         generate_vault_key_bundle().map_err(|e| e.to_string())?
     };
@@ -399,7 +394,7 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
     let flags = ParsedFlags::parse(
         "restore",
         args,
-        &["--role", "--out", "--seed", "--seed-file", "--pass-file"],
+        &["--role", "--out", "--seed-file", "--pass-file"],
         &["--fast-kdf", "--force"],
     )?;
 
@@ -415,16 +410,12 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
     let pass_file = flags.get("--pass-file").map(PathBuf::from);
     let force = flags.has("--force");
 
-    let seed_str = match (flags.get("--seed"), flags.get("--seed-file")) {
-        (Some(_), Some(_)) => {
-            return Err("pass either --seed or --seed-file, not both".into());
-        }
-        (Some(s), None) => s.to_string(),
-        (None, Some(path)) => read_secret_file(Path::new(path), "seed file")?,
-        (None, None) => {
+    let seed_str = match flags.get("--seed-file") {
+        Some(path) => read_secret_file(Path::new(path), "seed file")?,
+        None => {
             if !io::stdin().is_terminal() {
                 return Err(format!(
-                    "missing --seed or --seed-file in non-interactive mode (no TTY attached); \
+                    "missing --seed-file in non-interactive mode (no TTY attached); \
                      pass --seed-file <mode-0600-file> (e.g. {EXAMPLE})"
                 ));
             }

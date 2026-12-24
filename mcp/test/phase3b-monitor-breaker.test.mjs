@@ -624,7 +624,8 @@ test('panic-cli immediately trips breaker, locks keystores, drops local sessions
   keystoreUnlock();
   relayerUnlock();
   const s1 = sessionCreate({ targets: [USDC], selectors: ['a9059cbb'] });
-  sessionCreate({ targets: [USDC], selectors: ['095ea7b3'] });
+  assert.throws(() => sessionCreate({ targets: [USDC], selectors: ['095ea7b3'] }), /allowance/);
+  sessionCreate({ targets: [USDC], selectors: ['23b872dd'] });
   sessionUnlock(s1.address);
 
   assert.ok(unlockedOwner());

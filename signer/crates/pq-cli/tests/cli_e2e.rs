@@ -340,14 +340,16 @@ fn cli_full_offline_lifecycle_all_five_operations() {
     assert!(seed.starts_with("bkv1-"));
 
     let restored_path = dir.join("daily1.restored.json");
+    let paper = dir.join("paper.seed");
+    write_pass_file(&paper, seed);
     let restored = run_cli(&[
         "restore",
         "--role",
         "daily",
         "--out",
         restored_path.to_str().unwrap(),
-        "--seed",
-        seed,
+        "--seed-file",
+        paper.to_str().unwrap(),
         "--pass-file",
         pass.to_str().unwrap(),
         "--fast-kdf",
@@ -538,6 +540,8 @@ fn cli_non_interactive_fail_fast_idempotency_and_flag_validation() {
         "--pass-file",
         pass.to_str().unwrap(),
     ]);
+    let recovery_paper = dir.join("recovery.seed");
+    write_pass_file(&recovery_paper, rec_exported["paperBackupSeed"].as_str().unwrap());
     let mismatch = Command::new(bin())
         .args([
             "restore",
@@ -545,8 +549,8 @@ fn cli_non_interactive_fail_fast_idempotency_and_flag_validation() {
             "daily",
             "--out",
             restored_path.to_str().unwrap(),
-            "--seed",
-            rec_exported["paperBackupSeed"].as_str().unwrap(),
+            "--seed-file",
+            recovery_paper.to_str().unwrap(),
             "--pass-file",
             pass.to_str().unwrap(),
             "--fast-kdf",
@@ -809,4 +813,15 @@ fn cli_sign_deterministic_produces_identical_signatures_for_exfiltration_check()
     assert_eq!(v1["valid"], true);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_input_must_use_a_protected_channel() {
+    for (cmd, flag) in [("restore", "--seed"), ("keygen", "--from-master-phrase")] {
+        let result = Command::new(bin()).args([cmd, flag, "unused-test-marker"]).output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(flag));
+        assert!(!error.contains("unused-test-marker"));
+    }
 }

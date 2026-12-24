@@ -214,11 +214,26 @@ contract BlacksmithSessionValidatorTest is Test {
         assertEq(validator.validateUserOp(_makeOp(ACCOUNT_A, dcCd, sig), opHash), SIG_VALIDATION_FAILED);
     }
 
+    function test_sessionRejectsStandingAllowanceEvenWithValidProof() public {
+        BlacksmithSessionValidator.Permission memory permission;
+        permission.target = USDC;
+        permission.sig = APPROVE_SEL;
+        permission.rules = new BlacksmithSessionValidator.ParamRule[](0);
+        bytes32 leaf = keccak256(abi.encode(permission));
+        vm.prank(ACCOUNT_A);
+        validator.onInstall(abi.encode(sk1, leaf, uint48(0), uint48(2_000_000_000)));
+        bytes32 opHash = keccak256("allowance-op");
+        bytes memory sig = abi.encodePacked(sk1, _signPersonal(SK1_PK, opHash), abi.encode(permission, new bytes32[](0)));
+        bytes memory data = _encodeSingleExecute(USDC, 0, abi.encodeWithSelector(APPROVE_SEL, DEST, 100));
+        vm.prank(ACCOUNT_A);
+        assertEq(validator.validateUserOp(_makeOp(ACCOUNT_A, data, sig), opHash), SIG_VALIDATION_FAILED);
+    }
+
     function test_batchCallMerkleProofs() public {
         BlacksmithSessionValidator.Permission memory p0;
         p0.index = 0;
         p0.target = USDC;
-        p0.sig = APPROVE_SEL;
+        p0.sig = TRANSFER_SEL;
         p0.valueLimit = 0;
         p0.rules = new BlacksmithSessionValidator.ParamRule[](0);
         p0.executionRule = BlacksmithSessionValidator.ExecutionRule(0, 0, 0);
@@ -242,7 +257,7 @@ contract BlacksmithSessionValidatorTest is Test {
 
         BlacksmithSessionValidator.Execution[] memory execs = new BlacksmithSessionValidator.Execution[](2);
         execs[0] = BlacksmithSessionValidator.Execution({
-            target: USDC, value: 0, callData: abi.encodeWithSelector(APPROVE_SEL, DEST, 100)
+            target: USDC, value: 0, callData: abi.encodeWithSelector(TRANSFER_SEL, DEST, 100)
         });
         execs[1] = BlacksmithSessionValidator.Execution({
             target: USDC, value: 0, callData: abi.encodeWithSelector(TRANSFER_SEL, DEST, 100)

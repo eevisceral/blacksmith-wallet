@@ -216,8 +216,12 @@ export function buildReleaseManifest(repoRoot, opts = {}) {
   const expires =
     opts.expires ||
     new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1 ? opts.threshold : 1;
   const rootKeyIds = Array.isArray(opts.rootKeyIds) ? [...opts.rootKeyIds].sort() : [];
+  const threshold = opts.threshold === undefined ? rootKeyIds.length || 1 : opts.threshold;
+  if (!Number.isSafeInteger(threshold) || threshold < 1 || new Set(rootKeyIds).size !== rootKeyIds.length ||
+      ((rootKeyIds.length || opts.threshold !== undefined) && threshold > rootKeyIds.length)) {
+    throw new Error('Invalid release threshold or duplicate root key');
+  }
   const distributionRoutes = Array.isArray(opts.distributionRoutes) && opts.distributionRoutes.length >= 2
     ? [...opts.distributionRoutes]
     : [...DEFAULT_DISTRIBUTION_ROUTES];
@@ -491,16 +495,27 @@ export function verifyReleaseManifest(manifest, repoRoot, opts = {}) {
   // 5. Verify SLH-DSA-SHA2-128s threshold signatures when trustedRootKeys or requireSignatures is set
   let verifiedSignatures = 0;
   const trustedRootKeys = opts.trustedRootKeys || null;
-  if (trustedRootKeys || opts.requireSignatures) {
+  if (trustedRootKeys || opts.requireSignatures || opts.trustedThreshold !== undefined) {
     const trustedMap = new Map();
-    if (trustedRootKeys) {
+    if (Array.isArray(trustedRootKeys)) {
       for (const k of trustedRootKeys) {
         const pkBytes = k.publicKey instanceof Uint8Array ? k.publicKey : hexToBytes(k.publicKey, 32);
-        const kid = k.keyId || rootKeyId(pkBytes);
+        const kid = rootKeyId(pkBytes);
+        if (pkBytes.length !== 32 || (k.keyId !== undefined && k.keyId !== kid) || trustedMap.has(kid)) {
+          fail('Invalid or duplicate trusted release root');
+          continue;
+        }
         trustedMap.set(kid, pkBytes);
       }
     }
-    const threshold = tuf?.rootAnchor?.threshold || 1;
+    // The verifier chooses the quorum, never the incoming manifest.
+    const threshold = opts.trustedThreshold === undefined ? trustedMap.size : opts.trustedThreshold;
+    const anchor = tuf?.rootAnchor;
+    if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > trustedMap.size ||
+        anchor?.threshold !== threshold || !Array.isArray(anchor?.rootKeyIds) ||
+        JSON.stringify([...anchor.rootKeyIds].sort()) !== JSON.stringify([...trustedMap.keys()].sort())) {
+      fail('Release threshold or root IDs do not match trusted policy');
+    }
     const seenKeyIds = new Set();
     const msg = manifestSigningMessage(recomputedDigest);
     const sigs = Array.isArray(manifest.signatures) ? manifest.signatures : [];

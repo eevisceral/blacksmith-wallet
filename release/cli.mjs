@@ -7,11 +7,11 @@
  *   node release/cli.mjs keygen --out <secret.json> --pub-out <public.json>
  *   node release/cli.mjs generate [--out <path>] [--version <n>] [--expires <iso>] [--threshold <n>] [--root-key <pub.json> ...]
  *   node release/cli.mjs sign --manifest <path> --key <secret.json> [--key <secret2.json> ...] --out <signed.json>
- *   node release/cli.mjs verify --manifest <path> [--anchor <0xsha256>] [--min-version <n>] [--root-key <pub.json> ...] [--require-signatures]
- *   node release/cli.mjs verify-mirrors --mirror <path-or-url> --mirror <path-or-url> [--anchor <0xsha256>] [--min-version <n>] [--root-key <pub.json> ...] [--require-signatures]
+ *   node release/cli.mjs verify --manifest <path> [--anchor <0xsha256>] [--min-version <n>] [--root-key <pub.json> ...] [--threshold <trusted-count>] [--require-signatures]
+ *   node release/cli.mjs verify-mirrors --mirror <path-or-url> --mirror <path-or-url> [--anchor <0xsha256>] [--min-version <n>] [--root-key <pub.json> ...] [--threshold <trusted-count>] [--require-signatures]
  */
 
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, fstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -29,6 +29,14 @@ function flagValue(args, name) {
   const idx = args.indexOf(name);
   if (idx === -1 || idx + 1 >= args.length) return null;
   return args[idx + 1];
+}
+
+function thresholdOption(args) {
+  if (!args.includes('--threshold')) return undefined;
+  const value = flagValue(args, '--threshold');
+  if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) ||
+      args.indexOf('--threshold') !== args.lastIndexOf('--threshold')) throw new Error('Invalid release threshold');
+  return Number(value);
 }
 
 function flagValues(args, name) {
@@ -69,13 +77,19 @@ async function main() {
       secretKey: kp.secretKey,
     };
     const absSecret = resolve(outPath);
-    writeFileSync(absSecret, JSON.stringify(secretPayload, null, 2) + '\n', { mode: 0o600 });
+    const fd = openSync(absSecret, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
     try {
-      chmodSync(absSecret, 0o600);
-    } catch {
-      // non-Unix platforms
+      const meta = fstatSync(fd);
+      if (!meta.isFile() || meta.nlink !== 1 || (process.geteuid &&
+          (meta.uid !== process.geteuid() || (meta.mode & 0o777) !== 0o600))) {
+        throw new Error('Root secret requires a new private regular file.');
+      }
+      writeFileSync(fd, JSON.stringify(secretPayload, null, 2) + '\n');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    writeFileSync(resolve(pubOutPath), JSON.stringify(kp.publicBundle, null, 2) + '\n', 'utf8');
+    writeFileSync(resolve(pubOutPath), JSON.stringify(kp.publicBundle, null, 2) + '\n', { flag: 'wx' });
     console.log(JSON.stringify(kp.publicBundle, null, 2));
     return;
   }
@@ -83,8 +97,7 @@ async function main() {
   if (cmd === 'generate') {
     const versionStr = flagValue(args, '--version');
     const version = versionStr ? Number.parseInt(versionStr, 10) : 1;
-    const thresholdStr = flagValue(args, '--threshold');
-    const threshold = thresholdStr ? Number.parseInt(thresholdStr, 10) : 1;
+    const threshold = thresholdOption(args);
     const expires = flagValue(args, '--expires') || undefined;
     const outPath = flagValue(args, '--out');
     const rootKeys = loadJsonKeys(flagValues(args, '--root-key'));
@@ -153,6 +166,7 @@ async function main() {
       expectedManifestDigest: anchor,
       minVersion,
       trustedRootKeys,
+      trustedThreshold: thresholdOption(args),
       requireSignatures,
     });
     console.log(JSON.stringify(res, null, 2));
@@ -177,6 +191,7 @@ async function main() {
       expectedManifestDigest: anchor,
       minVersion,
       trustedRootKeys,
+      trustedThreshold: thresholdOption(args),
       requireSignatures,
     });
     console.log(JSON.stringify(res, null, 2));

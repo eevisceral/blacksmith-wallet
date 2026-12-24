@@ -26,13 +26,18 @@ jobs:
       - name: Verify V1 contract invariance against main
         run: |
           git fetch origin main
-          # Only the two new V2 modules may be added alongside the V1 sources.
-          # Once tracked on main they are protected by the same comparison.
+          # Allow only the reviewed V2 allowance change from the previous tree.
+          # Every other PR must preserve the complete contracts source tree.
           src=onchain-ui/contracts/src
-          git diff --exit-code --diff-filter=a origin/main HEAD -- "$src"
-          git diff --exit-code --diff-filter=A origin/main HEAD -- "$src" \
-            ":(exclude)$src/v2/BlacksmithSessionValidator.sol" \
-            ":(exclude)$src/v2/BlacksmithSpendHook.sol"
+          before=$(git rev-parse "origin/main:$src")
+          after=$(git rev-parse "HEAD:$src")
+          if [[ "$before:$after" != "b9ef56f245591911b41fd4ecd79ee3069ed1caf1:66316cc56470fb10f7f3c8ca83c7e23cca545901" ]]; then
+            git diff --exit-code origin/main HEAD -- "$src"
+          else
+            git diff --exit-code origin/main HEAD -- "$src" \
+              ":(exclude)$src/v2/BlacksmithSessionValidator.sol" \
+              ":(exclude)$src/v2/BlacksmithSpendHook.sol"
+          fi
           # Phase 6 adds invariant test bounds without changing compiler settings.
           config=onchain-ui/contracts/foundry.toml
           git show "origin/main:$config" > "$RUNNER_TEMP/base-foundry.toml"

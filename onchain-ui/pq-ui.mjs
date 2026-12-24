@@ -16,7 +16,8 @@ import {
   requiredPrefund,
 } from './kernel.mjs';
 import { feesFromBlock, opGas, outerHandleOpsGas } from './gas.mjs';
-import { executionRevert, getRpcAlts, jrpc } from './rpc.mjs';
+import { localVault, confirmDestination } from './pq-create2.mjs';
+import { executionRevert, getRpcAlts, jrpc, jrpcAt } from './rpc.mjs';
 import { $, esc, fmtAmt, hex, short, word } from './util.mjs';
 import { readAccount } from './account.mjs';
 import {
@@ -36,12 +37,10 @@ import {
   normalizeBytes32,
 } from '../pq-protocol/codec.mjs';
 import {
-  decodeAddressReturn,
   encodeCreateVaultCall,
   encodeEnvelopeCall,
   encodeExpireRecoveryCall,
   encodeFinalizeRecoveryCall,
-  encodePredictVaultCall,
 } from '../pq-protocol/abi.mjs';
 import {
   FIRST_RELEASE_FACTORY_ADDRESS,
@@ -391,6 +390,10 @@ function renderVaultInfo(info) {
     info ? info.evidence.reasons : []
   );
 
+  if (info?.evidence?.customDeployment) {
+    $('pqEvBadge').textContent = 'Custom code hash';
+    if ($('pqEvExplain')) $('pqEvExplain').textContent = 'Custom deployment. Not independently verified for migration.';
+  }
   const bal = $('pqBalance');
   const out = $('pqStateOut');
   const dl = $('pqStatusGrid');
@@ -510,6 +513,16 @@ async function inspectAndPersist(rawVault) {
     corroborationRpcCalls: corroborationCallers(),
     exclusiveRpc: ctx.isExclusiveRpc(),
   });
+  // A custom hash can support an explicit development deployment. It cannot
+  // establish the identity of a first-release vault or authorize migration.
+  if (info.deployed && info.evidence.state === EVIDENCE_STATE.VERIFIED) {
+    if (info.codeHash === FIRST_RELEASE_VAULT_CODE_HASH) {
+      await confirmDestination(independentReaders(), info.vault,
+        { daily: info.state.dailyPk, recovery: info.state.recoveryPk, inspectOnly: true });
+    } else {
+      info.evidence.customDeployment = true;
+    }
+  }
   if (gen !== inspectGen || ctx.getChainId() !== 1) return info;
   if (info.evidence.state === EVIDENCE_STATE.VERIFIED && info.evidence.finalizedHash) {
     savePqPrefs({
@@ -562,7 +575,7 @@ async function inspectVault() {
     throw e;
   }
   if (gen !== inspectGen || ctx.getChainId() !== 1) return;
-  const label = BADGE_LABEL[info.evidence.state] || info.evidence.state;
+  const label = info.evidence.customDeployment ? 'Custom code hash' : BADGE_LABEL[info.evidence.state] || info.evidence.state;
   ctx.setStatus(`PQ Vault inspected (${label}).`, info.evidence.state === EVIDENCE_STATE.VERIFIED ? 'ok' : 'err');
 }
 
@@ -929,17 +942,22 @@ async function submitPermissionlessRecovery(mode) {
   waitForReceiptAndRefresh(vault, txHash, meta).catch(() => {});
 }
 
-async function predictNewVault() {
-  if (ctx.getChainId() !== 1) throw new Error('PQ Vault deployment requires Ethereum L1.');
+function descriptor() {
   const factory = normalizeAddress(val('pqFactoryIn'));
-  const dailyPk = normalizeBytes32(val('pqDeployDailyIn'));
-  const recoveryPk = normalizeBytes32(val('pqDeployRecoveryIn'));
+  const daily = normalizeBytes32(val('pqDeployDailyIn'));
+  const recovery = normalizeBytes32(val('pqDeployRecoveryIn'));
   const salt = normalizeBytes32(val('pqDeploySaltIn'));
-  if (dailyPk === recoveryPk) throw new Error('Initial daily and recovery public keys must differ.');
-  await ensureExclusiveReady();
-  const data = encodePredictVaultCall(dailyPk, recoveryPk, salt);
-  const raw = await rpcCall('eth_call', [{ to: factory, data }, 'latest']);
-  const predicted = decodeAddressReturn(raw);
+  return { factory, daily, recovery, salt, vault: localVault(factory, daily, recovery, salt) };
+}
+
+function independentReaders() {
+  if (!$('pqIndependent')?.checked) throw new Error('Allow independent Ethereum checks in the deployment section first.');
+  return ['https://ethereum-rpc.publicnode.com', 'https://ethereum.drpc.org'].map(url =>
+    (method, params) => jrpcAt(url, method, params));
+}
+
+async function predictNewVault() {
+  const predicted = descriptor().vault;
   const out = $('pqDeployPredict');
   if (out) {
     out.hidden = false;
@@ -954,7 +972,9 @@ async function deployNewVault() {
   const dailyPk = normalizeBytes32(val('pqDeployDailyIn'));
   const recoveryPk = normalizeBytes32(val('pqDeployRecoveryIn'));
   const salt = normalizeBytes32(val('pqDeploySaltIn'));
-  const predicted = await predictNewVault().catch(() => null);
+  const predicted = descriptor().vault;
+  await confirmDestination(independentReaders(), factory);
+  if (descriptor().vault !== predicted) throw new Error('Deployment details changed. Check the address again.');
   const calldata = encodeCreateVaultCall(dailyPk, recoveryPk, salt);
   const txHash = await submitOuterTx(factory, calldata, null, null);
   if (predicted && $('pqVaultIn')) {
@@ -970,6 +990,20 @@ async function planMigration() {
   if (!eoa) throw new Error('Connect your V1 owner wallet first.');
   if (!currentInfo || !currentInfo.deployed) throw new Error('Verify a deployed Ethereum L1 PQ Vault first.');
 
+  lastMigPlan = null;
+  const inspected = currentInfo;
+  const keys = descriptor();
+  const checkDestination = () => {
+    if (inspected !== currentInfo || inspected.evidence.customDeployment || inspected.vault !== keys.vault || descriptor().vault !== keys.vault ||
+        normalizeAddress(val('pqVaultIn')) !== keys.vault || eoa !== ctx.getEoa() || ctx.getChainId() !== 1 ||
+        inspected.state?.dailyPk !== keys.daily || inspected.state?.recoveryPk !== keys.recovery ||
+        !$('pqMigRecReady')?.checked || !$('pqIndependent')?.checked) {
+      throw new Error('Confirm the offline descriptor, keys and local vault address before migration.');
+    }
+  };
+  checkDestination();
+  await confirmDestination(independentReaders(), keys.vault, keys);
+  checkDestination();
   ctx.setStatus('Planning V1 Kernel → PQ Vault migration…', 'wait');
   await ensureExclusiveReady();
   const legacy = await readAccount(eoa);
@@ -995,6 +1029,7 @@ async function planMigration() {
     if (changed) saveMigrationJournal(1, legacy.picked.aa, currentInfo.vault, existing);
   }
 
+  checkDestination();
   const plan = planV1Migration({
     chainId: 1,
     legacyAa: legacy.picked.aa,
@@ -1015,7 +1050,7 @@ async function planMigration() {
     testTransferWei: testEth,
     existingJournal: existing,
   });
-  lastMigPlan = { ...plan, owner: eoa, maxFee: fees.maxFeePerGas };
+  lastMigPlan = { ...plan, checkDestination, keys, owner: eoa, maxFee: fees.maxFeePerGas };
   renderMigrationPlan(plan);
   ctx.setStatus(plan.ok ? 'Migration plan ready.' : plan.reason || 'Migration unavailable.', plan.ok ? 'ok' : 'err');
 }
@@ -1080,6 +1115,7 @@ async function executeNextMigrationStep() {
   if (!eoa || !provider) throw new Error('Connect wallet first.');
 
   function checkPlan() {
+    plan.checkDestination();
     if (plan !== lastMigPlan || plan.owner !== ctx.getEoa() || ctx.getChainId() !== 1 ||
         currentInfo?.vault !== plan.destVault || currentInfo?.evidence?.state !== EVIDENCE_STATE.VERIFIED) {
       throw new Error('Account, chain or vault changed. Plan migration again.');
@@ -1118,6 +1154,8 @@ async function executeNextMigrationStep() {
     throw new Error('EntryPoint getUserOpHash disagreed with local hash — refusing to sign.');
   }
 
+  checkPlan();
+  await confirmDestination(independentReaders(), plan.destVault, plan.keys);
   checkPlan();
   const sig = await provider.request({ method: 'personal_sign', params: [localHash, eoa] });
   op.signature = packSudoSignature(sig);

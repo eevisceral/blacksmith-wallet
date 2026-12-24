@@ -1,7 +1,7 @@
-export const VERSION_HOST = '0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2';
-export const PAGE_KECCAK = '0xadcd486c5af7f20f8f9bb4d7a7a646e257c1d8db72b5c1ca648840a8a89bdd05';
-export const PAGE_BYTES = 235418;
-export const PAGE_CHUNKS = 10;
+export const VERSION_HOST = '0x7ef249f8F2260b75ad6fde3da7B210EB00B7D47a';
+export const PAGE_KECCAK = '0xa765511fc3ed5307cb3156cbaa05ab2ed5c2fa4e4fcf8cc418b154c1be794d45';
+export const PAGE_BYTES = 250330;
+export const PAGE_CHUNKS = 11;
 
 export function gatewayUrl(chain) {
   const label = chain === 8453 ? '8453' : '1';
