@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp } from '../onchain-ui/kernel.mjs';
+import { ENTRY_POINT, ECDSA_VALIDATOR, SESSION_KEY_VALIDATOR, isAddress, isEnableOp } from '../onchain-ui/kernel.mjs';
 import { keccak256 } from './eth-crypto.mjs';
 import { castKeyAddress, castSign, castVerify } from './cast-sign.mjs';
 import {
@@ -600,7 +600,7 @@ function inspectUserOp(op, policy, opts = {}) {
         const recipOk = allowedSet.has(inner.to) || hasRecipientArgConstraint(selRule, 0);
         if (!recipOk) return `policy: recipient ${inner.to} is not on the allowlist.`;
         if (policy.max_erc20[to] == null && !selRule) {
-          return `policy: token ${to} has no max_erc20. Set a cap before transfer, approve, or increaseAllowance.`;
+          return `policy: token ${to} has no max_erc20. Set a cap before transfer or approve.`;
         }
         ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
         spent.push([to, inner.amount]);
@@ -609,15 +609,16 @@ function inspectUserOp(op, policy, opts = {}) {
         continue;
       }
 
-      if (inner.kind === 'approve' || inner.kind === 'increaseAllowance') {
+      if (sel === '39509351') return 'policy: increaseAllowance is refused. Use approve with an absolute amount.';
+      if (inner.kind === 'approve') {
         if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
         const recipOk = allowedSet.has(inner.spender) || hasRecipientArgConstraint(selRule, 0);
         if (!recipOk) return `policy: recipient ${inner.spender} is not on the allowlist.`;
         if (policy.max_erc20[to] == null && !selRule) {
-          return `policy: token ${to} has no max_erc20. Set a cap before transfer, approve, or increaseAllowance.`;
+          return `policy: token ${to} has no max_erc20. Set a cap before transfer or approve.`;
         }
         ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
-        allow.push([to, inner.spender, inner.amount, inner.kind === 'approve' ? 'set' : 'add']);
+        allow.push([to, inner.spender, inner.amount, 'set']);
         addRecipientFlow(byRecipient, inner.spender, { token: to, amount: inner.amount });
         if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
         continue;
@@ -625,7 +626,7 @@ function inspectUserOp(op, policy, opts = {}) {
 
       if (inner.kind === 'transferFrom') {
         if (!selRule && !policy.allow_arbitrary_calls) {
-          return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls or add a contracts rule.`;
+          return `policy: inner selector 0x${sel} is not transfer, approve, or an EntryPoint withdrawal. Set allow_arbitrary_calls or add a contracts rule.`;
         }
         if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
         const recipOk = allowedSet.has(inner.to) || hasRecipientArgConstraint(selRule, 32);
@@ -642,7 +643,7 @@ function inspectUserOp(op, policy, opts = {}) {
 
       if (inner.kind === 'permit') {
         if (!selRule && !policy.allow_arbitrary_calls) {
-          return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls or add a contracts rule.`;
+          return `policy: inner selector 0x${sel} is not transfer, approve, or an EntryPoint withdrawal. Set allow_arbitrary_calls or add a contracts rule.`;
         }
         if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
         const recipOk = allowedSet.has(inner.spender) || hasRecipientArgConstraint(selRule, 32);
@@ -657,7 +658,7 @@ function inspectUserOp(op, policy, opts = {}) {
         continue;
       }
 
-      if (inner.kind === 'withdrawTo') {
+      if (inner.kind === 'withdrawTo' && to === ENTRY_POINT.toLowerCase() && val === 0n) {
         if (!allowedSet.has(inner.to)) return `policy: recipient ${inner.to} is not on the allowlist.`;
         native += inner.amount;
         addRecipientFlow(byRecipient, inner.to, { native: inner.amount });
@@ -666,7 +667,7 @@ function inspectUserOp(op, policy, opts = {}) {
 
       // Unknown / custom selector.
       if (!selRule && !policy.allow_arbitrary_calls) {
-        return `policy: inner selector 0x${sel} is not transfer, approve, increaseAllowance, or withdrawTo. Set allow_arbitrary_calls to permit other calls to an allowlisted contract.`;
+        return `policy: inner selector 0x${sel} is not transfer, approve, or an EntryPoint withdrawal. Set allow_arbitrary_calls to permit other calls to an allowlisted contract.`;
       }
       if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
       if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });

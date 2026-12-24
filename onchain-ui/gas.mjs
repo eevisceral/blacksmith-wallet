@@ -18,18 +18,10 @@ export function opGas(nCalls) {
   };
 }
 
-export function outerHandleOpsGas(op, estimated) {
-  const floor =
-    BigInt(op.callGasLimit || 0n) +
-    BigInt(op.verificationGasLimit || 0n) +
-    BigInt(op.preVerificationGas || 0n) +
-    100000n;
-  let est = 0n;
-  try {
-    est = BigInt(estimated && estimated !== '0x' ? estimated : 0);
-  } catch {
-    est = 0n;
-  }
-  const padded = est + 50000n;
-  return padded > floor ? padded : floor;
+export function outerHandleOpsGas(op) {
+  const verification = BigInt(op.verificationGasLimit);
+  // EntryPoint v0.6 needs this much inside innerHandleOp, after account validation.
+  const inner = BigInt(op.callGasLimit) + verification + 5000n;
+  const forwarded = inner + (inner + 62n) / 63n;
+  return verification + BigInt(op.preVerificationGas) + forwarded + 100000n;
 }

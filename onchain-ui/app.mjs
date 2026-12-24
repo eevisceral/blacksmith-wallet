@@ -1131,7 +1131,14 @@ function lsCur(prefix, blank, set) {
 }
 
 function tokCur(set) {
-  return lsCur(LS_TOK, () => ({ b: 0, t: -1, f: -1, a: [], m: {} }), set);
+  const blank = () => ({ b: 0, t: -1, f: -1, a: [], m: {} });
+  const cur = lsCur(LS_TOK, blank, set);
+  if (typeof cur !== 'object' || Array.isArray(cur)) return blank();
+  if (!set) {
+    cur.a = Array.isArray(cur.a) ? cur.a.filter(isAddress) : [];
+    cur.m = Object.fromEntries(Object.entries(cur.m || {}).filter(([address]) => isAddress(address)));
+  }
+  return cur;
 }
 
 function rememberTok(cur, t) {

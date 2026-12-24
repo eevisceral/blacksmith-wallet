@@ -2032,7 +2032,7 @@ export const TOOLS = [
   {
     name: 'submit_userop',
     description:
-      'eth_call EntryPoint.handleOps, then optionally broadcast. dry_run is the default; live requires live: true, an exclusive RPC (rpc or Alchemy, not the public snapshot), policy.json, empty initCode/paymasterAndData, matching chainId, and a prior successful dry-run of the same userOpHash when require_dry_run_first. Session-signed ops prefer the unlocked relayer keystore for outer tx gas without requiring the owner keystore; owner-signed ops default to the owner keystore. No bundler. Aborts if the account nonce changed.',
+      'Check nonce, prefund, and Kernel execution without disclosing the signature, then optionally broadcast EntryPoint.handleOps. dry_run is the default; live requires live: true, an exclusive RPC (rpc or Alchemy, not the public snapshot), policy.json, empty initCode/paymasterAndData, matching chainId, and a prior successful dry-run of the same userOpHash when require_dry_run_first. Session-signed ops prefer the unlocked relayer keystore for outer tx gas without requiring the owner keystore; owner-signed ops default to the owner keystore. No bundler. Aborts if the account nonce changed.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

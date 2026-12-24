@@ -180,7 +180,12 @@ export function castMktx(keystorePath, passwordFile, tx) {
   ];
   const data = String(tx.data || '0x');
   if (data !== '0x') args.push(data);
-  const out = backend === 'worker' ? runWorker(args) : runCast(args);
+  let out;
+  try {
+    out = backend === 'worker' ? runWorker(args) : runCast([...args, '--rpc-url', 'http://127.0.0.1:0']);
+  } catch {
+    throw new Error('Could not sign the outer handleOps transaction locally.');
+  }
   const m = out.match(/0x[0-9a-fA-F]+/);
   if (!m || m[0].length < 10) throw new Error(`${backend} mktx returned no raw transaction`);
   return m[0];

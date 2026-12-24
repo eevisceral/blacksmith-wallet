@@ -43,6 +43,8 @@ const hits = [];
 function answer(method, params, url) {
   const noFactory = String(url).includes('nofactory');
   if (method === 'eth_chainId') return '0x1';
+  if (method === 'eth_getTransactionCount') return '0x6';
+  if (method === 'eth_sendRawTransaction') return '0x' + 'ab'.repeat(32);
   if (method === 'eth_blockNumber') return '0x' + HEAD.toString(16);
   if (method === 'eth_getBlockByNumber') return { baseFeePerGas: '0x3b9aca00', timestamp: '0x66e00000' };
   if (method === 'eth_getBalance') {
@@ -97,7 +99,7 @@ function answer(method, params, url) {
 
 function recordedFetch(url, init) {
   const body = JSON.parse(init.body);
-  hits.push([url, body.method]);
+  hits.push([url, body.method, body.params]);
   const r = answer(body.method, body.params || [], url);
   const payload = r && r.error ? { error: { code: -32000, message: r.error } } : { result: r };
   return Promise.resolve({
@@ -327,13 +329,13 @@ test('submit_userop dry_run on recorded node never broadcasts', async () => {
   const before = hits.length;
   const text = await callTool('submit_userop', { chain: 1, eoa: EOA, userOp });
   assert.match(text, /Dry-run submit/);
-  assert.match(text, /AA24|signature/i);
+  assert.match(text, /Nonce, prefund, and Kernel execution checked/);
   const methods = hits.slice(before).map(([, m]) => m);
   assert.ok(!methods.includes('eth_sendRawTransaction'));
   assert.ok(!methods.includes('eth_sendTransaction'));
 });
 
-test('prepare → owner sign → dry_run submit on recorded RPC', async () => {
+test('recorded RPC first receives the signed UserOp inside the raw broadcast transaction', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bs-rpc-sign-'));
   process.env.BLACKSMITH_HOME = dir;
   process.env.BLACKSMITH_KEYSTORE = join(dir, 'k.json');
@@ -372,7 +374,24 @@ test('prepare → owner sign → dry_run submit on recorded RPC', async () => {
   assert.doesNotMatch(signedTxt, /ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80/i);
   const signedOp = JSON.parse(signedTxt.slice(signedTxt.indexOf('{'), signedTxt.lastIndexOf('}') + 1));
   assert.match(signedTxt, new RegExp(hashUserOp(signedOp, 1)));
+  const before = hits.length;
   const dry = await callTool('submit_userop', { chain: 1, eoa: EOA, userOp: signedOp });
-  assert.match(dry, /Dry-run submit/);
+  assert.match(dry, /Nonce, prefund, and Kernel execution checked/);
+  const calls = hits.slice(before);
+  assert.ok(calls.some(([, method, params]) => method === 'eth_call' && params[0].data === userOp.callData));
+  assert.ok(calls.every(([, method, params]) =>
+    !method.startsWith('eth_send') && method !== 'eth_estimateGas' &&
+    !(method === 'eth_call' && params[0].data.startsWith('0x1fad948c'))));
+  const beforeLive = hits.length;
+  const sent = await callTool('submit_userop', {
+    chain: 1, eoa: EOA, userOp: signedOp, rpc: 'https://custom.invalid', live: true,
+  });
+  assert.match(sent, /Live EntryPoint.handleOps submitted/);
+  const liveCalls = hits.slice(beforeLive);
+  assert.equal(liveCalls.at(-1)[1], 'eth_sendRawTransaction');
+  assert.ok(liveCalls.at(-1)[2][0].includes(userOp.callData.slice(2)));
+  assert.ok(liveCalls.slice(0, -1).every(([, method, params]) =>
+    !method.startsWith('eth_send') && method !== 'eth_estimateGas' &&
+    !(method === 'eth_call' && params[0].data.startsWith('0x1fad948c'))));
   keystoreLock();
 });

@@ -1,3 +1,4 @@
+import { isAddress } from './kernel.mjs';
 import { jrpc } from './rpc.mjs';
 import { tokenDecimals, word } from './util.mjs';
 
@@ -71,9 +72,10 @@ export function rowsFromPortfolio(tokens, net) {
   const rows = [];
   for (const t of tokens || []) {
     if (net && t.network && t.network !== net) continue;
+    if (t.tokenAddress != null && !isAddress(t.tokenAddress)) continue;
     const px = usdPx(t.tokenPrices);
     const bal = word(t.tokenBalance);
-    if (!t.tokenAddress) {
+    if (t.tokenAddress == null) {
       native.px = px;
       native.wei = bal;
       native.usd = usdHold(bal, 18, px);
@@ -84,9 +86,9 @@ export function rowsFromPortfolio(tokens, net) {
     const d = Number(m.decimals);
     const dec = d >= 0 && d <= 36 ? d : 18;
     rows.push({
-      address: String(t.tokenAddress).toLowerCase(),
+      address: t.tokenAddress.toLowerCase(),
       name: (m.name || '').slice(0, 48),
-      symbol: (m.symbol || String(t.tokenAddress).slice(0, 6)).slice(0, 12),
+      symbol: (m.symbol || t.tokenAddress.slice(0, 6)).slice(0, 12),
       decimals: dec,
       bal,
       px,

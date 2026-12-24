@@ -337,7 +337,7 @@ test('passphrase file unlocks owner and session without the env var or a tty', a
   delete process.env.BLACKSMITH_KEYSTORE_PASS_FILE;
 });
 
-test('lifetime spend stops a second prefund and a stacked increaseAllowance', () => {
+test('lifetime spend caps prefunds and refuses increaseAllowance', () => {
   const dir = home();
   const pol = {
     missing: false,
@@ -368,14 +368,8 @@ test('lifetime spend stops a second prefund and a stacked increaseAllowance', ()
   assert.equal(JSON.parse(readFileSync(join(dir, 'spend.json'), 'utf8')).native, '1000', 'a retried commit counts once');
   writeFileSync(join(dir, 'spend.json'), JSON.stringify({ native: '2000', ops: { [h1]: true } }));
   assert.match(reserveSpend(op, h2, pol, true), /lifetime native/, 'a spend another process wrote to spend.json counts here');
-  const inc = (n) =>
-    '0x39509351' + DEST.slice(2).toLowerCase().padStart(64, '0') + BigInt(n).toString(16).padStart(64, '0');
-  const allowOp = { sender: AA, callData: encodeExecute(USDC, 0n, inc(60)) };
-  assert.match(reserveSpend(allowOp, '0x' + '44'.repeat(32), pol), /lifetime native/,
-    'the outstanding h2 hold still counts on top of the external spend');
-  home(); // Isolate the allowance check from the exhausted native budget.
-  assert.equal(reserveSpend(allowOp, '0x' + '44'.repeat(32), pol), '');
-  assert.match(reserveSpend({ sender: AA, callData: encodeExecute(USDC, 0n, inc(50)) }, '0x' + '55'.repeat(32), pol), /allowance/);
+  const increase = '0x39509351' + DEST.slice(2).toLowerCase().padStart(64, '0') + '3c'.padStart(64, '0');
+  assert.match(policyCheck({ sender: AA, callData: encodeExecute(USDC, 0n, increase) }, pol), /absolute amount/);
 });
 
 test('keystore rejects passphrase tool args', async () => {

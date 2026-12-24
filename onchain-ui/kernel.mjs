@@ -146,7 +146,7 @@ export function kernelEnableModes(impl) {
 }
 
 export function topicAddress(addr) {
-  return '0x' + strip(addr).padStart(64, '0');
+  return '0x' + addrWord(addr);
 }
 
 export function logTopicAddr(topic) {
@@ -175,19 +175,20 @@ export function parseReceivedData(data) {
   return w ? { from: w.to, amount: w.amount } : null;
 }
 
-function pad32(hex) {
-  return strip(hex).padStart(64, '0');
+function addressBytes(address) {
+  if (!isAddress(address)) throw new Error('Expected a 20-byte Ethereum address.');
+  return strip(address);
 }
 
-function addrWord(a) {
-  return pad32(strip(a));
+function addrWord(address) {
+  return addressBytes(address).padStart(64, '0');
 }
 
 export const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 export const ETH_PLACEHOLDER = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 
 export function isAddress(value) {
-  return typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value.trim());
+  return typeof value === 'string' && value.length === 42 && /^0x[0-9a-fA-F]{40}$/.test(value);
 }
 
 export function hasCode(hex) {
@@ -345,7 +346,7 @@ export function encodeGetNonce(sender) {
 
 /** initialize(validator, owner as 20-byte bytes) */
 function encodeInitialize(owner) {
-  const ownerBytes = strip(owner);
+  const ownerBytes = addressBytes(owner);
   return '0x' + INIT_SEL + addrWord(ECDSA_VALIDATOR) + u256(64) + encodeBytes(ownerBytes);
 }
 
@@ -384,7 +385,7 @@ export function packSudoSignature(ecdsa65) {
 }
 
 export function packPluginSignature(validator, body) {
-  return '0x' + SIG_MODE_PLUGIN + strip(validator).padStart(40, '0') + strip(body);
+  return '0x' + SIG_MODE_PLUGIN + addressBytes(validator) + strip(body);
 }
 
 /** SessionKeyValidator enable() payload: key ‖ merkleRoot ‖ validAfter ‖ validUntil ‖ paymaster ‖ nonce. merkleRoot 0 = session-key ECDSA only (validator-level; MCP policy still applies). */
@@ -400,24 +401,24 @@ export function encodeSessionEnableData({
   const vu = BigInt(validUntil).toString(16).padStart(12, '0');
   return (
     '0x' +
-    strip(sessionKey).padStart(40, '0') +
+    addressBytes(sessionKey) +
     strip(merkleRoot).padStart(64, '0') +
     va +
     vu +
-    strip(paymaster).padStart(40, '0') +
+    addressBytes(paymaster) +
     BigInt(nonce).toString(16).padStart(64, '0')
   );
 }
 
 export function encodeSessionDisableKey(sessionKey) {
-  return '0x' + strip(sessionKey).padStart(40, '0');
+  return '0x' + addressBytes(sessionKey);
 }
 
 /** SessionKeyValidator.validateUserOp inner signature: session key address ‖ 65-byte ECDSA (personal_sign of userOpHash). */
 export function packSessionKeyBody(sessionKey, ecdsa65) {
   const s = strip(ecdsa65);
   if (s.length !== 130) throw new Error('ECDSA signature must be 65 bytes');
-  return '0x' + strip(sessionKey).padStart(40, '0') + s;
+  return '0x' + addressBytes(sessionKey) + s;
 }
 
 /** Mode 0x00000001. Kernel strips the mode and the session validator reads sessionKey ‖ 65-byte ECDSA. */
@@ -431,7 +432,7 @@ export function sessionValidatorData(validAfter, validUntil, validator = SESSION
     '0x' +
     BigInt(validAfter).toString(16).padStart(12, '0') +
     BigInt(validUntil).toString(16).padStart(12, '0') +
-    strip(validator).padStart(40, '0')
+    addressBytes(validator)
   );
 }
 
@@ -456,8 +457,8 @@ export function packEnableSignature({
     SIG_MODE_ENABLE +
     BigInt(validAfter).toString(16).padStart(12, '0') +
     BigInt(validUntil).toString(16).padStart(12, '0') +
-    strip(validator).padStart(40, '0') +
-    strip(executor).padStart(40, '0') +
+    addressBytes(validator) +
+    addressBytes(executor) +
     u256(ed.length / 2) +
     ed +
     u256(es.length / 2) +
@@ -506,7 +507,7 @@ export function hashUserOp(op, chainId, entryPoint = ENTRY_POINT) {
   const initRaw = strip(op.initCode || '');
   const pmRaw = strip(op.paymasterAndData || '');
   const packed =
-    strip(op.sender).padStart(64, '0') +
+    addrWord(op.sender) +
     u256(op.nonce) +
     strip(keccak256(initRaw ? '0x' + initRaw : '0x')) +
     strip(keccak256('0x' + strip(op.callData || ''))) +
@@ -517,7 +518,7 @@ export function hashUserOp(op, chainId, entryPoint = ENTRY_POINT) {
     u256(op.maxPriorityFeePerGas) +
     strip(keccak256(pmRaw ? '0x' + pmRaw : '0x'));
   const inner = keccak256('0x' + packed);
-  return keccak256('0x' + strip(inner) + strip(entryPoint).padStart(64, '0') + u256(chainId));
+  return keccak256('0x' + strip(inner) + addrWord(entryPoint) + u256(chainId));
 }
 
 export function encodeGetUserOpHash(op) {
