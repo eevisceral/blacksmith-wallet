@@ -1,12 +1,12 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { generateSafetyAttestation, verifySafetyAttestation } from './attestation.mjs';
 import {
   ENTRY_POINT,
   KERNEL_FACTORY,
   ACCOUNT_FACTORY,
   KERNEL_IMPL,
-  CHAINS,
   ZERO_ADDR,
   EXECUTE_SEL,
   EXECUTE_BATCH_SEL,
@@ -62,17 +62,58 @@ import {
 } from '../onchain-ui/rpc.mjs';
 import { destError, is7702 } from '../onchain-ui/dest.mjs';
 import { eq, hex, word, fmtAmt, short } from '../onchain-ui/util.mjs';
-import { alchKey, alchRpc, alchPortfolio, alchTransfers, fmtUsd } from '../onchain-ui/alchemy.mjs';
+import { alchKey, alchPortfolio, alchTransfers, fmtUsd } from '../onchain-ui/alchemy.mjs';
+import { CHAINS, alchRpc, gatewayUrl, normChain } from '../onchain-ui/chains.mjs';
 import { decodeCallData as decodeCallDataInner } from './tools-decode.mjs';
-import { keystoreStatus, keystoreUnlock, keystoreLock } from './keystore.mjs';
-import { sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession } from './session.mjs';
-import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall } from './aa-sign.mjs';
-import { loadPolicy } from './policy.mjs';
+import { executeFreezeAll } from './freeze-all.mjs';
+import {
+  exportOtlpJson,
+  getMetricsSnapshot,
+  readTelemetry,
+  startSpan,
+} from './telemetry.mjs';
+import {
+  keystoreStatus,
+  keystoreUnlock,
+  keystoreLock,
+  keystorePath,
+  requireUnlockedOwner,
+  unlockedOwner,
+  withPasswordFile,
+  relayerStatus,
+  relayerUnlock,
+  relayerLock,
+} from './keystore.mjs';
+import { sessionEnableTouches, sessionStatus, sessionCreate, sessionUnlock, sessionLock, sessionRevokeLocal, unlockedSession, withUnlockedSession, reconcileSessions } from './session.mjs';
+import { signUserOp, submitUserOp, opJson as signedOpJson, attachEnableSignature, encodeSessionDisableCall, purgeSignedForSession } from './aa-sign.mjs';
+import { loadPolicy, policyStatus } from './policy.mjs';
+import { parsePaymasterAndData, requiredPrefundV06, validatePaymasterPolicy } from './paymaster.mjs';
+import { getRevocationEpoch, listTombstones } from './tombstone.mjs';
+import {
+  listDelegations,
+  mintDelegationToken,
+  revokeDelegation,
+  saveDelegation,
+  verifyDelegationChain,
+} from './delegation.mjs';
+import { shouldUseSignerd, signerdCall } from './daemon/client.mjs';
+import { enforceProfile, resolveProfile, toolsForProfile } from './profiles.mjs';
+import { formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
+import { bindIntent, sanitizeRevertReason, sanitizeSymbol } from './taint.mjs';
+import { buildWysiwysSummary } from './wysiwys.mjs';
+import { abortPlan, createPlan, getPlan, listPlans, runPlan } from './plan-dag.mjs';
+import {
+  ACCOUNT_VERSIONS,
+  detectAdapterFromCallData,
+  detectAdapterFromUserOp,
+  getAdapter,
+} from './adapters/index.mjs';
 import { readAccount, newAccountsWait } from '../onchain-ui/account.mjs';
 import { feesFromBlock, opGas } from '../onchain-ui/gas.mjs';
-import { VERSION_HOST, gatewayUrl } from '../onchain-ui/host-pin.mjs';
+import { VERSION_HOST } from '../onchain-ui/host-pin.mjs';
+import { PQ_TOOLS, createPqHandlers } from './pq-tools.mjs';
 
-export { gatewayUrl, VERSION_HOST };
+export { gatewayUrl, VERSION_HOST, normChain };
 export const WALLET_URL = gatewayUrl(1);
 /** This Kernel's ECDSA validator reverts a bad signature as AA23, not AA24. simulateText treats both as reaching the signature check. */
 const DUMMY65 = PLACEHOLDER_ECDSA;
@@ -82,15 +123,6 @@ const stripHex = (h) =>
   String(h || '')
     .replace(/^0x/i, '')
     .toLowerCase();
-
-export function normChain(v) {
-  const s = String(v ?? '')
-    .trim()
-    .toLowerCase();
-  if (s === '1' || s === 'ethereum' || s === 'eth' || s === 'mainnet') return 1;
-  if (s === '8453' || s === 'base') return 8453;
-  throw new Error('chain must be 1 (Ethereum) or 8453 (Base).');
-}
 
 function needAddress(v, label) {
   const a = String(v || '').trim();
@@ -184,7 +216,7 @@ async function tokenMeta(addr) {
     call(addr, '0x313ce567').then(word).catch(() => 18n),
   ]);
   const d = Number(decRaw);
-  return { symbol: (sym || '').slice(0, 24) || short(addr), decimals: d >= 0 && d <= 36 ? d : 18 };
+  return { symbol: sanitizeSymbol(sym, short(addr)), decimals: d >= 0 && d <= 36 ? d : 18 };
 }
 
 async function createText(r, eoa, chain) {
@@ -217,6 +249,22 @@ async function createText(r, eoa, chain) {
 }
 
 async function resolveAccount(a) {
+  const adapter = getAdapter(a.account_version);
+  if (adapter.id === 'erc7579-v07') {
+    const target = a.account ? needAddress(a.account, 'account') : needAddress(a.eoa, 'owner EOA (or pass account)');
+    const chain = normChain(a.chain);
+    return withChain(chain, a, async () => {
+      const r = await adapter.resolveAccount(target, { account: target });
+      const name = CHAINS[chain].name;
+      return [
+        `ERC-7579 / Kernel v3 account on ${name} (chain ${chain}), EntryPoint v0.7 (${adapter.entryPoint}):`,
+        '',
+        `**${r.account}** — ${r.deployed ? 'live' : 'not deployed yet'}.`,
+        `- deployed: ${r.deployed ? 'yes' : 'no'} · nonce ${r.nonce} (EntryPoint v0.7 key 0) · ETH ${fmtAmt(r.eth, 18, 'ETH', Infinity)} · EntryPoint v0.7 deposit ${fmtAmt(r.deposit, 18, 'ETH', Infinity)}`,
+        `- adapter: ${adapter.id} (single + batch execute, ERC-7579 modules: Validator / Executor / Fallback / Hook)`,
+      ].join('\n');
+    });
+  }
   const eoa = needAddress(a.eoa, 'owner EOA');
   const chain = normChain(a.chain);
   return withChain(chain, a, async () => {
@@ -328,7 +376,8 @@ async function listTokens(a) {
         if (!show.length && !extra.length) lines.push('No tokens in this Kernel yet.');
         for (const r of show) {
           const val = r.usd != null ? ` · ${fmtUsd(r.usd)}` : ' · unpriced';
-          lines.push(`- ${fmtAmt(r.bal, r.decimals, r.symbol, Infinity)}${val} — ${r.address}`);
+          const sym = sanitizeSymbol(r.symbol, short(r.address));
+          lines.push(`- ${fmtAmt(r.bal, r.decimals, sym, Infinity)}${val} — ${r.address}`);
         }
         for (const r of extra) {
           if (r.err) lines.push(`- ${r.address}: unreadable`);
@@ -484,7 +533,13 @@ async function getActivity(a) {
         const rows = [...by.values()].sort((x, y) => y.block - x.block).slice(0, limit);
         const lines = [`Activity for ${aa} on ${CHAINS[chain].name}${note} — Alchemy Transfers, transfer legs only, not UserOp success, newest first, ${rows.length} row${rows.length === 1 ? '' : 's'}`];
         for (const r of rows) {
-          const amts = r.legs.map((x) => `${x.d === 1 ? '+' : '−'}${fmtAmt(BigInt(x.amt), x.dec, x.sym || (x.k === 'eth' ? 'ETH' : short(x.k)))}`).join(' · ');
+          const amts = r.legs
+            .map((x) => {
+              const fallback = x.k === 'eth' ? 'ETH' : short(x.k);
+              const sym = sanitizeSymbol(x.sym, fallback);
+              return `${x.d === 1 ? '+' : '−'}${fmtAmt(BigInt(x.amt), x.dec, sym)}`;
+            })
+            .join(' · ');
           lines.push(`- block ${r.block} · ${rowTitle(r.legs, r.ok)}${amts ? ` (${amts})` : ''} · ${r.hash}`);
         }
         if (!rows.length) lines.push('No transfers.');
@@ -636,7 +691,7 @@ export function planCalls(assets, ctx) {
       return { err: `deposit: ${x.amount} exceeds deposit − prefund — max is ${fmtAmt(cap, 18, 'ETH', Infinity)}.` };
     }
     epOut += amount;
-    calls.push({ to: ENTRY_POINT, value: 0n, data: encodeWithdrawTo(to, amount) });
+    calls.push({ to: ctx.entryPoint ?? ENTRY_POINT, value: 0n, data: encodeWithdrawTo(to, amount) });
     lines.push(`- ${fmtAmt(amount, 18, 'ETH', Infinity)} → ${to} (EntryPoint deposit withdrawTo)`);
   }
   return { calls, lines, ethOut, epOut };
@@ -651,13 +706,14 @@ const PREFUND_COPY = {
 async function simulateText(op, eoa) {
   const revert = await executionRevert(op.sender, op.callData);
   if (revert != null) {
-    return `The Kernel call reverts${revert ? ` (${revert})` : ''}. handleOps would still include this UserOp and charge gas. Fix the call before signing.`;
+    const safeRevert = sanitizeRevertReason(revert);
+    return `The Kernel call reverts${safeRevert ? ` (${safeRevert})` : ''}. handleOps would still include this UserOp and charge gas. Fix the call before signing.`;
   }
   try {
     await jrpc(getRpcUrl(), 'eth_call', [{ from: eoa, to: ENTRY_POINT, data: encodeHandleOps(op, eoa) }, 'latest']);
     return 'eth_call handleOps passed even with the placeholder signature — unexpected; check the validator before signing.';
   } catch (e) {
-    const m = (e && e.message) || 'simulation failed';
+    const m = sanitizeRevertReason((e && e.message) || 'simulation failed');
     if (/AA25/i.test(m)) return 'AA25 — stale nonce. Re-read getNonce and rebuild the draft.';
     if (classifyHandleOpsRevert(m) === 'prefund') {
       return 'AA21 — the Kernel cannot cover the prefund. Add ETH to the Kernel or to its EntryPoint deposit, or send less.';
@@ -692,6 +748,118 @@ function opJson(op) {
   );
 }
 
+function packedOpJson(op) {
+  return JSON.stringify(
+    {
+      sender: op.sender,
+      nonce: hex(op.nonce),
+      initCode: op.initCode,
+      callData: op.callData,
+      accountGasLimits: op.accountGasLimits,
+      preVerificationGas: hex(op.preVerificationGas),
+      gasFees: op.gasFees,
+      paymasterAndData: op.paymasterAndData,
+      signature: op.signature,
+    },
+    null,
+    2,
+  );
+}
+
+async function prepareUserOpV07(a, chain, adapter, assets, rawCalls) {
+  const eoa = needAddress(a.eoa, 'owner EOA');
+  const aa = needAddress(a.account || a.eoa, 'account');
+  return withChain(chain, a, async () => {
+    const name = CHAINS[chain].name;
+    const nLegs = assets.length + rawCalls.length;
+    const hasAssets = assets.length > 0;
+    const to = hasAssets ? (a.to ? needAddress(a.to, 'destination') : eoa) : null;
+    if (hasAssets) {
+      const dErr = destError({ dest: to, aa });
+      if (dErr) throw new Error(dErr);
+    }
+    const [nonceHex, block, ethHex, depHex] = await Promise.all([
+      call(adapter.entryPoint, adapter.encodeGetNonce(aa)),
+      jrpc(getRpcUrl(), 'eth_getBlockByNumber', ['latest', false]),
+      jrpc(getRpcUrl(), 'eth_getBalance', [aa, 'latest']),
+      call(adapter.entryPoint, adapter.encodeBalanceOf(aa)),
+    ]);
+    const fees = feesFromBlock(block);
+    const gas = opGas(nLegs);
+    const prefund = requiredPrefund(gas.callGasLimit, gas.verificationGasLimit, gas.preVerificationGas, fees.maxFeePerGas);
+    const paymasterAndData = a.paymasterAndData != null ? needHex(a.paymasterAndData, 'paymasterAndData') : '0x';
+    const pmParsed = parsePaymasterAndData(paymasterAndData);
+    if (pmParsed.error) throw new Error(pmParsed.error);
+    if (pmParsed.hasPaymaster) {
+      const pol = loadPolicy();
+      const pmCheck = validatePaymasterPolicy({ ...gas, ...fees, paymasterAndData }, pol, { prefund });
+      if (!pmCheck.ok) throw new Error(pmCheck.error);
+    }
+    const effectivePrefund = pmParsed.hasPaymaster ? 0n : prefund;
+    const eth = word(ethHex);
+    const dep = word(depHex);
+    const tokens = new Map();
+    await Promise.all(
+      assets
+        .filter((x) => x.kind === 'token')
+        .map(async (x) => {
+          const key = x.token.toLowerCase();
+          if (tokens.has(key)) return;
+          const [m, balHex] = await Promise.all([tokenMeta(x.token), call(x.token, encodeBalanceOf(aa))]);
+          tokens.set(key, { ...m, bal: word(balHex) });
+        }),
+    );
+    const plan = assets.length ? planCalls(assets, { entryPoint: adapter.entryPoint, to, eth, dep, prefund: effectivePrefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
+    if (plan.err) return `Cannot prepare this UserOp: ${plan.err}`;
+    const calls = [...plan.calls, ...rawCalls];
+    const ethOut = plan.ethOut + rawCalls.reduce((s, c) => s + c.value, 0n);
+    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, effectivePrefund);
+    if (miss) return `Cannot prepare this UserOp: ${PREFUND_COPY[miss]}`;
+    const callData =
+      calls.length === 1
+        ? adapter.encodeExecute(calls[0].to, calls[0].value, calls[0].data)
+        : adapter.encodeExecuteBatch(calls);
+    const packed = adapter.packUserOp({
+      sender: aa,
+      nonce: word(nonceHex),
+      initCode: '0x',
+      callData,
+      ...gas,
+      ...fees,
+      paymasterAndData,
+      signature: DUMMY65,
+    });
+    const userOpHash = adapter.hashUserOp(packed, chain);
+    let boundIntentRec = null;
+    if (a.intent != null) {
+      boundIntentRec = bindIntent(userOpHash, a.intent);
+    }
+    const lines = [
+      `Dry-run PackedUserOperation v0.7 draft — ${aa} on ${name} (ERC-7579 / EntryPoint v0.7).`,
+      '',
+    ];
+    if (hasAssets) lines.push(`To: ${to}`, ...plan.lines);
+    if (rawCalls.length) {
+      lines.push(...rawCalls.map((c) => `- ${callLine(c, null)}`));
+    }
+    lines.push(
+      '',
+      `callData (ERC-7579 execute, ${calls.length === 1 ? 'single' : 'batch'}):`,
+      callData,
+      '',
+      'PackedUserOperation v0.7 draft:',
+      packedOpJson(packed),
+      '',
+      `userOpHash: ${userOpHash} — packed locally (EntryPoint v0.7 ${adapter.entryPoint}).`,
+      '',
+      `Prefund ${prefund} wei (${fmtAmt(prefund, 18, 'ETH')}) = (callGas ${gas.callGasLimit} + verification ${gas.verificationGasLimit} + preVerification ${gas.preVerificationGas}) × maxFee ${fmtAmt(fees.maxFeePerGas, 9, 'gwei')}.`,
+    );
+    if (boundIntentRec) lines.push('', `Intent bound: ${boundIntentRec.intentHash}`);
+    lines.push('', `handleOps (v0.7) to ${adapter.entryPoint}:`, adapter.encodeHandleOps(packed, eoa));
+    return lines.join('\n');
+  });
+}
+
 async function prepareUserOp(a) {
   const eoa = needAddress(a.eoa, 'owner EOA');
   const chain = normChain(a.chain);
@@ -702,6 +870,10 @@ async function prepareUserOp(a) {
   }
   const assets = hasAssets ? normAssets(a.assets) : [];
   const rawCalls = hasCalls ? normCalls(a.calls) : [];
+  const adapter = getAdapter(a.account_version);
+  if (adapter.id === 'erc7579-v07') {
+    return prepareUserOpV07(a, chain, adapter, assets, rawCalls);
+  }
   return withChain(chain, a, async () => {
     const r = await resolveOnChain(eoa);
     const name = CHAINS[chain].name;
@@ -730,7 +902,16 @@ async function prepareUserOp(a) {
     }
     const fees = feesFromBlock(block);
     const gas = opGas(nLegs);
-    const prefund = requiredPrefund(gas.callGasLimit, gas.verificationGasLimit, gas.preVerificationGas, fees.maxFeePerGas);
+    const paymasterAndData = a.paymasterAndData != null ? needHex(a.paymasterAndData, 'paymasterAndData') : '0x';
+    const prefund = requiredPrefundV06({ ...gas, ...fees, paymasterAndData });
+    const pmParsed = parsePaymasterAndData(paymasterAndData);
+    if (pmParsed.error) throw new Error(pmParsed.error);
+    if (pmParsed.hasPaymaster) {
+      const pol = loadPolicy();
+      const pmCheck = validatePaymasterPolicy({ ...gas, ...fees, paymasterAndData }, pol, { prefund });
+      if (!pmCheck.ok) throw new Error(pmCheck.error);
+    }
+    const effectivePrefund = pmParsed.hasPaymaster ? 0n : prefund;
     const eth = word(ethHex);
     const dep = word(depHex);
     const tokens = new Map();
@@ -744,11 +925,11 @@ async function prepareUserOp(a) {
           tokens.set(key, { ...m, bal: word(balHex) });
         }),
     );
-    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
+    const plan = assets.length ? planCalls(assets, { to, eth, dep, prefund: effectivePrefund, tokens, chain }) : { calls: [], lines: [], ethOut: 0n, epOut: 0n };
     if (plan.err) return `Cannot prepare this UserOp: ${plan.err}`;
     const calls = [...plan.calls, ...rawCalls];
     const ethOut = plan.ethOut + rawCalls.reduce((s, c) => s + c.value, 0n);
-    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, prefund);
+    const miss = missingPrefund(eth, dep, ethOut, plan.epOut, effectivePrefund);
     if (miss) return `Cannot prepare this UserOp: ${PREFUND_COPY[miss]}`;
     const callData =
       calls.length === 1 ? encodeExecute(calls[0].to, calls[0].value, calls[0].data) : encodeExecuteBatch(calls);
@@ -759,11 +940,20 @@ async function prepareUserOp(a) {
       callData,
       ...gas,
       ...fees,
-      paymasterAndData: '0x',
+      paymasterAndData,
       signature: packSudoSignature(DUMMY65),
     };
     const userOpHash = hashUserOp(op, chain);
+    let boundIntentRec = null;
+    if (a.intent != null) {
+      boundIntentRec = bindIntent(userOpHash, a.intent);
+    }
     const sim = a.simulate === false ? '' : await simulateText(op, eoa);
+    let diffSummary = '';
+    if (a.simulate !== false && boundIntentRec) {
+      const diffSim = await simulateStateDiff(op, { intent: boundIntentRec.intent, requireSimulation: false });
+      if (diffSim.supported) diffSummary = formatStateDiffSummary(diffSim);
+    }
     const lines = [
       `Dry-run UserOp draft — ${aa} on ${name} (Kernel ${kernelEip712Version(r.impl) || 'unknown'}). Unsigned until sign_userop.`,
       '',
@@ -791,9 +981,12 @@ async function prepareUserOp(a) {
       '',
       `userOpHash: ${userOpHash} — packed locally (EntryPoint v0.6). A node cannot substitute this hash. sign_userop packs the signature (session plugin or 0x00000000 ‖ 65-byte owner ECDSA). The hash does not cover the signature field.`,
       '',
+      pmParsed.hasPaymaster ? `Paymaster prefund ${prefund} wei includes three verification gas allowances.` :
       `Prefund ${prefund} wei (${fmtAmt(prefund, 18, 'ETH')}) = (callGas ${gas.callGasLimit} + verification ${gas.verificationGasLimit} + preVerification ${gas.preVerificationGas}) × maxFee ${fmtAmt(fees.maxFeePerGas, 9, 'gwei')}. EntryPoint takes it from the deposit first, then Kernel ETH. The EOA pays the outer handleOps tx gas itself.`,
     );
+    if (boundIntentRec) lines.push('', `Intent bound: ${boundIntentRec.intentHash}`);
     if (sim) lines.push('', `Simulation: ${sim}`);
+    if (diffSummary) lines.push('', diffSummary);
     lines.push(
       '',
       `Next: sign_userop on this UserOp, then submit_userop (dry_run default). Live handleOps needs live: true plus policy. Human path: ${gatewayUrl(chain)}. handleOps to ${ENTRY_POINT}:`,
@@ -876,18 +1069,79 @@ async function explainUserOp(a) {
   const hasOp = a.userOp != null && a.userOp !== '';
   const hasCd = typeof a.callData === 'string' && a.callData.trim();
   if (!hasOp && !hasCd) throw new Error('Pass a userOp (object or JSON string) or callData (hex).');
+  let rawOpObj = null;
+  if (hasOp) {
+    if (typeof a.userOp === 'string') {
+      try {
+        rawOpObj = JSON.parse(a.userOp);
+      } catch {
+        throw new Error('userOp string must be JSON.');
+      }
+    } else {
+      rawOpObj = a.userOp;
+    }
+  }
+  const adapter = a.account_version
+    ? getAdapter(a.account_version)
+    : rawOpObj
+      ? detectAdapterFromUserOp(rawOpObj)
+      : detectAdapterFromCallData(a.callData);
+
+  if (adapter.id === 'erc7579-v07') {
+    const unpacked = rawOpObj ? adapter.unpackUserOp(rawOpObj) : null;
+    const callData = unpacked ? unpacked.callData : needHex(a.callData, 'callData');
+    const decoded = adapter.decodeCallData(callData);
+    const lines = [];
+    if (unpacked) {
+      const pre = requiredPrefund(
+        unpacked.callGasLimit,
+        unpacked.verificationGasLimit,
+        unpacked.preVerificationGas,
+        unpacked.maxFeePerGas,
+      );
+      lines.push(
+        `PackedUserOperation v0.7, read against ERC-7579 / EntryPoint v0.7 (${adapter.entryPoint}):`,
+        `- sender ${unpacked.sender} · nonce ${unpacked.nonce}`,
+        `- initCode ${stripHex(unpacked.initCode) ? 'SET' : 'empty'} · paymasterAndData ${stripHex(unpacked.paymasterAndData) ? 'SET' : 'empty (no paymaster)'}`,
+        `- gas: call ${unpacked.callGasLimit} · verification ${unpacked.verificationGasLimit} · preVerification ${unpacked.preVerificationGas}`,
+        `- fees: maxFee ${fmtAmt(unpacked.maxFeePerGas, 9, 'gwei', Infinity)} · maxPriority ${fmtAmt(unpacked.maxPriorityFeePerGas, 9, 'gwei', Infinity)}`,
+        `- prefund ${pre} wei (${fmtAmt(pre, 18, 'ETH')})`,
+        '',
+      );
+    }
+    if (decoded.kind === 'installModule' || decoded.kind === 'uninstallModule') {
+      lines.push(
+        `callData: ERC-7579 ${decoded.kind} (moduleTypeId ${decoded.moduleTypeId}, module ${decoded.module}, data ${decoded.data})`,
+      );
+    } else if (decoded.kind === 'other') {
+      lines.push(`callData selector ${decoded.selector} is not ERC-7579 execute / installModule / uninstallModule.`);
+    } else {
+      lines.push(
+        `callData: ERC-7579 ${decoded.kind} (${decoded.callType}, execType ${decoded.execType}), ${decoded.calls.length} call${decoded.calls.length === 1 ? '' : 's'}:`,
+      );
+      decoded.calls.forEach((c, i) => lines.push(`${i + 1}. ${callLine(c, null)}`));
+    }
+    return lines.join('\n');
+  }
+
   const op = hasOp ? normOp(a.userOp) : null;
   const callData = op ? op.callData : needHex(a.callData, 'callData');
   const decoded = decodeCallData(callData);
   const lines = [];
   if (op) {
-    const pre = requiredPrefund(op.callGasLimit, op.verificationGasLimit, op.preVerificationGas, op.maxFeePerGas);
+    const pre = requiredPrefundV06(op);
     const sig = stripHex(op.signature);
     const mode = sig.slice(0, 8);
+    const pmInfo = parsePaymasterAndData(op.paymasterAndData);
+    const pmDesc = pmInfo.hasPaymaster
+      ? `SET (paymaster ${pmInfo.paymaster}, ${pmInfo.dataBytes} data bytes — requires policy paymaster_policy)`
+      : stripHex(op.paymasterAndData)
+        ? `SET (malformed: ${pmInfo.error})`
+        : 'empty (no paymaster)';
     lines.push(
       'UserOperation v0.6, read against Kernel 0.2.x / EntryPoint v0.6:',
       `- sender ${op.sender} · nonce ${op.nonce}`,
-      `- initCode ${stripHex(op.initCode) ? 'SET — this wallet sends empty initCode; a set initCode is a different path' : 'empty'} · paymasterAndData ${stripHex(op.paymasterAndData) ? 'SET — no paymaster on this path' : 'empty (no paymaster)'}`,
+      `- initCode ${stripHex(op.initCode) ? 'SET — this wallet sends empty initCode; a set initCode is a different path' : 'empty'} · paymasterAndData ${pmDesc}`,
       `- gas: call ${op.callGasLimit} · verification ${op.verificationGasLimit} · preVerification ${op.preVerificationGas}`,
       `- fees: maxFee ${fmtAmt(op.maxFeePerGas, 9, 'gwei', Infinity)} · maxPriority ${fmtAmt(op.maxPriorityFeePerGas, 9, 'gwei', Infinity)}`,
       `- prefund ${pre} wei (${fmtAmt(pre, 18, 'ETH')}) — EntryPoint takes it from the deposit first, then Kernel ETH`,
@@ -926,6 +1180,13 @@ async function explainUserOp(a) {
     }
     decoded.calls.forEach((c, i) => lines.push(`${i + 1}. ${callLine(c, meta)}`));
   }
+  if (op) {
+    const w = buildWysiwysSummary({
+      userOp: op,
+      chainId: a.chain != null ? normChain(a.chain) : null,
+    });
+    lines.push('', `WYSIWYS summaryHash: ${w.summaryHash}`, ...w.summaryLines);
+  }
   lines.push(
     '',
     'Revert hints: AA21 — prefund shortfall (add ETH to the Kernel or to its EntryPoint deposit, or send less). AA23 — validation reverted; not a signature miss. AA24 — signature error; this wallet retries eth_sign after personal_sign. The userOpHash does not cover the signature field.',
@@ -957,23 +1218,54 @@ function rejectSecrets(a) {
   }
 }
 
+function formatKeystoreStatus(s, rel, p, viaDaemon) {
+  const lines = [
+    `Owner keystore ${s.onDisk ? 'on disk' : 'missing'} at ${s.path}${viaDaemon ? ' (via signerd)' : ''}`,
+    s.address ? `- address ${s.address}` : '- none yet — node mcp/keystore-cli.mjs import',
+    s.unlocked ? `- signing allowed until ${new Date(s.until).toISOString()}. The private key is decrypted for each signature and not kept.` : '- locked',
+    `Relayer keystore ${rel.onDisk ? 'on disk' : 'missing'} at ${rel.path}`,
+    rel.address ? `- address ${rel.address}` : '- none yet — node mcp/keystore-cli.mjs relayer-generate',
+    rel.unlocked ? `- outer gas relay allowed until ${new Date(rel.until).toISOString()}.` : '- locked',
+    process.env.BLACKSMITH_KEYSTORE_PASS
+      ? '- BLACKSMITH_KEYSTORE_PASS is ignored. Use BLACKSMITH_KEYSTORE_PASS_FILE mode 0600.'
+      : '- passphrase file, mode 0600',
+    p.error
+      ? `- policy INVALID (${p.error})`
+      : `- policy ${p.missing ? 'not found. Copy mcp/policy.example.json before sign or live submit.' : p.path}${p.signed ? ` (owner-signed by ${p.signer})` : ''}`,
+  ];
+  return lines.join('\n');
+}
+
 async function keystoreTool(a) {
   rejectSecrets(a);
   const action = String((a && a.action) || 'status').toLowerCase();
+  const role = a && a.role ? String(a.role).toLowerCase() : '';
+  if (role && role !== 'owner' && role !== 'relayer') {
+    throw new Error('keystore role must be owner or relayer.');
+  }
+  if (shouldUseSignerd()) {
+    if (action === 'status') {
+      const r = await signerdCall('keystore.status');
+      return formatKeystoreStatus(r.owner, r.relayer, r.policy, true);
+    }
+    if (action === 'unlock') {
+      const r = await signerdCall('keystore.unlock', { role: role || 'owner' });
+      return `Unlocked ${r.role} ${r.address} in signerd with TTL. Passphrase and key material are not returned.`;
+    }
+    if (action === 'lock') {
+      const r = await signerdCall('keystore.lock', { role: role || 'all' });
+      return `Locked ${r.role} in signerd. Memory wiped.`;
+    }
+    throw new Error('keystore action must be status, unlock, or lock.');
+  }
   if (action === 'status') {
-    const s = keystoreStatus();
-    const p = loadPolicy();
-    return [
-      `Owner keystore ${s.onDisk ? 'on disk' : 'missing'} at ${s.path}`,
-      s.address ? `- address ${s.address}` : '- none yet — node mcp/keystore-cli.mjs import',
-      s.unlocked ? `- signing allowed until ${new Date(s.until).toISOString()}. The private key is decrypted for each signature and not kept.` : '- locked',
-      process.env.BLACKSMITH_KEYSTORE_PASS
-        ? '- BLACKSMITH_KEYSTORE_PASS is ignored. Use BLACKSMITH_KEYSTORE_PASS_FILE mode 0600.'
-        : '- passphrase file, mode 0600',
-      `- policy ${p.missing ? 'not found. Copy mcp/policy.example.json before sign or live submit.' : p.path}`,
-    ].join('\n');
+    return formatKeystoreStatus(keystoreStatus(), relayerStatus(), policyStatus(), false);
   }
   if (action === 'unlock') {
+    if (role === 'relayer') {
+      const addr = relayerUnlock();
+      return `Unlocked relayer ${addr} in memory with TTL. Passphrase and key material are not returned.`;
+    }
     const addr = keystoreUnlock();
     try {
       sessionUnlock();
@@ -982,16 +1274,118 @@ async function keystoreTool(a) {
     return `Unlocked owner ${addr} in memory with TTL. Passphrase and key material are not returned.`;
   }
   if (action === 'lock') {
+    if (role === 'relayer') {
+      relayerLock();
+      return 'Relayer keystore locked. Memory wiped.';
+    }
+    if (role === 'owner') {
+      keystoreLock();
+      sessionLock();
+      return 'Owner keystore and session key locked. Memory wiped.';
+    }
     keystoreLock();
+    relayerLock();
     sessionLock();
-    return 'Owner keystore and session key locked. Memory wiped.';
+    return 'Owner keystore, relayer keystore, and session key locked. Memory wiped.';
   }
   throw new Error('keystore action must be status, unlock, or lock.');
+}
+
+function formatReconcileResult(res) {
+  const lines = [
+    `Session reconcile for ${res.account}${res.chainId != null ? ` (chain ${res.chainId})` : ''}:`,
+    `- nonces: lastNonce=${res.lastNonce} · invalidNonce=${res.invalidNonce}`,
+    `- summary: ${res.summary.total} checked · ${res.summary.synced} synced · ${res.summary.drifted} drifted · ${res.summary.orphaned_onchain} orphaned on-chain · ${res.summary.stale} stale`,
+  ];
+  if (!res.entries.length) {
+    lines.push('No local or extra session keys to reconcile.');
+    return lines.join('\n');
+  }
+  lines.push('');
+  for (const e of res.entries) {
+    lines.push(`- ${e.session} [${e.status}]${e.drift ? ' DRIFT' : ''}: ${e.detail}`);
+    if (e.disable_calldata) {
+      lines.push(`  disable callData: ${e.disable_calldata}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 async function sessionTool(a) {
   rejectSecrets(a);
   const action = String((a && a.action) || 'status').toLowerCase();
+  if (shouldUseSignerd()) {
+    if (action === 'status') {
+      const s = await signerdCall('session.status');
+      return `Session keys at ${s.path} (via signerd): ${s.count} stored, ${s.unlocked ? 'one unlocked' : 'locked'}. Addresses only — no private keys.\n${JSON.stringify(s.active, null, 2)}`;
+    }
+    if (action === 'create') {
+      const rec = await signerdCall('session.create', {
+        targets: a.targets,
+        selectors: a.selectors,
+        permissions: a.permissions,
+        from_policy: a.from_policy === true,
+        value_limit: a.value_limit,
+        valid_until: a.valid_until,
+        ttl_seconds: a.ttl_seconds,
+        perpetual: a.perpetual === true,
+        unrestricted: a.unrestricted,
+      });
+      return [
+        `Created session key ${rec.address} (encrypted on disk via signerd, validUntil ${rec.validUntil}). Private key is not returned.`,
+        rec.unrestricted
+          ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
+          : `Enable installs a merkle root of these target and selector permissions${rec.permissionsCount ? ` (${rec.permissionsCount} compiled on-chain rules)` : ''}. Day-to-day sends carry the matching proof.`,
+        ...(rec.warnings && rec.warnings.length ? ['', 'Local-only policy rules (not enforced on-chain):', ...rec.warnings.map((w) => `- ${w}`)] : []),
+        'Enable on-chain with session action enable (owner unlocked). Kernel 0.2.1 signs execute only. 0.2.2 and later sign execute, then executeBatch after the first is in a block. Day-to-day sends use plugin mode 0x00000001.',
+      ].join('\n');
+    }
+    if (action === 'unlock') {
+      const r = await signerdCall('session.unlock', { session: a.session });
+      return `Session ${r.address} unlocked in signerd. Private key is not returned.`;
+    }
+    if (action === 'enable') {
+      const chain = normChain(a.chain);
+      const eoa = needAddress(a.eoa, 'owner EOA');
+      const r = await signerdCall('session.enable', {
+        chain,
+        rpc: a.rpc,
+        alchemy: a.alchemy,
+        eoa,
+        session: a.session,
+      });
+      return r.text;
+    }
+    if (action === 'revoke') {
+      const sk = needAddress(a.session, 'session');
+      await signerdCall('session.revoke', { session: sk });
+      if (a.chain == null) return `Removed and permanently tombstoned local session ${sk} (via signerd). Pass chain and eoa to draft on-chain disable callData.`;
+      const chain = normChain(a.chain);
+      return withChain(chain, a, async () => {
+        const eoa = needAddress(a.eoa, 'owner EOA');
+        const r = await resolveOnChain(eoa);
+        const callData = encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeSessionDisableCall(sk));
+        return `Local session removed and permanently tombstoned. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
+      });
+    }
+    if (action === 'tombstones') {
+      const t = await signerdCall('session.tombstones');
+      return `Revoked-key tombstones (via signerd): ${t.keys.length} key(s), globalEpoch=${t.globalEpoch}, chainValid=${t.ok}.\n${JSON.stringify(t, null, 2)}`;
+    }
+    if (action === 'reconcile') {
+      const chain = normChain(a.chain);
+      const res = await signerdCall('session.reconcile', {
+        chain,
+        rpc: a.rpc,
+        alchemy: a.alchemy,
+        account: a.account,
+        eoa: a.eoa,
+        extra_sessions: a.extra_sessions,
+      });
+      return formatReconcileResult(res);
+    }
+    throw new Error('session action must be status, create, unlock, enable, revoke, reconcile, or tombstones.');
+  }
   if (action === 'status') {
     const s = sessionStatus();
     return `Session keys at ${s.path}: ${s.count} stored, ${s.unlocked ? 'one unlocked' : 'locked'}. Addresses only — no private keys.\n${JSON.stringify(s.active, null, 2)}`;
@@ -1000,15 +1394,20 @@ async function sessionTool(a) {
     const rec = sessionCreate({
       targets: a.targets,
       selectors: a.selectors,
+      permissions: a.permissions,
+      fromPolicy: a.from_policy === true,
       valueLimit: a.value_limit,
       validUntil: a.valid_until,
+      ttlSeconds: a.ttl_seconds,
+      perpetual: a.perpetual === true,
       unrestricted: a.unrestricted,
     });
     return [
-      `Created session key ${rec.address} (encrypted on disk). Private key is not returned.`,
+      `Created session key ${rec.address} (encrypted on disk, validUntil ${rec.validUntil}). Private key is not returned.`,
       rec.unrestricted
         ? 'On-chain this key is owner-equivalent (merkleRoot 0). policy.json still gates every signature. Enable needs one target and one 4-byte selector. That call is what the enable UserOp runs. Later calls are not limited to it.'
-        : 'Enable installs a merkle root of these target and selector permissions. Day-to-day sends carry the matching proof.',
+        : `Enable installs a merkle root of these target and selector permissions${rec.permissionsCount ? ` (${rec.permissionsCount} compiled on-chain rules)` : ''}. Day-to-day sends carry the matching proof.`,
+      ...(rec.warnings && rec.warnings.length ? ['', 'Local-only policy rules (not enforced on-chain):', ...rec.warnings.map((w) => `- ${w}`)] : []),
       'Enable on-chain with session action enable (owner unlocked). Kernel 0.2.1 signs execute only. 0.2.2 and later sign execute, then executeBatch after the first is in a block. Day-to-day sends use plugin mode 0x00000001.',
     ].join('\n');
   }
@@ -1055,13 +1454,7 @@ async function sessionTool(a) {
         'Each enable call is the bare selector, so the target can revert it and the UserOperationEvent can show success false. The session is installed during validation either way.',
         '',
       ];
-      const touches = [];
-      for (const target of session.targets) {
-        for (const sig of session.selectors) {
-          const hex = String(sig).replace(/^0x/i, '').toLowerCase();
-          touches.push({ to: target, data: '0x' + hex });
-        }
-      }
+      const touches = sessionEnableTouches(session);
       if (!touches.length) {
         throw new Error('Enable needs a target and a 4-byte selector. That call is the UserOp the enable runs.');
       }
@@ -1094,26 +1487,95 @@ async function sessionTool(a) {
   if (action === 'revoke') {
     const sk = needAddress(a.session, 'session');
     sessionRevokeLocal(sk);
-    if (a.chain == null) return `Removed local session ${sk}. Pass chain and eoa to draft on-chain disable callData.`;
+    purgeSignedForSession(sk);
+    if (a.chain == null) return `Removed and permanently tombstoned local session ${sk}. Pass chain and eoa to draft on-chain disable callData.`;
     const chain = normChain(a.chain);
     return withChain(chain, a, async () => {
       const eoa = needAddress(a.eoa, 'owner EOA');
       const r = await resolveOnChain(eoa);
       const callData = encodeExecute(SESSION_KEY_VALIDATOR, 0n, encodeSessionDisableCall(sk));
-      return `Local session removed. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
+      return `Local session removed and permanently tombstoned. On-chain disable is a sudo UserOp from ${r.picked.aa}:\n${callData}`;
     });
   }
-  throw new Error('session action must be status, create, unlock, enable, or revoke.');
+  if (action === 'tombstones') {
+    const t = listTombstones();
+    return `Revoked-key tombstones: ${t.keys.length} key(s), globalEpoch=${t.globalEpoch}, chainValid=${t.ok}.\n${JSON.stringify(t, null, 2)}`;
+  }
+  if (action === 'reconcile') {
+    const chain = normChain(a.chain);
+    return withChain(chain, a, async () => {
+      const { aa } = await accountArg(a);
+      const res = await reconcileSessions({
+        account: aa,
+        chainId: chain,
+        extraKeys: Array.isArray(a.extra_sessions) ? a.extra_sessions : [],
+      });
+      return formatReconcileResult(res);
+    });
+  }
+  throw new Error('session action must be status, create, unlock, enable, revoke, reconcile, or tombstones.');
+}
+
+function formatPendingApproval(r) {
+  const lines = [
+    `status: pending_approval`,
+    `approval_id: ${r.approval_id}`,
+    `userOpHash: ${r.userOpHash}`,
+    ...(r.summaryHash ? [`summaryHash: ${r.summaryHash}`] : []),
+    `expires_at: ${new Date(Number(r.expires_at)).toISOString()}`,
+    ...(r.reason ? [`reason: ${r.reason}`] : []),
+    ...(r.wysiwysSummary ? ['', r.wysiwysSummary] : []),
+    '',
+    `Operator review: node mcp/approve-cli.mjs inspect ${r.approval_id}`,
+    `Operator approve: node mcp/approve-cli.mjs approve ${r.approval_id}${r.summaryHash ? ` --summary-hash ${r.summaryHash}` : ''}`,
+  ];
+  return lines.join('\n');
 }
 
 async function signUserOpTool(a) {
   rejectSecrets(a);
   const op = normOp(a.userOp);
   const chain = normChain(a.chain);
-  return withChain(chain, a, async () => {
-    const signed = await signUserOp(op, { signer: a.signer, chainId: chain });
+  if (shouldUseSignerd()) {
+    const signed = await signerdCall('userop.sign', {
+      userOp: op,
+      chain,
+      rpc: a.rpc,
+      alchemy: a.alchemy,
+      signer: a.signer,
+      intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
+    });
+    if (signed.status === 'pending_approval') return formatPendingApproval(signed);
     const who = signed.session || signed.owner || signed.signer;
-    return [`Signed with ${signed.signer} ${who}. The signature stays in this process. submit_userop uses the userOpHash.`, '', signedOpJson(signed.op), '', `userOpHash: ${signed.userOpHash}`].join('\n');
+    return [
+      `Signed with ${signed.signer} ${who} (via signerd). The signature stays in signerd. submit_userop uses the userOpHash.`,
+      '',
+      signed.opJson,
+      '',
+      `userOpHash: ${signed.userOpHash}`,
+      ...(signed.summaryHash ? [`summaryHash: ${signed.summaryHash}`] : []),
+    ].join('\n');
+  }
+  return withChain(chain, a, async () => {
+    const signed = await signUserOp(op, {
+      signer: a.signer,
+      chainId: chain,
+      intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
+    });
+    if (signed.status === 'pending_approval') return formatPendingApproval(signed);
+    const who = signed.session || signed.owner || signed.signer;
+    return [
+      `Signed with ${signed.signer} ${who}. The signature stays in this process. submit_userop uses the userOpHash.`,
+      '',
+      signedOpJson(signed.op),
+      '',
+      `userOpHash: ${signed.userOpHash}`,
+      ...(signed.summaryHash ? [`summaryHash: ${signed.summaryHash}`] : []),
+    ].join('\n');
   });
 }
 
@@ -1121,25 +1583,180 @@ async function submitUserOpTool(a) {
   rejectSecrets(a);
   const op = normOp(a.userOp);
   const chain = normChain(a.chain);
+  if (shouldUseSignerd()) {
+    const r = await signerdCall('userop.submit', {
+      userOp: op,
+      chain,
+      rpc: a.rpc,
+      alchemy: a.alchemy,
+      eoa: a.eoa,
+      live: a.live === true,
+      dry_run: a.dry_run,
+      gasPayer: a.gas_payer,
+      intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
+    });
+    if (r.status === 'pending_approval') return formatPendingApproval(r);
+    if (r.dry_run) {
+      return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}${r.stateDiffSummary ? `\n${r.stateDiffSummary}` : ''}`;
+    }
+    return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
+  }
   return withChain(chain, a, async (s) => {
     const r = await submitUserOp(op, {
       live: a.live === true,
       dry_run: a.dry_run,
       chain,
       eoa: a.eoa,
+      gasPayer: a.gas_payer,
+      intent: a.intent,
+      expectedSummaryHash: a.summary_hash || '',
+      delegation: a.delegation || null,
       exclusiveRpc: s.custom,
     });
-    if (r.dry_run) return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}`;
-    return `Live EntryPoint.handleOps submitted.\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
+    if (r.status === 'pending_approval') return formatPendingApproval(r);
+    if (r.dry_run) {
+      return `Dry-run submit — not broadcast.\nuserOpHash ${r.userOpHash}\nSimulation: ${r.simulation}${r.stateDiffSummary ? `\n${r.stateDiffSummary}` : ''}`;
+    }
+    return `Live EntryPoint.handleOps submitted (gas payer: ${r.gasPayer} ${r.from}).\nuserOpHash ${r.userOpHash}\ntx ${r.txHash}`;
   });
+}
+
+function formatPlanSummary(plan) {
+  const lines = [
+    ...(plan.dry_run ? ['Dry run only. Saved plan progress is unchanged.'] : []),
+    `plan_id: ${plan.plan_id}`,
+    `status: ${plan.status}`,
+    `chain_id: ${plan.chain_id} · sender: ${plan.sender}`,
+    `plan_hash: ${plan.plan_hash}`,
+    `expires_at: ${new Date(Number(plan.expires_at)).toISOString()}`,
+    `abort_on_failure: ${plan.abort_on_failure}`,
+    ...(plan.aggregate
+      ? [`aggregate: native=${plan.aggregate.native_wei} wei · gas=${plan.aggregate.gas_wei} wei`]
+      : []),
+    ...(plan.abort_reason ? [`abort_reason: ${plan.abort_reason}`] : []),
+    'steps:',
+  ];
+  for (const s of plan.steps || []) {
+    lines.push(
+      `  - ${s.step_id} [${s.status}] deps=[${(s.depends_on || []).join(', ')}] op=${s.user_op_hash} summaryHash=${s.wysiwys_summary_hash}${s.tx_hash ? ` tx=${s.tx_hash}` : ''}${s.approval_id ? ` approval=${s.approval_id}` : ''}${s.error ? ` error="${s.error}"` : ''}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+async function planUserOpsTool(a) {
+  rejectSecrets(a);
+  const action = String((a && a.action) || 'create').toLowerCase();
+  if (action === 'create') {
+    const planSpec = {
+      chain: a.chain,
+      sender: a.account || a.sender,
+      expires_at: a.expires_at,
+      ttl_seconds: a.ttl_seconds,
+      abort_on_failure: a.abort_on_failure,
+      steps: a.steps,
+    };
+    const plan = shouldUseSignerd()
+      ? await signerdCall('plan.create', { plan: planSpec })
+      : createPlan(planSpec);
+    return formatPlanSummary(plan);
+  }
+  if (action === 'run') {
+    const pid = String((a && a.plan_id) || '').trim();
+    if (!pid) throw new Error('plan_userops action "run" requires plan_id.');
+    if (shouldUseSignerd()) {
+      const res = await signerdCall('plan.run', {
+        plan_id: pid,
+        chain: a.chain,
+        rpc: a.rpc,
+        alchemy: a.alchemy,
+        eoa: a.eoa,
+        live: a.live === true,
+        signer: a.signer,
+        gasPayer: a.gas_payer,
+      });
+      return formatPlanSummary(res.plan);
+    }
+    const snap = getPlan(pid);
+    if (!snap) throw new Error(`Plan ${pid} not found.`);
+    const chain = normChain(a.chain ?? snap.chain_id);
+    return withChain(chain, a, async (s) => {
+      const res = await runPlan(pid, {
+        live: a.live === true,
+        signer: a.signer,
+        gasPayer: a.gas_payer,
+        eoa: a.eoa,
+        exclusiveRpc: s.custom,
+      });
+      return formatPlanSummary(res.plan);
+    });
+  }
+  if (action === 'abort') {
+    const pid = String((a && a.plan_id) || '').trim();
+    if (!pid) throw new Error('plan_userops action "abort" requires plan_id.');
+    const plan = shouldUseSignerd()
+      ? await signerdCall('plan.abort', { plan_id: pid, reason: a.reason })
+      : abortPlan(pid, { reason: a.reason });
+    return formatPlanSummary(plan);
+  }
+  throw new Error('plan_userops action must be create, run, or abort.');
+}
+
+async function planStatusTool(a) {
+  rejectSecrets(a);
+  if (a && a.plan_id) {
+    const plan = shouldUseSignerd()
+      ? await signerdCall('plan.get', { plan_id: a.plan_id })
+      : getPlan(a.plan_id);
+    if (!plan) throw new Error(`Plan ${a.plan_id} not found.`);
+    return formatPlanSummary(plan);
+  }
+  const plans = shouldUseSignerd()
+    ? await signerdCall('plan.list', { status: (a && a.status) || '' })
+    : listPlans({ status: (a && a.status) || '' });
+  if (!plans.length) return 'No DAG execution plans found.';
+  return plans
+    .map(
+      (p) =>
+        `${p.plan_id}  ${String(p.status).padEnd(9)}  chain=${p.chain_id}  steps=${(p.steps || []).length}  hash=${p.plan_hash}`,
+    )
+    .join('\n');
 }
 
 const CHAIN_SCHEMA = {
   anyOf: [
-    { type: 'integer', enum: [1, 8453] },
-    { type: 'string', enum: ['ethereum', 'base', 'eth', 'mainnet', '1', '8453'] },
+    { type: 'integer', enum: [1, 8453, 42161, 10, 137] },
+    {
+      type: 'string',
+      enum: [
+        'ethereum',
+        'base',
+        'arbitrum',
+        'arb',
+        'arbitrum-one',
+        'optimism',
+        'op',
+        'polygon',
+        'matic',
+        'pol',
+        'eth',
+        'mainnet',
+        '1',
+        '8453',
+        '42161',
+        '10',
+        '137',
+      ],
+    },
   ],
-  description: 'Ethereum (1) or Base (8453).',
+  description: 'Ethereum (1), Base (8453), Arbitrum (42161), Optimism (10), or Polygon (137).',
+};
+const ACCOUNT_VERSION_SCHEMA = {
+  type: 'string',
+  enum: ACCOUNT_VERSIONS,
+  description: 'Account abstraction adapter version: "kernel-v2" (default, Kernel 0.2.x / EntryPoint v0.6) or "erc7579-v07" (Kernel v3 / ERC-7579 / EntryPoint v0.7).',
 };
 const RPC_SCHEMA = {
   type: 'string',
@@ -1159,17 +1776,29 @@ const EOA_SCHEMA = {
   type: 'string',
   description: 'Owner EOA (0x…). The Kernel is derived at index 0 when account is not passed.',
 };
+const INTENT_SCHEMA = {
+  type: 'object',
+  description:
+    'Optional structured intent binding ({ reason, expectedOutflows, expectedApprovals, expectedRecipients, maxSlippageBps }). Bound to userOpHash and verified against simulated state diffs before signing/submitting.',
+};
 
 export const TOOLS = [
   {
     name: 'resolve_account',
     description:
-      'Resolve the Kernel 0.2.x smart account for an owner EOA on Ethereum or Base, index 0: reconnect a live 0.2.x account at the legacy factory, else this page’s permissionless factory, else the legacy rescue when that address still holds funds. Read-only — creation is a separate EOA transaction signed in the browser wallet.',
+      'Resolve the smart account for an owner EOA on Ethereum, Base, Arbitrum, Optimism, or Polygon. Defaults to Kernel 0.2.x / EntryPoint v0.6; pass account_version: "erc7579-v07" for ERC-7579 / EntryPoint v0.7.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['eoa', 'chain'],
-      properties: { eoa: { ...EOA_SCHEMA, description: 'Owner EOA (0x…).' }, chain: CHAIN_SCHEMA, rpc: RPC_SCHEMA, alchemy: ALCH_SCHEMA },
+      properties: {
+        eoa: { ...EOA_SCHEMA, description: 'Owner EOA (0x…).' },
+        account: ACCOUNT_SCHEMA,
+        chain: CHAIN_SCHEMA,
+        account_version: ACCOUNT_VERSION_SCHEMA,
+        rpc: RPC_SCHEMA,
+        alchemy: ALCH_SCHEMA,
+      },
     },
   },
   {
@@ -1248,7 +1877,9 @@ export const TOOLS = [
       required: ['eoa', 'chain'],
       properties: {
         eoa: { ...EOA_SCHEMA, description: 'Owner EOA (0x…) — resolves the account and is the handleOps sender.' },
+        account: ACCOUNT_SCHEMA,
         chain: CHAIN_SCHEMA,
+        account_version: ACCOUNT_VERSION_SCHEMA,
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
         to: { type: 'string', description: 'Destination for asset sends. Defaults to the owner EOA.' },
@@ -1294,6 +1925,12 @@ export const TOOLS = [
           description:
             'eth_call handleOps with a placeholder signature (default true). Stopping at the signature check (AA23/AA24) means ready to sign. Never broadcasts.',
         },
+        paymasterAndData: {
+          type: 'string',
+          description:
+            'Optional ERC-4337 paymasterAndData (0x-hex). Off by default (direct EOA handleOps is default); only permitted when paymaster_policy.enabled is true and the paymaster is allowlisted in policy.json.',
+        },
+        intent: INTENT_SCHEMA,
       },
     },
   },
@@ -1305,9 +1942,10 @@ export const TOOLS = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        userOp: { description: 'UserOperation v0.6 object or JSON string.' },
+        userOp: { description: 'UserOperation v0.6 or PackedUserOperation v0.7 object or JSON string.' },
         callData: { type: 'string', description: 'Raw callData hex when no full UserOp is at hand.' },
         chain: { ...CHAIN_SCHEMA, description: 'Optional — enriches ERC-20 legs with on-chain symbol/decimals.' },
+        account_version: ACCOUNT_VERSION_SCHEMA,
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
       },
@@ -1322,33 +1960,46 @@ export const TOOLS = [
   {
     name: 'keystore',
     description:
-      'Owner ECDSA keystore: status, unlock (BLACKSMITH_KEYSTORE_PASS_FILE, mode 0600), lock. The passphrase is not an environment variable and not a tool argument. Import with node mcp/keystore-cli.mjs.',
+      'Owner and relayer ECDSA keystores: status, unlock (BLACKSMITH_KEYSTORE_PASS_FILE / BLACKSMITH_RELAYER_PASS_FILE, mode 0600), lock. Pass role "relayer" to unlock/lock the dedicated outer handleOps gas-payer keystore without touching the owner key. Passphrase is never an env var or tool argument. Import with node mcp/keystore-cli.mjs.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: { type: 'string', enum: ['status', 'unlock', 'lock'], description: 'Default status.' },
+        role: { type: 'string', enum: ['owner', 'relayer'], description: 'Keystore role (default owner; lock defaults to all).' },
       },
     },
   },
   {
     name: 'session',
     description:
-      'Kernel v2 session keys (EntryPoint v0.6 session-key validator). status / create / unlock / enable (one-time owner sudo enable-mode UserOp) / revoke. Private keys never returned. Preferred signer for agents when permissions cover the call.',
+      'Kernel v2 session keys (EntryPoint v0.6 session-key validator). status / create (bounded default TTL) / unlock / enable (one-time owner sudo enable-mode UserOp) / revoke / reconcile (compare local keys against on-chain SessionKeyValidator state). Private keys never returned. Preferred signer for agents when permissions cover the call.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['status', 'create', 'unlock', 'enable', 'revoke'] },
+        action: { type: 'string', enum: ['status', 'create', 'unlock', 'enable', 'revoke', 'reconcile', 'tombstones'] },
         session: { type: 'string', description: 'Session key address for unlock/enable/revoke.' },
+        account: ACCOUNT_SCHEMA,
         eoa: EOA_SCHEMA,
         chain: CHAIN_SCHEMA,
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
+        extra_sessions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Additional session key addresses to inspect on-chain during reconcile (catches orphaned keys absent from sessions.json).',
+        },
         targets: { type: 'array', items: { type: 'string' }, description: 'MCP-side target allowlist.' },
         selectors: { type: 'array', items: { type: 'string' } },
+        from_policy: {
+          type: 'boolean',
+          description: 'Compile on-chain SessionKeyValidator ParamRule[] and ExecutionRule leaves directly from policy.json.',
+        },
         value_limit: { type: 'string' },
         valid_until: { type: 'integer' },
+        ttl_seconds: { type: 'integer', description: 'Session TTL in seconds (bounded by policy max_session_ttl_seconds).' },
+        perpetual: { type: 'boolean', description: 'Explicit opt-in for perpetual session expiry (requires allow_perpetual_session: true in policy.json).' },
         unrestricted: { type: 'boolean' },
       },
     },
@@ -1367,13 +2018,21 @@ export const TOOLS = [
         rpc: RPC_SCHEMA,
         alchemy: ALCH_SCHEMA,
         signer: { type: 'string', enum: ['auto', 'session', 'owner'] },
+        intent: INTENT_SCHEMA,
+        summary_hash: {
+          type: 'string',
+          description: 'Optional SHA-256 WYSIWYS summaryHash to verify before signing (fails closed on mismatch).',
+        },
+        delegation: {
+          description: 'Optional sub-agent delegation ID (dlg_...), token object, or full delegation chain array to enforce monotonic attenuation.',
+        },
       },
     },
   },
   {
     name: 'submit_userop',
     description:
-      'eth_call EntryPoint.handleOps, then optionally broadcast. dry_run is the default; live requires live: true, an exclusive RPC (rpc or Alchemy, not the public snapshot), policy.json, empty initCode/paymasterAndData, matching chainId, and a prior successful dry-run of the same userOpHash when require_dry_run_first. Owner keystore pays outer tx gas. No bundler. Aborts if the account nonce changed.',
+      'Check nonce, prefund, and Kernel execution without disclosing the signature, then optionally broadcast EntryPoint.handleOps. dry_run is the default; live requires live: true, an exclusive RPC (rpc or Alchemy, not the public snapshot), policy.json, empty initCode, empty or policy-approved paymasterAndData, matching chainId, and a prior successful dry-run of the same userOpHash when require_dry_run_first. Session-signed ops prefer the unlocked relayer keystore for outer tx gas without requiring the owner keystore; owner-signed ops default to the owner keystore. No bundler. Aborts if the account nonce changed.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1386,10 +2045,358 @@ export const TOOLS = [
         eoa: EOA_SCHEMA,
         live: { type: 'boolean', description: 'Must be true to broadcast. Default false (dry_run).' },
         dry_run: { type: 'boolean' },
+        gas_payer: {
+          type: 'string',
+          enum: ['auto', 'relayer', 'owner'],
+          description: 'Outer handleOps gas payer (default auto: relayer for session-signed ops when unlocked, else owner).',
+        },
+        intent: INTENT_SCHEMA,
+        summary_hash: {
+          type: 'string',
+          description: 'Optional SHA-256 WYSIWYS summaryHash to verify before live broadcast (fails closed on mismatch).',
+        },
+        delegation: {
+          description: 'Optional sub-agent delegation ID (dlg_...), token object, or full delegation chain array to enforce monotonic attenuation.',
+        },
       },
     },
   },
+  {
+    name: 'plan_userops',
+    description:
+      'Create, execute/resume, or abort a sequential multi-step DAG execution plan with per-step precondition guards, aggregate Policy v2 pre-flight across all steps, abort-on-failure semantics, and tamper-proof WYSIWYS summaryHash binding.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['create', 'run', 'abort'], description: 'Default create.' },
+        plan_id: { type: 'string', description: 'Plan ID (plan_...) for run or abort.' },
+        chain: CHAIN_SCHEMA,
+        account: ACCOUNT_SCHEMA,
+        eoa: EOA_SCHEMA,
+        rpc: RPC_SCHEMA,
+        alchemy: ALCH_SCHEMA,
+        steps: {
+          type: 'array',
+          description: 'Declarative DAG steps [{ step_id, depends_on, user_op, preconditions, description }].',
+        },
+        expires_at: { type: 'integer', description: 'Unix ms deadline for the plan.' },
+        ttl_seconds: { type: 'integer', description: 'Plan TTL in seconds (default 3600).' },
+        abort_on_failure: { type: 'boolean', description: 'Abort all remaining steps on any step failure (default true).' },
+        live: { type: 'boolean', description: 'For run: true to broadcast live; default false (dry-run).' },
+        signer: { type: 'string', enum: ['auto', 'session', 'owner'] },
+        gas_payer: { type: 'string', enum: ['auto', 'relayer', 'owner'] },
+        reason: { type: 'string', description: 'Reason for abort.' },
+      },
+    },
+  },
+  {
+    name: 'plan_status',
+    description: 'Inspect one persisted DAG execution plan by plan_id, or list plans filtered by status.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        plan_id: { type: 'string', description: 'Plan ID (plan_...) to inspect.' },
+        status: {
+          type: 'string',
+          enum: ['created', 'running', 'paused', 'completed', 'aborted', 'failed'],
+          description: 'Optional status filter when listing plans.',
+        },
+      },
+    },
+  },
+  {
+    name: 'delegation',
+    description:
+      'Monotonic UCAN/Macaroon-style sub-agent capability delegation: mint a strictly narrower signed capability token, verify a delegation chain back to the owner-signed root policy, list delegations, or revoke a delegation tombstone.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['mint', 'verify', 'list', 'revoke'], description: 'Default list.' },
+        delegate: { type: 'string', description: 'Child sub-agent address (0x + 40 hex) for mint or list filter.' },
+        issuer: { type: 'string', description: 'Optional issuer address filter for list.' },
+        caveats: {
+          type: 'object',
+          description: 'Monotonic attenuation caveats { max_native_wei, max_erc20, allow_recipients, contracts, windows, gas_limits, require_approval_above }.',
+        },
+        ttl_seconds: { type: 'integer', description: 'Delegation TTL in seconds for mint (default 3600).' },
+        valid_after: { type: 'integer', description: 'Optional Unix seconds start time.' },
+        valid_until: { type: 'integer', description: 'Optional Unix seconds expiry time.' },
+        max_depth: { type: 'integer', description: 'Remaining sub-delegation hops allowed (0-4, default 0).' },
+        parent_id: { type: 'string', description: 'Parent delegation ID or token_hash when minting a child hop.' },
+        parent_chain: { description: 'Optional explicit parent delegation token or chain array.' },
+        account: ACCOUNT_SCHEMA,
+        chain: CHAIN_SCHEMA,
+        id: { type: 'string', description: 'Delegation ID (dlg_...) or token_hash for verify/revoke.' },
+        chain_tokens: { description: 'Explicit delegation chain array for verify.' },
+        reason: { type: 'string', description: 'Reason for revoke.' },
+      },
+    },
+  },
+  {
+    name: 'freeze_all',
+    description:
+      'One-click cross-chain emergency Freeze-All: atomically trips the local circuit breaker across root & namespaces, locks keystores, tombstones all active session keys, revokes active delegations, bumps the revocation epoch, and produces per-chain bumpEpoch/pause/disable revocation payloads across Ethereum, Base, Arbitrum, Optimism, and Polygon.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        reason: { type: 'string', description: 'Reason for emergency freeze.' },
+        account: ACCOUNT_SCHEMA,
+        chains: {
+          type: 'array',
+          items: { type: ['integer', 'string'] },
+          description: 'Optional subset of chain IDs/names; defaults to all configured chains [1, 8453, 42161, 10, 137].',
+        },
+        validator: { type: 'string', description: 'Optional ERC-7579 BlacksmithSessionValidator address.' },
+        spend_hook: { type: 'string', description: 'Optional ERC-7579 BlacksmithSpendHook address.' },
+        extra_sessions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Additional session key addresses to tombstone and draft disable() payloads for.',
+        },
+        keep_sessions: { type: 'boolean', description: 'Keep local session files while tombstoning keys (default false).' },
+      },
+    },
+  },
+  {
+    name: 'telemetry',
+    description:
+      'Inspect structured OpenTelemetry-compatible telemetry spans, counters, latency histograms, and OTLP JSON export (with all secrets redacted).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['metrics', 'list', 'export'], description: 'Default metrics.' },
+        name: { type: 'string', description: 'Optional span/metric name filter for list.' },
+        record_type: { type: 'string', enum: ['span', 'metric'], description: 'Optional record type filter for list.' },
+        since_ms: { type: 'integer', description: 'Optional lower timestamp bound (ms since epoch).' },
+        limit: { type: 'integer', description: 'Maximum records to return (default 100).' },
+      },
+    },
+  },
+  {
+    name: 'safety_attestation',
+    description:
+      'Generate or offline-verify a verifiable JSON Safety Attestation Bundle (policy hash, policy.json.sig v2 integrity manifest, audit chain head, circuit breaker state, tombstones count, and V1 freeze pin).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['generate', 'verify'], description: 'Default generate.' },
+        include_file_hashes: { type: 'boolean', description: 'Include per-file SHA-256 map in generated bundle (default true).' },
+        bundle: { type: 'object', description: 'Safety Attestation Bundle JSON object to verify (when action is verify).' },
+        expected_owner: { type: 'string', description: 'Optional expected owner address for signed bundle verification.' },
+        require_armed: { type: 'boolean', description: 'Require circuit breaker ARMED during verify.' },
+        require_signed: { type: 'boolean', description: 'Require owner signature on bundle during verify.' },
+      },
+    },
+  },
+  ...PQ_TOOLS,
 ];
+
+async function delegationTool(a = {}) {
+  rejectSecrets(a);
+  const action = String(a.action || 'list').toLowerCase();
+  if (action === 'list') {
+    const items = shouldUseSignerd()
+      ? await signerdCall('delegation.list', { delegate: a.delegate, issuer: a.issuer })
+      : listDelegations({ delegate: a.delegate || '', issuer: a.issuer || '' });
+    if (!items.length) return 'No delegations found.';
+    return items
+      .map(
+        (d) =>
+          `${d.id} depth=${d.depth} max_depth=${d.max_depth} issuer=${d.issuer} delegate=${d.delegate} until=${d.valid_until}${d.revoked ? ' [REVOKED]' : ''}`,
+      )
+      .join('\n');
+  }
+  if (action === 'mint') {
+    const chainId = a.chain != null ? normChain(a.chain) : null;
+    if (shouldUseSignerd()) {
+      const tok = await signerdCall('delegation.mint', {
+        delegate: a.delegate,
+        caveats: a.caveats || {},
+        ttl_seconds: a.ttl_seconds,
+        valid_after: a.valid_after,
+        valid_until: a.valid_until,
+        max_depth: a.max_depth,
+        parent_id: a.parent_id,
+        parent_chain: a.parent_chain,
+        account: a.account,
+        chain_id: chainId,
+      });
+      return `Minted delegation ${tok.id} (via signerd).\n${JSON.stringify(tok, null, 2)}`;
+    }
+    const pol = loadPolicy();
+    if (pol.missing) throw new Error('policy: policy.json is required before minting a delegation.');
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const va = a.valid_after != null ? Number(a.valid_after) : nowSec;
+    const vu = a.valid_until != null ? Number(a.valid_until) : va + Number(a.ttl_seconds || 3600);
+    const epoch = getRevocationEpoch({ account: a.account || '' });
+    let tok;
+    const parentRef = a.parent_chain || a.parent_id || null;
+    if (parentRef) {
+      const parentRes = verifyDelegationChain(parentRef, {
+        policy: pol,
+        expectedOwner: pol.policySigner || '',
+        now: nowMs,
+        account: a.account || '',
+        chainId,
+      });
+      const sess = unlockedSession();
+      if (!sess) throw new Error('Unlock the parent session key before minting a sub-delegation.');
+      tok = withUnlockedSession((file, pw) =>
+        mintDelegationToken({
+          issuer: sess.address,
+          delegate: a.delegate,
+          caveats: a.caveats || {},
+          validAfter: va,
+          validUntil: vu,
+          maxDepth: a.max_depth != null ? Number(a.max_depth) : 0,
+          parentToken: parentRes.leaf,
+          parentPolicy: parentRes.effectivePolicy,
+          account: a.account || '',
+          chainId,
+          epoch: Math.max(epoch, Number(sess.epoch || 0)),
+          keystoreFile: file,
+          passwordFile: pw,
+          now: nowMs,
+        }),
+      );
+    } else {
+      requireUnlockedOwner();
+      const owner = unlockedOwner();
+      tok = withPasswordFile((pw) =>
+        mintDelegationToken({
+          issuer: owner.address,
+          delegate: a.delegate,
+          caveats: a.caveats || {},
+          validAfter: va,
+          validUntil: vu,
+          maxDepth: a.max_depth != null ? Number(a.max_depth) : 0,
+          rootPolicyHash: pol.policyHash,
+          parentPolicy: pol,
+          account: a.account || '',
+          chainId,
+          epoch,
+          keystoreFile: keystorePath(),
+          passwordFile: pw,
+          now: nowMs,
+        }),
+      );
+    }
+    saveDelegation(tok);
+    return `Minted delegation ${tok.id}.\n${JSON.stringify(tok, null, 2)}`;
+  }
+  if (action === 'verify') {
+    const ref = a.chain_tokens || a.id;
+    const chainId = a.chain != null ? normChain(a.chain) : null;
+    const res = shouldUseSignerd()
+      ? await signerdCall('delegation.verify', { chain: ref, account: a.account, chain_id: chainId })
+      : (() => {
+          const pol = loadPolicy();
+          const v = verifyDelegationChain(ref, {
+            policy: pol,
+            expectedOwner: pol.policySigner || '',
+            account: a.account || '',
+            chainId,
+          });
+          return { ok: true, depth: v.depth, leaf: v.leaf, delegates: v.delegates, tokenHashes: v.tokenHashes };
+        })();
+    return `Delegation verified (depth=${res.depth}, leaf=${res.leaf.id}, delegate=${res.leaf.delegate}).`;
+  }
+  if (action === 'revoke') {
+    const ref = a.id;
+    if (!ref) throw new Error('delegation action "revoke" requires id.');
+    const rec = shouldUseSignerd()
+      ? await signerdCall('delegation.revoke', { id: ref, reason: a.reason })
+      : revokeDelegation(ref, { reason: a.reason || 'manual_revoke' });
+    return `Revoked delegation ${rec.token_id || rec.token_hash} (seq ${rec.seq}).`;
+  }
+  throw new Error('delegation action must be mint, verify, list, or revoke.');
+}
+
+async function freezeAllTool(a = {}) {
+  rejectSecrets(a);
+  const payload = {
+    reason: a.reason || 'Cross-chain Freeze-All triggered via MCP tool',
+    account: a.account || '',
+    chains: Array.isArray(a.chains) && a.chains.length ? a.chains : undefined,
+    validator: a.validator || '',
+    spendHook: a.spend_hook || '',
+    extraSessions: Array.isArray(a.extra_sessions) ? a.extra_sessions : [],
+    keepSessions: Boolean(a.keep_sessions),
+  };
+  const res = shouldUseSignerd()
+    ? await signerdCall('freeze.all', payload)
+    : await executeFreezeAll(payload);
+  return JSON.stringify(res, null, 2);
+}
+
+async function telemetryTool(a = {}) {
+  rejectSecrets(a);
+  const action = String(a.action || 'metrics').toLowerCase();
+  if (action === 'metrics') {
+    const snap = shouldUseSignerd()
+      ? await signerdCall('telemetry.metrics', {})
+      : getMetricsSnapshot();
+    return JSON.stringify(snap, null, 2);
+  }
+  if (action === 'list') {
+    const list = shouldUseSignerd()
+      ? await signerdCall('telemetry.list', {
+          name: a.name || '',
+          recordType: a.record_type || '',
+          sinceMs: a.since_ms,
+          limit: a.limit || 100,
+        })
+      : readTelemetry({
+          name: a.name || '',
+          recordType: a.record_type || '',
+          sinceMs: a.since_ms,
+          limit: a.limit || 100,
+        });
+    return JSON.stringify(list, null, 2);
+  }
+  if (action === 'export') {
+    const otlp = shouldUseSignerd()
+      ? await signerdCall('telemetry.export', { sinceMs: a.since_ms, limit: a.limit || 500 })
+      : exportOtlpJson({ sinceMs: a.since_ms, limit: a.limit || 500 });
+    return JSON.stringify(otlp, null, 2);
+  }
+  throw new Error('telemetry action must be metrics, list, or export.');
+}
+
+async function safetyAttestationTool(a = {}) {
+  rejectSecrets(a);
+  const action = String(a.action || 'generate').toLowerCase();
+  if (action === 'generate') {
+    const bundle = shouldUseSignerd()
+      ? await signerdCall('attestation.generate', {
+          includeFileHashes: a.include_file_hashes !== false,
+        })
+      : generateSafetyAttestation({
+          includeFileHashes: a.include_file_hashes !== false,
+        });
+    return JSON.stringify(bundle, null, 2);
+  }
+  if (action === 'verify') {
+    if (!a.bundle || typeof a.bundle !== 'object') {
+      throw new Error('safety_attestation verify requires a bundle object.');
+    }
+    const res = verifySafetyAttestation(a.bundle, {
+      expectedOwner: a.expected_owner || '',
+      requireArmed: Boolean(a.require_armed),
+      requireSignedBundle: Boolean(a.require_signed),
+    });
+    return JSON.stringify(res, null, 2);
+  }
+  throw new Error('safety_attestation action must be generate or verify.');
+}
+const PQ_HANDLERS = createPqHandlers(withChain);
 
 const HANDLERS = {
   resolve_account: resolveAccount,
@@ -1403,14 +2410,38 @@ const HANDLERS = {
   session: sessionTool,
   sign_userop: signUserOpTool,
   submit_userop: submitUserOpTool,
+  plan_userops: planUserOpsTool,
+  plan_status: planStatusTool,
+  delegation: delegationTool,
+  freeze_all: freezeAllTool,
+  telemetry: telemetryTool,
+  safety_attestation: safetyAttestationTool,
+  ...PQ_HANDLERS,
 };
 
-export async function callTool(name, args) {
+export function getTools(profile) {
+  return toolsForProfile(TOOLS, profile);
+}
+
+export async function callTool(name, args, opts = {}) {
   const fn = HANDLERS[name];
   if (!fn) {
     const e = new Error(`Unknown tool: ${name}`);
     e.code = -32602;
     throw e;
   }
-  return fn(args || {});
+  const profile = resolveProfile(opts.profile);
+  const scopedArgs = enforceProfile(profile, name, args || {});
+  const span = startSpan('tool.call', {
+    kind: 'SERVER',
+    attributes: { tool: name, profile },
+  });
+  try {
+    const result = await fn(scopedArgs);
+    span.end({ status: 'OK' });
+    return result;
+  } catch (err) {
+    span.end({ status: 'ERROR', message: (err && err.message) || String(err) });
+    throw err;
+  }
 }

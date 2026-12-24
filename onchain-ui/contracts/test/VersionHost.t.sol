@@ -114,6 +114,43 @@ contract VersionHostTest is Test {
         assertEq(bytes(host.html()), expected);
     }
 
+    function testFuzz_fullChunkRangeAndRequestParity(uint8 nRaw, bytes32 seed) public {
+        uint256 n = bound(nRaw, 1, 16);
+        address[] memory chunks = new address[](n);
+        bytes memory expected;
+        for (uint256 i; i < n; ++i) {
+            bytes memory part = abi.encodePacked(bytes1(0x3c), keccak256(abi.encode(seed, i)), uint8(i));
+            chunks[i] = deployer.deployChunk(part);
+            expected = bytes.concat(expected, part);
+        }
+        VersionHost host = new VersionHost(chunks);
+        string memory rawHtml = host.html();
+        assertEq(bytes(rawHtml), expected);
+
+        string[] memory resource;
+        VersionHost.KeyValue[] memory params;
+        (uint16 status, string memory body,) = host.request(resource, params);
+        assertEq(status, 200);
+        assertEq(keccak256(bytes(body)), keccak256(bytes(rawHtml)));
+        assertEq(host.resolveMode(), bytes32("5219"));
+    }
+
+    function testFuzz_duplicateChunkAlwaysReverts(uint8 nRaw, uint8 dupSrcRaw, uint8 dupDstRaw, bytes32 seed) public {
+        uint256 n = bound(nRaw, 2, 16);
+        uint256 src = bound(dupSrcRaw, 0, n - 1);
+        uint256 dst = bound(dupDstRaw, 0, n - 1);
+        vm.assume(src != dst);
+
+        address[] memory chunks = new address[](n);
+        for (uint256 i; i < n; ++i) {
+            bytes memory part = abi.encodePacked(bytes1(0x3c), keccak256(abi.encode(seed, i)), uint8(i));
+            chunks[i] = deployer.deployChunk(part);
+        }
+        chunks[dst] = chunks[src];
+        vm.expectRevert(VersionHost.InvalidData.selector);
+        new VersionHost(chunks);
+    }
+
     function test_oversizeDeployChunkReverts() public {
         bytes memory huge = new bytes(24577);
         vm.expectRevert(bytes("chunk too large"));
@@ -195,12 +232,13 @@ contract VersionHostTest is Test {
 
     function test_hostAddressIndependentOfChainid() public {
         bytes memory raw = _requireDist();
-        vm.chainId(1);
-        address ethereum = _predictHost(raw);
-        vm.chainId(8453);
-        address base = _predictHost(raw);
-        assertEq(ethereum, base);
-        assertEq(ethereum, deployer.publishedHost());
+        uint256[5] memory chains = [uint256(1), uint256(8453), uint256(42161), uint256(10), uint256(137)];
+        for (uint256 i; i < chains.length; ++i) {
+            assertTrue(deployer.isSupportedChain(chains[i]));
+            vm.chainId(chains[i]);
+            assertEq(_predictHost(raw), deployer.publishedHost());
+        }
+        assertFalse(deployer.isSupportedChain(31337));
     }
 
     function _etchNickFactory() internal {

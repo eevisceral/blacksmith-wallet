@@ -5,7 +5,7 @@ description: Drive the Blacksmith V1 wallet page in Chrome against a local Anvil
 
 # Verify Blacksmith
 
-The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.w3eth.io/` and `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.1.w3link.io/` (Ethereum) and `https://0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC.8453.w3link.io/` (Base). Canonical form is `web3://` on that host. A gateway calls `request()`; verification is `html()` keccak, not the gateway. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
+The user surface is the wallet page (`onchain-ui/index.html`). The freeze VersionHost address is `0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2`. `pin-check.mjs --live` says whether that contract has code on Ethereum and Base. HTTPS for humans is `https://0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2.w3eth.io/` and `https://0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2.1.w3link.io/` (Ethereum) and `https://0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2.8453.w3link.io/` (Base). Canonical form is `web3://` on that host. A gateway calls `request()`; verification is `html()` keccak, not the gateway. A second surface is the stdio MCP. This skill drives the page. It does not broadcast, and it does not start a second Anvil if one is already on the fork port.
 
 Evidence directory for a run: `/tmp/blacksmith-verify-evidence/<run-id>/`. Cleanup does not delete that directory.
 
@@ -22,9 +22,9 @@ Ready when both are true:
 - `curl -sf http://127.0.0.1:8765/` contains `Your smart account`.
 - `curl -sf -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' http://127.0.0.1:8545` returns `"result":"0x1"`.
 
-The script reuses an Anvil already bound to `FORK_PORT` (default 8545) if that process answers chain id `0x1`. It seeds a Kernel for Anvil account 0 (`0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`). Base is a different process: `node onchain-ui/dev/run.mjs base` on `FORK_PORT` / `ONCHAIN_UI_PORT`. Do not run both at once.
+The script starts a fresh Anvil and refuses an occupied `FORK_PORT` (default 8545). It seeds a Kernel for Anvil account 0 (`0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`). Base is a different process: `node onchain-ui/dev/run.mjs base` on `FORK_PORT` / `ONCHAIN_UI_PORT`. Do not run both at once.
 
-Record the `run.mjs` pid in `/tmp/blacksmith-verify-evidence/<run-id>/server.pid` only if this run started it. If the log says `reusing existing process`, do not record that Anvil pid.
+Record the `run.mjs` pid in `/tmp/blacksmith-verify-evidence/<run-id>/server.pid` only if this run started it.
 
 Production pin (no Anvil). From the repo root:
 
@@ -94,7 +94,7 @@ node .cursor/skills/verify-blacksmith/drive-send.mjs /tmp/blacksmith-verify-evid
 
 That script writes `send.json` and `send.png`. It only talks to `FORK_RPC`. Do not mark a feature verified because a different feature passed.
 
-MCP checks are not a substitute for the page. When the change is only in `mcp/`, run `node --test mcp/test/*.test.mjs` and keep the stdout. That command does not open the page.
+MCP checks are not a substitute for the page. When the change is only in `mcp/`, run `node --test mcp/test/*.test.mjs` and keep the stdout. That command does not open the page. When the change touches the PQ Protected tab (`onchain-ui/pq-*.mjs`), also run `node --test onchain-ui/dev/pq-ui.test.mjs onchain-ui/dev/pq-browser-e2e.test.mjs`.
 
 Live pin and freeze landing (no wallet):
 
@@ -119,7 +119,7 @@ The proof is the user click and the resulting DOM, not a unit-test assertion alo
 
 ## Cleanup
 
-Every drive and smoke script removes its own headless Chrome and profile when it exits, on pass, fail, throw, or Ctrl-C (`launchChrome` in `onchain-ui/dev/chrome.mjs`). Stopping `run.mjs` stops its Anvil. Stop only the `run.mjs` this run started. Do not kill a reused Anvil. Do not delete `/tmp/blacksmith-verify-evidence/`.
+Every drive and smoke script removes its own headless Chrome and profile when it exits, on pass, fail, throw, or Ctrl-C (`launchChrome` in `onchain-ui/dev/chrome.mjs`). Stopping `run.mjs` stops its Anvil. Stop only the `run.mjs` this run started. Do not delete `/tmp/blacksmith-verify-evidence/`.
 
 ```
 if [ -f /tmp/blacksmith-verify-evidence/<run-id>/server.pid ]; then kill "$(cat /tmp/blacksmith-verify-evidence/<run-id>/server.pid)" || true; fi

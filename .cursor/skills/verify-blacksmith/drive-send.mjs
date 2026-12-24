@@ -76,7 +76,7 @@ writeFileSync(join(out, 'send.png'), Buffer.from(shot.result.data, 'base64'));
 const chainId = Number(await rpc('eth_chainId', []));
 const pass =
   /^err\|This send would fail/.test(fail.note) && fail.eoaTxs === 0 && /^ok\|Sent\./.test(ok.note) && ok.eoaTxs === 1 && ok.received === '1000000000000000' && fail.netsLocked && ok.netsLocked &&
-  /^err\|The network or account changed/.test(moved.note) && moved.eoaTxs === 0 && moved.received === '0';
+  /^err\|The network or account changed/.test(moved.note) && moved.netsLocked && moved.eoaTxs === 0 && moved.received === '0';
 const res = { ok: pass, chainId, rejected: fail, sent: ok, accountSwitchedMidSend: moved };
 writeFileSync(join(out, 'send.json'), JSON.stringify(res, null, 2));
 console.log(JSON.stringify(res, null, 2));

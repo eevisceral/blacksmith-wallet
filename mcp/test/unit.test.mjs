@@ -18,7 +18,7 @@ const DEST = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
 const AA = '0x2222222222222222222222222222222222222222';
 
-test('exactly 11 tools, original seven first', () => {
+test('22 tools in stable V1, roadmap and PQ order', () => {
   assert.deepEqual(
     TOOLS.map((t) => t.name),
     [
@@ -33,6 +33,17 @@ test('exactly 11 tools, original seven first', () => {
       'session',
       'sign_userop',
       'submit_userop',
+      'plan_userops',
+      'plan_status',
+      'delegation',
+      'freeze_all',
+      'telemetry',
+      'safety_attestation',
+      'pq_inspect_vault',
+      'pq_draft_intent',
+      'pq_explain_envelope',
+      'pq_simulate_envelope',
+      'pq_deliver_envelope',
     ],
   );
   for (const t of TOOLS) {
@@ -43,7 +54,10 @@ test('exactly 11 tools, original seven first', () => {
 test('normChain', () => {
   for (const v of [1, '1', 'ethereum', 'eth', 'mainnet', 'Ethereum']) assert.equal(normChain(v), 1);
   for (const v of [8453, '8453', 'base', 'BASE']) assert.equal(normChain(v), 8453);
-  assert.throws(() => normChain('solana'), /1 \(Ethereum\) or 8453/);
+  for (const v of [42161, '42161', 'arbitrum', 'arb', 'Arbitrum-One']) assert.equal(normChain(v), 42161);
+  for (const v of [10, '10', 'optimism', 'op', 'OP']) assert.equal(normChain(v), 10);
+  for (const v of [137, '137', 'polygon', 'matic', 'pol']) assert.equal(normChain(v), 137);
+  assert.throws(() => normChain('solana'), /1 \(Ethereum\), 8453 \(Base\), 42161 \(Arbitrum\), 10 \(Optimism\), or 137 \(Polygon\)/);
   assert.throws(() => normChain(undefined), /chain/);
 });
 

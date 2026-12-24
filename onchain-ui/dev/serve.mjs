@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize, relative, resolve } from 'node:path';
 
 export const MIME = {
@@ -30,6 +30,12 @@ export function serveHtml(html, { port = 0, host = '127.0.0.1' } = {}) {
   return listen(server, port, host);
 }
 
+const SCRIPT_ESCAPES = { '<': '\\u003c', '\u2028': '\\u2028', '\u2029': '\\u2029' };
+
+export function scriptJson(value) {
+  return JSON.stringify(value).replace(/[<\u2028\u2029]/g, (char) => SCRIPT_ESCAPES[char]);
+}
+
 export function serveUiRoot({
   uiRoot,
   port = 0,
@@ -38,36 +44,46 @@ export function serveUiRoot({
   extraRoutes,
 } = {}) {
   const server = createServer((req, res) => {
-    const url = new URL(req.url || '/', `http://${host}`);
-    if (extraRoutes?.(req, res, url)) return;
-    let rel = decodeURIComponent(url.pathname);
-    if (rel === '/') rel = '/index.html';
-    if (rel === '/SKILL.md') {
-      const skill = resolve(uiRoot, '..', 'SKILL.md');
-      if (existsSync(skill)) {
-        res.writeHead(200, {
-          'content-type': MIME['.md'],
-          'cache-control': 'no-store',
-        });
-        res.end(readFileSync(skill));
-        return;
-      }
-    }
-    const file = normalize(join(uiRoot, rel));
-    if (relative(uiRoot, file).startsWith('..') || !existsSync(file)) {
-      res.writeHead(404, { 'cache-control': 'no-store' });
-      res.end();
+    let url;
+    let rel;
+    try {
+      url = new URL(req.url || '/', `http://${host}`);
+      rel = decodeURIComponent(url.pathname);
+      if (rel.includes('\0')) throw new Error('NUL in path');
+    } catch {
+      res.writeHead(400, { 'cache-control': 'no-store' }).end();
       return;
     }
-    let body = readFileSync(file);
-    if ((rel === '/index.html' || rel === '/dist/index.html') && patchIndexHtml) {
-      body = Buffer.from(patchIndexHtml(body.toString('utf8')));
+
+    try {
+      if (extraRoutes?.(req, res, url)) return;
+      if (rel === '/') rel = '/index.html';
+      const skill = rel === '/SKILL.md';
+      const root = /^\/pq-protocol\/[a-z-]+\.mjs$/.test(rel) ? resolve(uiRoot, '..') : uiRoot;
+      if (rel === '/onchain-ui/keccak.mjs') rel = '/keccak.mjs';
+      const file = skill ? resolve(uiRoot, '..', 'SKILL.md') : normalize(join(root, rel));
+      if ((!skill && relative(root, file).startsWith('..')) ||
+          !statSync(file, { throwIfNoEntry: false })?.isFile()) {
+        res.writeHead(404, { 'cache-control': 'no-store' }).end();
+        return;
+      }
+      let body = readFileSync(file);
+      if ((rel === '/index.html' || rel === '/dist/index.html') && patchIndexHtml) {
+        body = Buffer.from(patchIndexHtml(body.toString('utf8')));
+      }
+      res.writeHead(200, {
+        'content-type': MIME[extname(file)] || 'application/octet-stream',
+        'cache-control': 'no-store',
+      });
+      res.end(body);
+    } catch (error) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      const status = error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 404 : 500;
+      res.writeHead(status, { 'cache-control': 'no-store' }).end();
     }
-    res.writeHead(200, {
-      'content-type': MIME[extname(file)] || 'application/octet-stream',
-      'cache-control': 'no-store',
-    });
-    res.end(body);
   });
   return listen(server, port, host);
 }

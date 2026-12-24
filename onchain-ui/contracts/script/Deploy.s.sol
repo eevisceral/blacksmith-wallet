@@ -9,8 +9,8 @@ contract Deploy is Script {
     uint256 internal constant MAX_RUNTIME = 24576;
     bytes32 internal constant SALT_NS = keccak256("blacksmith-v1-wallet");
     address internal constant PUBLISHED_FACTORY = 0xC1df2Df0C959FE14c453de649591Ac9AD6262Dbf;
-    address internal constant PUBLISHED_HOST = 0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC;
-    bytes32 internal constant PUBLISHED_KECCAK = 0x609de809f06bd9cbf9091e2cfbff6f5a691880f884d268ad2908adce71659739;
+    address internal constant PUBLISHED_HOST = 0x0758d8F17418BC98Bb2EeB3FBA78004352A457b2;
+    bytes32 internal constant PUBLISHED_KECCAK = 0xadcd486c5af7f20f8f9bb4d7a7a646e257c1d8db72b5c1ca648840a8a89bdd05;
     address internal constant NICK_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
     address internal constant KERNEL_IMPL = 0xd3082872F8B06073A021b4602e022d5A070d7cfC;
     address internal constant ECDSA_VALIDATOR = 0xd9AB5096a832b9ce79914329DAEE236f8Eea0390;
@@ -138,6 +138,10 @@ contract Deploy is Script {
         require(ENTRY_POINT.code.length > 0, "no entrypoint");
     }
 
+    function isSupportedChain(uint256 chainId) public pure returns (bool) {
+        return chainId == 1 || chainId == 8453 || chainId == 42161 || chainId == 10 || chainId == 137;
+    }
+
     function run() external {
         string memory page = vm.readFile("../dist/index.html");
         bytes memory raw = bytes(page);
@@ -145,7 +149,7 @@ contract Deploy is Script {
         require(keccak256(raw) == PUBLISHED_KECCAK, "page keccak");
         (address predictedEarly,) = predictHost(raw);
         require(predictedEarly == PUBLISHED_HOST, "host pin");
-        require(block.chainid == 1 || block.chainid == 8453, "chain");
+        require(isSupportedChain(block.chainid), "chain");
         chainGuards();
 
         vm.startBroadcast();

@@ -31,4 +31,4 @@ Preconditions:
 - Clicking Connect before `app.mjs` has loaded does nothing. Wait until `document.readyState === 'complete'`. `#connectLand` is in the static HTML, so its presence alone proves nothing.
 - Do not look for the words Connect wallet on `#connect` after the session starts. The accessible name begins with Disconnect.
 - Anvil accounts 0 through 9 on a mainnet fork may be EIP-7702 delegated. The seeded account is still the one the page should show.
-- A reused Anvil that is not chain id `0x1` makes the address check meaningless. Doctor catches that.
+- Confirm chain id `0x1` with Doctor before checking the seeded address. Use a free port for the new Anvil.

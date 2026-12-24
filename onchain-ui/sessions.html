@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Session keys · Blacksmith</title>
+  <meta name="theme-color" content="#B85A3A" />
+  <script>try{localStorage.getItem('v1w-theme')=='light'&&(document.documentElement.dataset.theme='light',document.querySelector('meta[name=theme-color]').content='#E8D4C8')}catch{}</script>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./wallet.css" />
+  <style>
+    .sess-page { display: grid; gap: var(--s4); max-width: 46rem; width: 100%; padding-block-end: var(--s6); }
+    .sess-box { display: grid; gap: var(--s3); }
+    .sess-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+    .sess-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); padding: var(--s3); background: var(--bg); box-shadow: var(--sunken); }
+    .sess-meta { display: grid; gap: 2px; min-width: 0; }
+    .sess-stat { font-family: var(--mono); font-size: var(--fs-sm); }
+    .sess-stat.active { color: var(--ok); }
+    .sess-stat.expired, .sess-stat.revoked { color: var(--err); }
+    .sess-acts { display: flex; align-items: center; gap: var(--s2); }
+  </style>
+</head>
+<body class="on">
+  <header>
+    <div class="hdr-bar">
+      <p class="brand"><a href="./index.html" class="brand-name" style="text-decoration:none;color:inherit">Blacksmith</a></p>
+      <div class="hdr-actions">
+        <button id="connect" class="pri badge" type="button">Connect wallet</button>
+      </div>
+    </div>
+    <p id="note" role="status" aria-live="polite" aria-atomic="true"></p>
+  </header>
+
+  <main class="sess-page">
+    <section class="well sess-box" id="sessBox" aria-labelledby="sess-k">
+      <div class="field-head">
+        <h1 id="sess-k" class="kicker" style="margin:0">Session keys</h1>
+        <span class="mono muted" id="aa">-</span>
+      </div>
+      <p class="muted" style="margin:0">Inspect Kernel v2 <span class="mono">SessionKeyValidator</span> state for your connected smart account and revoke active or expired session keys directly via <span class="mono">EntryPoint.handleOps</span>.</p>
+      <div class="ig">
+        <input id="sessIn" type="text" placeholder="0x… session key address" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Session key address" aria-describedby="sessErr" />
+        <button id="sessCheck" type="button">Check</button>
+      </div>
+      <p id="sessErr" class="err" hidden></p>
+      <ul id="sessList" class="sess-list"></ul>
+      <p id="sessEmpty" class="muted" style="margin:0">Connect the owner wallet and paste a session key address to inspect its on-chain status or revoke it.</p>
+    </section>
+  </main>
+
+  <script type="module" src="./sessions-ui.mjs"></script>
+</body>
+</html>

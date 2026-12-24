@@ -10,6 +10,7 @@ import {
   encodeCreateAccount,
   encodeGetAccountAddress,
   hasCode,
+  isAddress,
   parseAmt,
   parseRpcJson,
 } from '../kernel.mjs';
@@ -259,7 +260,7 @@ async function deployToys(rpc, dest) {
       data: '0x' + bin + encodeToyCtor(spec.name, spec.symbol, spec.decimals, supply, dest),
     });
     const addr = rec.contractAddress;
-    if (!addr) throw new Error('ToyERC20 create missing contractAddress');
+    if (!isAddress(addr)) throw new Error('ToyERC20 receipt has an invalid contractAddress');
     addrs.push(addr);
   }
   return addrs;

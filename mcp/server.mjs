@@ -1,13 +1,48 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { TOOLS, callTool } from './tools.mjs';
+import { getTools, callTool } from './tools.mjs';
+import { resolveProfile } from './profiles.mjs';
+import { activeNamespace } from './namespace.mjs';
+
+let cliProfile;
+let cliNamespace;
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (arg === '--signerd' && process.argv[i + 1]) {
+    process.env.BLACKSMITH_SIGNERD_SOCK = process.argv[++i];
+  } else if (arg === '--profile' && process.argv[i + 1]) {
+    cliProfile = process.argv[++i];
+  } else if (arg.startsWith('--profile=')) {
+    cliProfile = arg.slice('--profile='.length);
+  } else if (arg === '--namespace' && process.argv[i + 1]) {
+    cliNamespace = process.argv[++i];
+  } else if (arg.startsWith('--namespace=')) {
+    cliNamespace = arg.slice('--namespace='.length);
+  }
+}
+
+let ACTIVE_PROFILE;
+try {
+  ACTIVE_PROFILE = resolveProfile(cliProfile);
+  const namespace = activeNamespace(cliNamespace);
+  if (namespace) process.env.BLACKSMITH_NAMESPACE = namespace;
+  else delete process.env.BLACKSMITH_NAMESPACE;
+} catch (e) {
+  process.stderr.write(((e && e.message) || String(e)) + '\n');
+  process.exit(1);
+}
+const ADVERTISED_TOOLS = getTools(ACTIVE_PROFILE);
 
 const SERVER_INFO = { name: 'blacksmith-v1-wallet', version: '0.2.0' };
 const INSTRUCTIONS = [
-  'Blacksmith wallet (Kernel 0.2.1 through 0.2.4, new accounts 0.2.4, EntryPoint v0.6 on Ethereum and Base).',
+  'Blacksmith wallet (Kernel 0.2.1 through 0.2.4 / EntryPoint v0.6 default, plus ERC-7579 / Kernel v3 / EntryPoint v0.7 adapter on Ethereum, Base, Arbitrum, Optimism, and Polygon).',
   'Reads and drafts over JSON-RPC. Signing uses a local encrypted keystore and Kernel v2 session keys; private keys never appear in tool results.',
   'submit_userop is dry-run unless live:true and policy.json allows it. Direct EntryPoint.handleOps — no bundler. Prefer session keys for agent sends. The human page is the local freeze. A hosted copy can lag it.',
-].join(' ');
+  'PQ tools (pq_inspect_vault, pq_draft_intent, pq_explain_envelope, pq_simulate_envelope, pq_deliver_envelope) are strictly non-custodial: MCP never holds, unlocks, or signs with PQ keys.',
+  ACTIVE_PROFILE !== 'operator' && ACTIVE_PROFILE !== 'owner' ? `Active capability profile: ${ACTIVE_PROFILE}.` : '',
+]
+  .filter(Boolean)
+  .join(' ');
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
@@ -44,7 +79,7 @@ async function handle(msg) {
         if (isReq) reply(id, {});
         return;
       case 'tools/list':
-        if (isReq) reply(id, { tools: TOOLS });
+        if (isReq) reply(id, { tools: ADVERTISED_TOOLS });
         return;
       case 'resources/list':
         if (isReq) reply(id, { resources: [] });
@@ -61,7 +96,7 @@ async function handle(msg) {
           return;
         }
         try {
-          const text = await callTool(name, args || {});
+          const text = await callTool(name, args || {}, { profile: ACTIVE_PROFILE });
           reply(id, { content: [{ type: 'text', text }] });
         } catch (e) {
           if (e && e.code === -32602) {

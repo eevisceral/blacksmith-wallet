@@ -345,13 +345,9 @@ if (busy.maxPriorityFeePerGas !== 10n ** 9n) {
   process.exit(1);
 }
 const one = opGas(1);
-const floor = one.callGasLimit + one.verificationGasLimit + one.preVerificationGas + 100000n;
-if (outerHandleOpsGas(one, '0x30d40') !== floor) {
-  console.error('FAIL a low gas estimate must not undercut the UserOp gas limits');
-  process.exit(1);
-}
-if (outerHandleOpsGas(one, '0x1e8480') !== 2000000n + 50000n) {
-  console.error('FAIL a high gas estimate keeps its 50000 margin');
+if (outerHandleOpsGas(one) !== 1074286n ||
+    outerHandleOpsGas({ ...one, verificationGasLimit: 1000000n }) !== 2485397n) {
+  console.error('FAIL outer gas must cover validation and leave enough gas for EntryPoint v0.6 innerHandleOp');
   process.exit(1);
 }
 const owner = '0x1111111111111111111111111111111111111111';
@@ -642,7 +638,7 @@ if (!skill.includes('this page’s factory') || !skill.includes('Legacy factory'
   process.exit(1);
 }
 if (!skill.includes('eth_call') || !skill.includes('handleOps')) {
-  console.error('FAIL SKILL.md must simulate handleOps');
+  console.error('FAIL SKILL.md must document execution checks and handleOps');
   process.exit(1);
 }
 {
@@ -1358,12 +1354,12 @@ if (!readFileSync(join(dir, 'build.mjs'), 'utf8').includes('chunk') || !readFile
 }
 {
   const send = readFileSync(join(dir, 'send.mjs'), 'utf8');
-  if (!send.includes('eth_call') || !send.includes('ACCOUNT_FACTORY')) {
-    console.error('FAIL send must simulate handleOps and create on this page’s factory');
+  if (!send.includes('executionRevert') || !send.includes('ACCOUNT_FACTORY')) {
+    console.error('FAIL send must check Kernel execution and create on this page’s factory');
     process.exit(1);
   }
-  if (!send.includes('classifyHandleOpsRevert') || send.includes("sim.kind !== 'prefund'") || !send.includes("sim.kind === 'sig'")) {
-    console.error('FAIL send must retry eth_sign only on AA24 / signature miss');
+  if (send.includes('simulateOp') || send.includes("'eth_estimateGas'") || send.includes("'eth_sign'")) {
+    console.error('FAIL send must keep the signed UserOp out of RPC preflight');
     process.exit(1);
   }
   if (send.includes('!eq(S.eoa(), eoa) || !eq(S.aa(), aa)')) {
@@ -1387,8 +1383,8 @@ if (!skill.includes('two accounts') || !skill.includes('older account') || !skil
   console.error('FAIL SKILL.md must document two-account rescue without a send-path switch');
   process.exit(1);
 }
-if (!skill.includes('AA24') || /On AA23 /.test(skill)) {
-  console.error('FAIL SKILL.md must retry eth_sign on AA24, not AA23');
+if (!skill.includes('AA24') || !skill.includes('Keep valid signatures out of RPC simulations')) {
+  console.error('FAIL SKILL.md must keep valid signatures out of RPC simulations');
   process.exit(1);
 }
 if (!readFileSync(join(dir, 'dev/smoke-fork.mjs'), 'utf8').includes('smoke-walkaway.mjs')) {
@@ -1491,8 +1487,24 @@ if (!wallet.includes('isAnvilFork: !cfg.baseRpc') || !wallet.includes('cfg.baseR
   eq('alchKey rpc skip', alchKey('http://127.0.0.1:8545'), '');
   eq('alchRpc', alchRpc('abc', 1), 'https://eth-mainnet.g.alchemy.com/v2/abc');
   eq('alchRpc base', alchRpc('abc', 8453), 'https://base-mainnet.g.alchemy.com/v2/abc');
+  const malformedAddresses = [aa + '00', aa.slice(0, -2), aa.slice(0, -1) + 'g', aa + '\n'];
+  for (const address of malformedAddresses) {
+    for (const encode of [
+      () => encodeExecute(address, 0n, '0x'),
+      () => encodeExecuteBatch([{ to: aa, value: 0n, data: '0x' }, { to: address, value: 0n, data: '0x' }]),
+    ]) {
+      try {
+        encode();
+        console.error('FAIL ABI encoder accepted an invalid destination');
+        process.exit(1);
+      } catch (error) {
+        if (!error.message.includes('20-byte Ethereum address')) throw error;
+      }
+    }
+  }
   const { rows, native } = rowsFromPortfolio(
     [
+      ...malformedAddresses.map((tokenAddress) => ({ tokenAddress, tokenBalance: '0x1' })),
       {
         network: 'eth-mainnet',
         tokenAddress: null,

@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "max_native_wei": "100000000000000000",
+  "max_erc20": {},
+  "allow_recipients": [
+    "0x0000000000000000000000000000000000000001"
+  ],
+  "require_dry_run_first": true,
+  "allow_arbitrary_calls": false,
+  "allow_unrestricted_session": false,
+  "require_signed_policy": false,
+  "require_simulation": true,
+  "deny_eip7702_recipients": true,
+  "windows": {
+    "1h": {
+      "max_native_wei": "20000000000000000",
+      "max_prefund_wei": "5000000000000000"
+    },
+    "24h": {
+      "max_native_wei": "50000000000000000",
+      "max_prefund_wei": "15000000000000000"
+    }
+  },
+  "rate_limits": {
+    "max_ops_per_hour": 12,
+    "max_ops_per_day": 60,
+    "min_seconds_between_ops": 30
+  },
+  "gas_limits": {
+    "max_fee_per_gas_wei": "50000000000",
+    "max_priority_fee_per_gas_wei": "3000000000",
+    "max_prefund_wei": "5000000000000000"
+  },
+  "default_session_ttl_seconds": 86400,
+  "max_session_ttl_seconds": 604800,
+  "allow_perpetual_session": false,
+  "circuit_breaker": {
+    "enabled": true,
+    "denial_window_seconds": 300,
+    "throttle_policy_denials": 3,
+    "max_policy_denials": 5,
+    "velocity_window_seconds": 60,
+    "throttle_ops_in_window": 6,
+    "max_ops_in_window": 10
+  }
+}

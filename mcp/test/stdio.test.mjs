@@ -1,16 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const serverPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
 
-function startServer() {
-  const child = spawn(process.execPath, [serverPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+function startServer(entry = serverPath) {
+  const child = spawn(process.execPath, [entry], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buf = '';
   const pending = new Map();
   const errors = [];
+  let failure;
+  const fail = (err) => {
+    failure ??= err;
+    for (const { reject } of pending.values()) reject(failure);
+    pending.clear();
+  };
+  child.on('error', fail);
+  child.stdin.on('error', fail);
+  child.on('close', (code, signal) => fail(new Error(`MCP server exited (${signal || code})`)));
   child.stdout.on('data', (d) => {
     buf += d;
     for (;;) {
@@ -21,7 +30,7 @@ function startServer() {
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.id != null && pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
+        pending.get(msg.id).resolve(msg);
         pending.delete(msg.id);
       } else if (msg.error) {
         errors.push(msg.error);
@@ -29,8 +38,9 @@ function startServer() {
     }
   });
   const call = (msg) => {
+    if (failure) return Promise.reject(failure);
     if (msg.id != null) {
-      const p = new Promise((resolve) => pending.set(msg.id, resolve));
+      const p = new Promise((resolve, reject) => pending.set(msg.id, { resolve, reject }));
       child.stdin.write(JSON.stringify(msg) + '\n');
       return p;
     }
@@ -71,6 +81,17 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
         'session',
         'sign_userop',
         'submit_userop',
+        'plan_userops',
+        'plan_status',
+        'delegation',
+        'freeze_all',
+        'telemetry',
+        'safety_attestation',
+        'pq_inspect_vault',
+        'pq_draft_intent',
+        'pq_explain_envelope',
+        'pq_simulate_envelope',
+        'pq_deliver_envelope',
       ],
     );
 
@@ -103,6 +124,32 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
     child.stdin.write('this is not json\n');
     await new Promise((r) => setTimeout(r, 200));
     assert.ok(errors.some((e) => e.code === -32700));
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('server namespace flag takes precedence over inherited namespace, including default', () => {
+  const probe = `
+    await import('./server.mjs');
+    const { activeNamespace } = await import('./namespace.mjs');
+    console.log(JSON.stringify(activeNamespace()));
+  `;
+  for (const [args, expected] of [[[], 'team'], [['--namespace=Ops'], 'ops'], [['--namespace', 'default'], '']]) {
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', probe, '--', serverPath, ...args], {
+      cwd: dirname(serverPath),
+      env: { ...process.env, BLACKSMITH_NAMESPACE: 'team' },
+      encoding: 'utf8',
+      input: '',
+    });
+    assert.equal(JSON.parse(output), expected);
+  }
+});
+
+test('stdio reports a failed server startup instead of waiting for a response', { timeout: 10000 }, async () => {
+  const { child, call } = startServer(join(dirname(serverPath), 'missing-server-for-test.mjs'));
+  try {
+    await assert.rejects(call({ jsonrpc: '2.0', id: 1, method: 'ping' }), /MCP server exited|EPIPE/);
   } finally {
     child.kill('SIGTERM');
   }

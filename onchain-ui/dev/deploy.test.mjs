@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rpcHostname, redactRpcLogs } from './rpc-logs.mjs';
 import assert from 'node:assert/strict';
 import { refuseDeploySecrets, parseDeployArgs, rpcForChain, forgeArgs } from './deploy.mjs';
 
@@ -39,4 +40,13 @@ test('deploy wrapper requires exclusive RPC and keystore for broadcast', () => {
   });
   assert.ok(!sim.args.includes('--broadcast'));
   assert.equal(sim.args[sim.args.indexOf('--chain-id') + 1], '1');
+});
+
+test('RPC diagnostics redact URL credentials and reflected credential fields', () => {
+  const url = 'https://test-user:test-password@rpc.example/v2/test-path-token?token=test-query-token#test-fragment';
+  assert.equal(rpcHostname(url), 'rpc.example');
+  const log = redactRpcLogs(`could not connect to ${url}: test-password test-path-token test-query-token test-fragment`, [url]);
+  assert.match(log, /rpc\.example/);
+  assert.doesNotMatch(log, /test-user|test-password|test-path-token|test-query-token|test-fragment/);
+  assert.equal(rpcHostname('invalid-secret'), '(invalid RPC URL)');
 });

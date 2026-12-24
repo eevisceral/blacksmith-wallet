@@ -55,7 +55,7 @@ function allowOwnerSession() {
   );
 }
 
-test('tool list is the original seven plus keystore session sign_userop submit_userop (11)', () => {
+test('22 tools in stable V1, roadmap and PQ order', () => {
   assert.deepEqual(TOOLS.map((t) => t.name), [
     'resolve_account',
     'get_balances',
@@ -68,6 +68,17 @@ test('tool list is the original seven plus keystore session sign_userop submit_u
     'session',
     'sign_userop',
     'submit_userop',
+    'plan_userops',
+    'plan_status',
+    'delegation',
+    'freeze_all',
+    'telemetry',
+    'safety_attestation',
+    'pq_inspect_vault',
+    'pq_draft_intent',
+    'pq_explain_envelope',
+    'pq_simulate_envelope',
+    'pq_deliver_envelope',
   ]);
 });
 
@@ -120,12 +131,15 @@ test('keystore file has no key bytes and cast refuses a weak or mislabeled file'
   light.crypto.kdfparams.n = 8192;
   writeFileSync(path, JSON.stringify(light) + '\n', { mode: 0o600 });
   assert.throws(() => castKeyAddress(path, pw), /N=262144/);
-  for (const [label, arg, ours] of [
-    ['empty', '0x', keccak256('0x')],
-    ['abc', '0x616263', keccak256(Buffer.from('abc'))],
+  for (const [label, arg, ours, golden] of [
+    ['empty', '0x', keccak256('0x'), '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470'],
+    ['abc', '0x616263', keccak256(Buffer.from('abc')), '0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45'],
   ]) {
-    const got = spawnSync('cast', ['keccak', arg], { encoding: 'utf8' }).stdout.trim();
-    assert.equal(ours, got.toLowerCase(), label);
+    assert.equal(ours, golden, label);
+    const castRes = spawnSync('cast', ['keccak', arg], { encoding: 'utf8' });
+    if (!castRes.error && castRes.status === 0) {
+      assert.equal(ours, castRes.stdout.trim().toLowerCase(), `${label} vs cast`);
+    }
   }
 });
 
@@ -174,7 +188,7 @@ test('live submit refuses public RPC, wrong chain, and initCode', () => {
   );
   assert.match(
     liveSubmitGuards({ exclusiveRpc: true, chain: 31337, rpcChainId: 31337, initCode: '0x', paymasterAndData: '0x' }),
-    /Ethereum \(1\) or Base/,
+    /Ethereum \(1\), Base \(8453\), Arbitrum \(42161\), Optimism \(10\), or Polygon \(137\)/,
   );
   assert.match(emptyOpFields({ initCode: '0x00ab', paymasterAndData: '0x' }), /initCode/);
   assert.match(emptyOpFields({ initCode: '0x', paymasterAndData: '0x1234' }), /paymasterAndData/);
@@ -323,7 +337,7 @@ test('passphrase file unlocks owner and session without the env var or a tty', a
   delete process.env.BLACKSMITH_KEYSTORE_PASS_FILE;
 });
 
-test('lifetime spend stops a second prefund and a stacked increaseAllowance', () => {
+test('lifetime spend caps prefunds and refuses increaseAllowance', () => {
   const dir = home();
   const pol = {
     missing: false,
@@ -354,11 +368,10 @@ test('lifetime spend stops a second prefund and a stacked increaseAllowance', ()
   assert.equal(JSON.parse(readFileSync(join(dir, 'spend.json'), 'utf8')).native, '1000', 'a retried commit counts once');
   writeFileSync(join(dir, 'spend.json'), JSON.stringify({ native: '2000', ops: { [h1]: true } }));
   assert.match(reserveSpend(op, h2, pol, true), /lifetime native/, 'a spend another process wrote to spend.json counts here');
-  const inc = (n) =>
-    '0x39509351' + DEST.slice(2).toLowerCase().padStart(64, '0') + BigInt(n).toString(16).padStart(64, '0');
-  const allowOp = { sender: AA, callData: encodeExecute(USDC, 0n, inc(60)) };
-  assert.equal(reserveSpend(allowOp, '0x' + '44'.repeat(32), pol), '');
-  assert.match(reserveSpend({ sender: AA, callData: encodeExecute(USDC, 0n, inc(50)) }, '0x' + '55'.repeat(32), pol), /allowance/);
+  assert.match(reserveSpend({ ...op, callGasLimit: 0n }, h3, pol), /lifetime native/,
+    'the outstanding h2 hold still counts on top of the external spend');
+  const increase = '0x39509351' + DEST.slice(2).toLowerCase().padStart(64, '0') + '3c'.padStart(64, '0');
+  assert.match(policyCheck({ sender: AA, callData: encodeExecute(USDC, 0n, increase) }, pol), /absolute amount/);
 });
 
 test('keystore rejects passphrase tool args', async () => {

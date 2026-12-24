@@ -144,13 +144,15 @@ const snap = await js(`(async () => {
   document.getElementById('destMe').click();
   document.getElementById('tab-activity').click();
   for (let i = 0; i < 100; i++) {
-    if (document.querySelectorAll('#hist li').length) break;
+    if (document.querySelectorAll('#hist li').length && empty?.hidden && document.getElementById('histMore')?.hidden) break;
     await sleep(200);
   }
   clearInterval(sampler);
   const activity = {
     hidden: document.getElementById('panel-activity').hidden,
     rows: document.querySelectorAll('#hist li').length,
+    emptyHidden: empty?.hidden,
+    moreHidden: document.getElementById('histMore')?.hidden,
     emptyText: empty?.textContent || '',
     falseEmpty: idleWhileEmpty && document.querySelectorAll('#hist li').length > 0,
     localShown: document.getElementById('histFork')?.hidden === false,
@@ -161,7 +163,7 @@ const snap = await js(`(async () => {
   const emptyOk = (activity.emptyText || '').includes('No activity yet. Token transfers, sends from this Kernel, and ETH received with no calldata show up here.');
   const pendHidden = document.getElementById('pendClear')?.hidden === true;
   const chainsHidden = document.getElementById('chains')?.hidden === true;
-  const ok = landingOk && copyOnLanding && cleared && pendHidden && emptyOk && chainsHidden && !activity.hidden && activity.rows > 0 && !activity.falseEmpty && activity.localShown && skillOk && thirdParty7702 === 'warned';
+  const ok = landingOk && copyOnLanding && cleared && pendHidden && emptyOk && chainsHidden && !activity.hidden && activity.rows > 0 && !activity.falseEmpty && activity.emptyHidden && activity.moreHidden && activity.localShown && skillOk && thirdParty7702 === 'warned';
   return { ok, landingOk, copyOnLanding, connected, max, cleared, pendHidden, chainsHidden, emptyOk, activity, skillOk, thirdParty7702 };
 })()`);
 

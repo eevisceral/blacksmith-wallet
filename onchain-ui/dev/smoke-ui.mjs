@@ -12,13 +12,17 @@ import {
   pageHostFromLocation,
 } from '../kernel.mjs';
 import { ANVIL_EOA, USDC, jrpc, waitForRpc } from './seed.mjs';
-import { serveHtml, serveUiRoot } from './serve.mjs';
+import { scriptJson, serveHtml, serveUiRoot } from './serve.mjs';
 import { launchChrome } from './chrome.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const uiRoot = join(here, '..');
 const RPC = process.env.FORK_RPC || 'http://127.0.0.1:8545';
-const BASE_RPC = process.env.BASE_RPC || 'http://127.0.0.1:8546';
+// BASE_RPC may be the live upstream used to seed Anvil.
+const localRpc = /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/?$/i;
+const BASE_RPC = process.env.BASE_FORK_RPC ||
+  (localRpc.test(process.env.BASE_RPC) ? process.env.BASE_RPC : 'http://127.0.0.1:8546');
+if (!localRpc.test(RPC) || !localRpc.test(BASE_RPC)) fail('UI smoke requires local Ethereum and Base forks');
 const UNI = '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984';
 const FAKE_HOST = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SKIP_LOG_SCAN = 9e15;
@@ -30,7 +34,7 @@ function fail(reason) {
 
 function serveUi(fork) {
   const wallet = readFileSync(join(here, 'injected-wallet.js'), 'utf8');
-  const boot = `<script>window.__V1_FORK__=${JSON.stringify(fork)};try{localStorage.setItem('v1w-rpc-1',window.__V1_FORK__.rpc);if(window.__V1_FORK__.baseRpc)localStorage.setItem('v1w-rpc-8453',window.__V1_FORK__.baseRpc)}catch{}</script><script>${wallet}</script>`;
+  const boot = `<script>window.__V1_FORK__=${scriptJson(fork)};try{localStorage.setItem('v1w-rpc-1',window.__V1_FORK__.rpc);if(window.__V1_FORK__.baseRpc)localStorage.setItem('v1w-rpc-8453',window.__V1_FORK__.baseRpc)}catch{}</script><script>${wallet}</script>`;
   return serveUiRoot({
     uiRoot,
     patchIndexHtml: (html) =>
@@ -42,30 +46,34 @@ function serveUi(fork) {
 }
 
 async function withChrome(url, extraArgs, fn) {
-  const dbg = 20000 + (Date.now() % 20000) + Math.floor(Math.random() * 50);
-  const chrome = launchChrome('v1w-ui-', [`--remote-debugging-port=${dbg}`, ...extraArgs, url]);
+  // Let Chrome reserve a free port and attach before navigating. File URLs
+  // can be normalized by the browser and aren't reliable target identifiers.
+  const chrome = launchChrome('v1w-ui-', ['--remote-debugging-port=0', ...extraArgs, 'about:blank']);
   let ws;
   const pending = new Map();
   const waiters = [];
   try {
     let wsUrl = '';
     const t0 = Date.now();
-    while (Date.now() - t0 < 8000) {
+    let lastError = '';
+    while (Date.now() - t0 < 20000) {
+      if (chrome.child.exitCode != null) throw new Error('Chrome exited with code ' + chrome.child.exitCode);
       try {
+        const dbg = Number(readFileSync(join(chrome.profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
         const pages = await fetch('http://127.0.0.1:' + dbg + '/json/list', { signal: AbortSignal.timeout(500) }).then((r) => r.json());
-        const want = url.split('#')[0];
         const page = (pages || []).find(
-          (p) => p.type === 'page' && p.webSocketDebuggerUrl && String(p.url || '').startsWith(want)
+          (p) => p.type === 'page' && p.webSocketDebuggerUrl && p.url === 'about:blank'
         );
         if (page) {
           wsUrl = page.webSocketDebuggerUrl;
           break;
         }
-      } catch {
+      } catch (e) {
+        lastError = e.message;
       }
       await new Promise((r) => setTimeout(r, 150));
     }
-    if (!wsUrl) fail('chrome DevTools not listening');
+    if (!wsUrl) throw new Error('Chrome DevTools did not become ready. ' + lastError);
     ws = new WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
       ws.addEventListener('open', resolve);
@@ -119,6 +127,9 @@ async function withChrome(url, extraArgs, fn) {
     };
     await send('Runtime.enable');
     await send('Page.enable');
+    const navigation = await send('Page.navigate', { url });
+    if (navigation.errorText) throw new Error('Navigation failed. ' + navigation.errorText);
+    await waitJs(`location.href !== 'about:blank' && document.readyState === 'complete'`);
     await fn({ js, waitJs, send, waitEvent });
   } finally {
     try {
@@ -129,31 +140,48 @@ async function withChrome(url, extraArgs, fn) {
   }
 }
 
-async function main() {
-  try {
-    await waitForRpc(RPC, 8);
-  } catch {
-    fail('start node onchain-ui/dev/run.mjs first');
-  }
-  if (Number(await jrpc(RPC, 'eth_chainId', [])) !== 1) fail('ETH fork chainId want 1');
+async function smokeSessions(origin) {
+  await withChrome(origin + '/sessions.html', [], async ({ js, waitJs, send }) => {
+    // Direct the session page's public reads to the local fork only.
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      const listeners = {};
+      window.testChain = '0x99';
+      window.ethereum = {
+        on: (name, fn) => { listeners[name] = fn; },
+        request: async ({method}) => {
+          if (method === 'eth_chainId') return window.testChain;
+          if (['eth_accounts', 'eth_requestAccounts'].includes(method)) return ['${ANVIL_EOA}'];
+          throw new Error('Unexpected method ' + method);
+        },
+      };
+      window.changeWallet = () => listeners.accountsChanged([]);
+      const localFetch = window.fetch.bind(window);
+      window.fetch = (url, options) => {
+        if (window.failReads) throw new Error('Session read unavailable');
+        return localFetch(${JSON.stringify(RPC)}, options);
+      };
+    ` });
+    await send('Page.reload');
+    await waitJs(`window.testChain && document.readyState === 'complete' && !!document.getElementById('connect').onclick`);
+    await js(`document.getElementById('connect').click()`);
+    await waitJs(`document.getElementById('note').textContent.includes('Switch to Ethereum or Base')`);
+    await js(`window.testChain = '0x1'; document.getElementById('connect').click()`);
+    await waitJs(`document.getElementById('aa').title.length === 42`, 30000);
+    await js(`window.failReads = true; document.getElementById('sessIn').value = '${ANVIL_EOA}'; document.getElementById('sessCheck').click()`);
+    await waitJs(`document.getElementById('sessList').textContent.includes('Read failed')`);
+    await js('window.changeWallet()');
+    await waitJs(`!document.getElementById('aa').title && !document.getElementById('sessList').children.length`);
+  });
+  console.log('ok session network, unavailable reads and wallet changes');
+}
 
+async function smokeFile() {
   const distPath = join(uiRoot, 'dist/index.html');
   const dist = readFileSync(distPath, 'utf8');
   if (!dist.includes('Your smart account') || dist.includes('src="./app.mjs"')) fail('dist freeze is not inlined');
 
-  const w3 = pageHostFromLocation({ protocol: 'web3:', host: FAKE_HOST, pathname: '/' });
-  if (!w3 || w3.addr !== FAKE_HOST || w3.chain !== 1) fail('web3:// parse ' + JSON.stringify(w3));
-  for (const url of [`https://${FAKE_HOST}.1.w3link.io/`, `https://${FAKE_HOST}.w3eth.io/`]) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(12000), redirect: 'follow' });
-      console.log('ok public gateway', url, r.status);
-    } catch (e) {
-      console.log('skip public gateway', url, (e && e.message) || e);
-    }
-  }
-
-  await withChrome(pathToFileURL(distPath).href, ['--allow-file-access-from-files'], async ({ js, waitJs }) => {
-    await waitJs(`document.getElementById('connectLand') && document.title`);
+  await withChrome(pathToFileURL(distPath).href, ['--allow-file-access-from-files'], async ({ js, waitJs, send }) => {
+    await waitJs(`document.readyState === 'complete' && document.getElementById('connectLand') && document.title`);
     const snap = await js(`({
       title: document.title,
       connect: !!document.getElementById('connectLand'),
@@ -167,10 +195,43 @@ async function main() {
     if (!snap.connect || !snap.skill) fail('file:// missing Connect or inlined SKILL.md');
     if (!snap.pending || !snap.liveHidden) fail('file:// host well should stay pending');
     if (!snap.save || !snap.castHidden) fail('file:// Save missing or fetch command shown');
+    await send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    const reduced = await js(`matchMedia('(prefers-reduced-motion: reduce)').matches &&
+      ['[data-fold][aria-controls$=Body]', '[data-fold][aria-controls$=Box]'].every(selector => {
+        const buttons = document.querySelectorAll(selector);
+        return buttons.length > 0 && [...buttons].every(button =>
+          getComputedStyle(button, '::after').transitionDuration === '0s');
+      })`);
+    if (!reduced) fail('PQ disclosures must respect reduced motion');
     await js(`document.getElementById('hostSave').click()`);
     await waitJs(`(document.getElementById('note')?.textContent || '').includes('Saved v1.html')`);
   });
   console.log('ok file:// freeze');
+  return dist;
+}
+
+async function main() {
+  const dist = await smokeFile();
+  if (process.argv.includes('--file-only')) return;
+  try {
+    await waitForRpc(RPC, 8);
+  } catch {
+    fail('start node onchain-ui/dev/run.mjs first');
+  }
+  if (Number(await jrpc(RPC, 'eth_chainId', [])) !== 1) fail('ETH fork chainId want 1');
+
+  const w3 = pageHostFromLocation({ protocol: 'web3:', host: FAKE_HOST, pathname: '/' });
+  if (!w3 || w3.addr !== FAKE_HOST || w3.chain !== 1) fail('web3:// parse ' + JSON.stringify(w3));
+  for (const url of [`https://${FAKE_HOST}.1.w3link.io/`, `https://${FAKE_HOST}.w3eth.io/`]) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(12000), redirect: 'follow' });
+      console.log('public gateway probe', url, r.status);
+    } catch (e) {
+      console.log('skip public gateway', url, (e && e.message) || e);
+    }
+  }
 
   const gw = await serveHtml(dist);
   const gwHost = `${FAKE_HOST}.1.w3link.io`;
@@ -217,6 +278,7 @@ async function main() {
     rpcEth: RPC,
   });
   try {
+    await smokeSessions(ui.origin);
     await withChrome(`http://127.0.0.1:${ui.port}/`, [], async ({ js, waitJs, send, waitEvent }) => {
       // Wait for the deferred app.mjs module to load and wire up connectLand before clicking.
       await waitJs(`document.readyState === 'complete' && !!document.getElementById('connectLand')`);

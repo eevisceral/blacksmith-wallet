@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KERNEL_FACTORY, encodeGetAccountAddress, pageHostFromLocation } from '../kernel.mjs';
 import { ANVIL_EOA, jrpc, waitForRpc, forkMinedFromBlock } from './seed.mjs';
-import { serveHtml } from './serve.mjs';
+import { scriptJson, serveHtml } from './serve.mjs';
 import { launchChrome } from './chrome.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -103,7 +103,7 @@ async function deployHost(dist, n, contractsDir) {
 
 function injectHosted(html, fork) {
   const wallet = readFileSync(join(here, 'injected-wallet.js'), 'utf8');
-  const boot = `<script>window.__V1_FORK__=${JSON.stringify(fork)};try{localStorage.setItem('v1w-rpc-1',window.__V1_FORK__.rpc)}catch{}</script><script>${wallet}</script><script>
+  const boot = `<script>window.__V1_FORK__=${scriptJson(fork)};try{localStorage.setItem('v1w-rpc-1',window.__V1_FORK__.rpc)}catch{}</script><script>${wallet}</script><script>
 window.addEventListener('load',async()=>{
   const b=document.getElementById('connectLand');
   if(b && !document.body.classList.contains('on')) b.click();
