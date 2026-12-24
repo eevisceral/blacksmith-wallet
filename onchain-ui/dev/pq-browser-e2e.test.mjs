@@ -556,7 +556,8 @@ test('Live Browser E2E: dist/index.html + injected EIP-1193 wallet + 127.0.0.1 p
         document.getElementById('pqSignerToken').value = ${JSON.stringify(daemon.bearerToken)};
         document.getElementById('pqHandoffBtn').click();
       })()`);
-      await waitJs(`(document.getElementById('pqSignedIn')?.value || '').includes('"signatures"')`, 20000);
+      // Match the signer handoff deadline in pq-bridge.mjs on CPU-constrained runners.
+      await waitJs(`(document.getElementById('pqSignedIn')?.value || '').includes('"signatures"')`, 120000);
       assert.equal(daemon.getApprovals(), 1, 'daemon TerminalApprover must be invoked exactly once');
       const signedEnvelopeText = await js(`document.getElementById('pqSignedIn').value`);
 
