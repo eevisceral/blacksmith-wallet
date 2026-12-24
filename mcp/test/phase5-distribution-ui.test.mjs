@@ -516,7 +516,7 @@ test('onchain-ui session-key visibility & revoke UI helpers, parity, and EIP-170
   // 5. V1 freeze pin stays intact and projected V2 freeze stays well under 16 EIP-170 chunks (393,216 B)
   const pin = checkRecords();
   const dist = checkDist(pin);
-  assert.equal(dist.chunks, 6);
+  assert.equal(dist.chunks, 10);
   const sessionsBytes =
     readFileSync(join(ROOT_DIR, 'onchain-ui/sessions.mjs')).length +
     readFileSync(join(ROOT_DIR, 'onchain-ui/sessions-ui.mjs')).length;

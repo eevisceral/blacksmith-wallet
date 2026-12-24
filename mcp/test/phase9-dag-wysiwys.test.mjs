@@ -719,7 +719,7 @@ test('signerd verifies WYSIWYS summaryHash before signing and serves DAG plan IP
   assert.equal(aborted.status, PLAN_STATUSES.ABORTED);
 
   // 7. explain_userop includes WYSIWYS summaryHash
-  const explained = await callTool('explain_userop', { userOp: op, chain: 1 });
+  const explained = await callTool('explain_userop', { userOp: op, chain: 1, rpc: rpcUrl });
   assert.match(explained, /WYSIWYS summaryHash: 0x[0-9a-f]{64}/);
 });
 

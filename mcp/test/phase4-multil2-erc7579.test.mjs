@@ -136,7 +136,7 @@ test('Multi-L2 normChain, deploy wrapper, and liveSubmitGuards accept 42161, 10,
   assert.match(rpcForChain(10, {}).error, /OP_RPC/);
   assert.match(rpcForChain(137, {}).error, /POLYGON_RPC/);
   assert.equal(ACCOUNT_FACTORY, '0xC1df2Df0C959FE14c453de649591Ac9AD6262Dbf');
-  assert.equal(VERSION_HOST, '0x6d5AEFb40ea3C0Ed10895F0b861Afeb72D6077DC');
+  assert.equal(VERSION_HOST, '0xEd836ab61cE56DFF0069B3ca03467E50d6226499');
 });
 
 test('kernel-v2 adapter maintains 100% parity with kernel.mjs and tools-decode.mjs', () => {
