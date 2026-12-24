@@ -2,7 +2,7 @@
 import { createInterface } from 'node:readline';
 import { getTools, callTool } from './tools.mjs';
 import { resolveProfile } from './profiles.mjs';
-import { normalizeNamespace } from './namespace.mjs';
+import { activeNamespace } from './namespace.mjs';
 
 let cliProfile;
 let cliNamespace;
@@ -22,15 +22,11 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 
 let ACTIVE_PROFILE;
-let ACTIVE_NAMESPACE = '';
 try {
   ACTIVE_PROFILE = resolveProfile(cliProfile);
-  if (cliNamespace !== undefined) {
-    ACTIVE_NAMESPACE = normalizeNamespace(cliNamespace);
-    if (ACTIVE_NAMESPACE) process.env.BLACKSMITH_NAMESPACE = ACTIVE_NAMESPACE;
-  } else {
-    ACTIVE_NAMESPACE = normalizeNamespace(process.env.BLACKSMITH_NAMESPACE || '');
-  }
+  const namespace = activeNamespace(cliNamespace);
+  if (namespace) process.env.BLACKSMITH_NAMESPACE = namespace;
+  else delete process.env.BLACKSMITH_NAMESPACE;
 } catch (e) {
   process.stderr.write(((e && e.message) || String(e)) + '\n');
   process.exit(1);

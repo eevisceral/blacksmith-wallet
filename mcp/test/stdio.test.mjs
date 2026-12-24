@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -116,5 +116,22 @@ test('stdio handshake, tools/list, tools/call, error shapes', async () => {
     assert.ok(errors.some((e) => e.code === -32700));
   } finally {
     child.kill('SIGTERM');
+  }
+});
+
+test('server namespace flag takes precedence over inherited namespace, including default', () => {
+  const probe = `
+    await import('./server.mjs');
+    const { activeNamespace } = await import('./namespace.mjs');
+    console.log(JSON.stringify(activeNamespace()));
+  `;
+  for (const [args, expected] of [[[], 'team'], [['--namespace=Ops'], 'ops'], [['--namespace', 'default'], '']]) {
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', probe, '--', serverPath, ...args], {
+      cwd: dirname(serverPath),
+      env: { ...process.env, BLACKSMITH_NAMESPACE: 'team' },
+      encoding: 'utf8',
+      input: '',
+    });
+    assert.equal(JSON.parse(output), expected);
   }
 });
