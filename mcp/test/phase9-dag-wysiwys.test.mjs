@@ -5,6 +5,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ENTRY_POINT,
+  USER_OP_TOPIC,
   encodeExecute,
   encodeExecuteBatch,
   encodeTransfer,
@@ -892,3 +894,28 @@ test('resuming an independent approval does not retry a failed step', async (t) 
   assert.equal(resumed.failed_step, 'first');
   assert.equal(resumed.error, 'submission failed');
 });
+
+for (const success of [true, false]) {
+  test(`plan waits for the matching operation event (success=${success}) without resubmitting`, async t => {
+    const { dir } = withTempHome(t);
+    let receipt = null;
+    let sends = 0;
+    const opts = {
+      policy: makePolicy(), homeDir: dir, live: true,
+      executeStep: async () => { sends++; return { status: 'submitted', txHash: TX_OK }; },
+      jrpcFn: async () => receipt,
+    };
+    const plan = createPlan({ chain: 1, steps: [{ step_id: 'pay', user_op: makeOp() }] }, opts);
+    const run = () => runPlan(plan.plan_id, opts);
+    assert.equal((await run()).status, PLAN_STATUSES.PAUSED);
+    assert.equal((await run()).status, PLAN_STATUSES.PAUSED);
+    receipt = { transactionHash: TX_OK, status: '0x1', logs: [] };
+    await assert.rejects(run, /matching UserOperationEvent/);
+    receipt.logs.push({
+      address: ENTRY_POINT, topics: [USER_OP_TOPIC, plan.steps[0].user_op_hash],
+      data: '0x' + [0, Number(success), 12, 1].map(v => v.toString(16).padStart(64, '0')).join(''),
+    });
+    assert.equal((await run()).status, success ? PLAN_STATUSES.COMPLETED : PLAN_STATUSES.FAILED);
+    assert.equal(sends, 1);
+  });
+}

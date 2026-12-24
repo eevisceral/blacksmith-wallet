@@ -86,7 +86,6 @@ async function waitForAnvil(url) {
 
 function ensureSignerBinary() {
   const debugBin = join(repoRoot, 'signer/target/debug/blacksmith-signer');
-  if (existsSync(debugBin)) return debugBin;
   execFileSync('cargo', ['build', '--locked', '-p', 'pq-cli'], {
     cwd: join(repoRoot, 'signer'),
     stdio: 'pipe',
@@ -97,9 +96,7 @@ function ensureSignerBinary() {
 
 function ensureContractsBuilt() {
   const artifact = join(repoRoot, 'contracts-pq/out/SLHDSASHA2128sOpt.sol/SLHDSASHA2128sOpt.json');
-  if (!existsSync(artifact)) {
-    execFileSync(FORGE, ['build'], { cwd: join(repoRoot, 'contracts-pq'), stdio: 'pipe' });
-  }
+  execFileSync(FORGE, ['build'], { cwd: join(repoRoot, 'contracts-pq'), stdio: 'pipe' });
   assert.ok(existsSync(artifact), 'contracts-pq artifacts missing');
 }
 

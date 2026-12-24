@@ -250,7 +250,7 @@ test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash a
       return '0x' + (2n * 10n ** 18n).toString(16);
     }
     if (method === 'eth_call') {
-      if (params[1] === H1) tags.push(params[1]);
+      if (params[1]?.blockHash === H1) tags.push(params[1]);
       const sel = params[0].data.slice(0, 10);
       if (sel === VAULT_SELECTORS.vaultState) {
         return (
@@ -308,7 +308,7 @@ test('inspectVaultAtPinnedBlock decodes PQVault state pinned to one block hash a
   assert.equal(res.state.recoveryActive, false);
   assert.equal(res.evidence.state, EVIDENCE_STATE.VERIFIED);
   assert.equal(res.evidence.corroborated, true);
-  assert.ok(tags.length >= 6 && tags.every((t) => t === H1));
+  assert.ok(tags.length >= 6 && tags.every((t) => t.blockHash === H1 && t.requireCanonical === true));
 });
 
 test('checkGasBounds enforces ordinary and heavy ceilings', () => {

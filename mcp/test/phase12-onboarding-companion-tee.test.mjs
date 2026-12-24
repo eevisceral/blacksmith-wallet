@@ -189,6 +189,16 @@ test('Phase 12 onboarding: 5-IDE MCP snippets, unified blacksmith-mcp init, and 
   assert.equal(w1.userOpHash, w2.userOpHash);
   assert.equal(w1.wysiwys.summaryHash, w2.wysiwys.summaryHash);
 
+  for (const [name, flag] of [['keystore.json', '--generate-owner'], ['relayer.keystore.json', '--generate-relayer']]) {
+    const path = join(homeDir, name);
+    writeFileSync(path, 'original');
+    await assert.rejects(
+      () => runInit(['--non-interactive', '--home', homeDir, '--force', flag], { stdout: () => {}, interactive: false }),
+      /Keystore already exists/,
+    );
+    assert.equal(readFileSync(path, 'utf8'), 'original');
+  }
+
   // Invalid chain / IDE rejected cleanly
   await assert.rejects(
     () => runInit(['--non-interactive', '--home', homeDir, '--chain', 'mars-testnet'], { stdout: () => {}, interactive: false }),
@@ -666,6 +676,9 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
     },
   );
   assert.equal(verifySafetyAttestation(att).ok, true);
+  const disk = verifySafetyAttestation(att, { verifyFilesOnDisk: true });
+  assert.equal(disk.ok, false);
+  assert.equal(disk.checks.diskFilesValid, false);
 
   // Missing client quote rejected by server mutual attestation
   await assert.rejects(

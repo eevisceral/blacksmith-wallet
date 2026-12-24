@@ -189,6 +189,7 @@ test('W02 transport schemas & deployment manifest validator enforce strict bound
       validateSignedEnvelope({
         version: PROTOCOL_VERSION,
         opHex: VECTORS.operations.paySingle.hex,
+        operationId: intent.operationId,
         signatures: [dummySigHex, dummySigHex],
       }),
     { code: 'INVALID_SIG_COUNT' }
@@ -208,9 +209,10 @@ test('W02 transport schemas & deployment manifest validator enforce strict bound
   assert.equal(desc.chainId, 1);
 
   const payment = { version: PROTOCOL_VERSION, opHex: intent.opHex };
+  assert.throws(() => validateSignedEnvelope({ ...payment, signatures: [dummySigHex] }), { code: 'INVALID_SCHEMA' });
   for (const [validate, payload, cap] of [
     [validateUnsignedIntent, payment, TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES],
-    [validateSignedEnvelope, { ...payment, signatures: [dummySigHex] }, TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES],
+    [validateSignedEnvelope, { ...payment, operationId: intent.operationId, signatures: [dummySigHex] }, TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES],
     [validateAccountDescriptor, desc, TRANSPORT_LIMITS.ACCOUNT_DESCRIPTOR_MAX_BYTES],
   ]) {
     const value = { ...payload, note: '€' };

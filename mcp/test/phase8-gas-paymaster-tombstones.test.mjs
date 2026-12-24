@@ -322,12 +322,12 @@ test('Phase 8: allowlisted paymaster enforces validity window, payload size, per
   assert.match(policyEvaluate(bigDataOp, pol, { now: nowMs }).reason, /max_paymaster_data_bytes/);
 
   // Outside validity window (before valid_after or after per-entry valid_until)
-  const validOp = makeOp({ paymasterAndData: PAYMASTER_A + '11223344' });
+  const validOp = makeOp({ maxFeePerGas: 5_000_000_000n, paymasterAndData: PAYMASTER_A + '11223344' });
   assert.match(policyEvaluate(validOp, pol, { now: (nowSec - 120) * 1000 }).reason, /not valid until/);
   assert.match(policyEvaluate(validOp, pol, { now: (nowSec + 1801) * 1000 }).reason, /expired/);
 
-  // Exceeds per-paymaster max_sponsor_wei_per_op (prefund = 300k * 12 gwei = 3.6e15 > 3.5e15)
-  const expensiveOp = makeOp({ paymasterAndData: PAYMASTER_A + '11223344', maxFeePerGas: 12_000_000_000n });
+  // Exceeds per-paymaster max_sponsor_wei_per_op (prefund = 600k * 6 gwei = 3.6e15 > 3.5e15)
+  const expensiveOp = makeOp({ paymasterAndData: PAYMASTER_A + '11223344', maxFeePerGas: 6_000_000_000n });
   assert.match(policyEvaluate(expensiveOp, pol, { now: nowMs }).reason, /max_sponsor_wei_per_op/);
 
   // Valid sponsored op passes even though Kernel max_native_wei is only 10_000 wei (prefund is sponsored!)
@@ -347,9 +347,9 @@ test('Phase 8: allowlisted paymaster enforces validity window, payload size, per
   );
 
   // Rolling sponsorship window: 2 ops * 3e15 = 6e15 <= 6.5e15 pass; 3rd op (9e15 > 6.5e15) rejected
-  const op1 = makeOp({ nonce: 1n, paymasterAndData: PAYMASTER_A + '01' });
-  const op2 = makeOp({ nonce: 2n, paymasterAndData: PAYMASTER_A + '02' });
-  const op3 = makeOp({ nonce: 3n, paymasterAndData: PAYMASTER_A + '03' });
+  const op1 = makeOp({ maxFeePerGas: 5_000_000_000n, nonce: 1n, paymasterAndData: PAYMASTER_A + '01' });
+  const op2 = makeOp({ maxFeePerGas: 5_000_000_000n, nonce: 2n, paymasterAndData: PAYMASTER_A + '02' });
+  const op3 = makeOp({ maxFeePerGas: 5_000_000_000n, nonce: 3n, paymasterAndData: PAYMASTER_A + '03' });
   assert.equal(reserveSpend(op1, hashUserOp(op1, 1), pol, true, { chainId: 1, now: nowMs }), '');
   assert.equal(reserveSpend(op2, hashUserOp(op2, 1), pol, true, { chainId: 1, now: nowMs + 1000 }), '');
   const err3 = reserveSpend(op3, hashUserOp(op3, 1), pol, true, { chainId: 1, now: nowMs + 2000 });
@@ -747,5 +747,21 @@ test('Phase 8 PBT: tombstone and epoch monotonicity never permit any revoked or 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('legacy balances carry forward once and a new approval can clear an allowance', async () => {
+  const { buildLifetimeBook } = await import('../spend-ledger.mjs');
+  const legacy = { native: 50n, spent: { t: 50n }, allow: { t: { s: 30n } }, ops: { old: true } };
+  const entries = [
+    { opHash: 'old', native: '20', spent: [['t', '20']] },
+    { opHash: 'new', native: '10', spent: [['t', '10']], allow: [['t', 's', '0', 'set']] },
+  ];
+  const first = buildLifetimeBook(entries, legacy);
+  const second = buildLifetimeBook(entries, first);
+  for (const book of [first, second]) {
+    assert.equal(book.native, 60n);
+    assert.equal(book.spent.t, 60n);
+    assert.equal(book.allow.t.s, 0n);
   }
 });

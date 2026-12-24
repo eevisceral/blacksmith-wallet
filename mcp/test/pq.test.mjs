@@ -112,6 +112,10 @@ function makeRpcStub({ stale = false, chainId = '0x1', deployed = true, callReve
 }
 
 test('pq_draft_intent and pq_explain_envelope round-trip PAY and ROTATE with BKVPK001 possession proofs', async () => {
+  await assert.rejects(() => callTool('pq_draft_intent', {
+    op_kind: 'PAY', vault: VAULT, key_epoch: 1, sequence: 0,
+    legs: [{ recipient: RECIPIENT, amount_wei: Number.MAX_SAFE_INTEGER + 1 }],
+  }), /safe integer/);
   const draftedPay = JSON.parse(
     await callTool('pq_draft_intent', {
       op_kind: 'PAY',
@@ -220,7 +224,7 @@ test('PQ MCP tools reject secrets in tool args, unsigned envelopes, stale/degrad
     await assert.rejects(
       () =>
         callTool('pq_simulate_envelope', {
-          envelope: { version: PROTOCOL_VERSION, opHex: makeSignedPayEnvelope().opHex, signatures: [] },
+          envelope: { ...makeSignedPayEnvelope(), signatures: [] },
           rpc: 'http://127.0.0.1:18545',
         }),
       /requires exactly 1 signature/i

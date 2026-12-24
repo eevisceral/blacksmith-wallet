@@ -801,6 +801,12 @@ test('bridge/eip1193: routes eth_sendTransaction & wallet_sendCalls through poli
     assert.match(batchRes.id, /^0x[0-9a-f]{64}$/);
     const status = await provider.request({ method: 'wallet_getCallsStatus', params: [batchRes.id] });
     assert.equal(status.id, batchRes.id);
+    assert.deepEqual(status.receipts, []);
+    assert.equal(status.status, 'PENDING');
+    const noBackend = createEip1193Provider({ account: AA, homeDir, policy: pol, live: true });
+    await assert.rejects(() => noBackend.request({
+      method: 'eth_sendTransaction', params: [{ from: AA, to: DEST, value: '0x1' }],
+    }), /requires a backend/);
 
     // HITL approval gate triggers 4001 with wysiwysHash when exceeding require_approval_above (1.5 ETH > 1 ETH).
     await assert.rejects(

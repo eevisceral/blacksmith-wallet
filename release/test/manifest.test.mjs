@@ -241,7 +241,7 @@ test('W15-W17: offline root ceremony CLI + dual-mirror quorum verification (succ
         '--threshold',
         '2',
         '--expires',
-        '2027-06-01T00:00:00Z',
+        new Date(Date.now() + 30 * 86400000).toISOString(),
         '--root-key',
         pk1,
         '--root-key',

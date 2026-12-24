@@ -653,15 +653,17 @@ test('PBT [ABI Fuzzing]: tools-decode.mjs round-trips canonical calldata and str
     },
     (raw) => {
       for (const fn of [decodeCallData, decodeKnownInnerCall]) {
+        let out;
         try {
-          const out = fn(raw);
-          assert.equal(typeof out, 'object');
-          assert.equal(typeof out.kind, 'string');
+          out = fn(raw);
         } catch (err) {
           assert.ok(err instanceof Error, `Expected Error instance, got ${typeof err}`);
           assert.ok(!(err instanceof TypeError), `Unexpected TypeError: ${err.message}`);
           assert.ok(!(err instanceof RangeError), `Unexpected RangeError: ${err.message}`);
+          continue;
         }
+        assert.equal(typeof out, 'object');
+        assert.equal(typeof out.kind, 'string');
       }
     },
     { runs: 300 },

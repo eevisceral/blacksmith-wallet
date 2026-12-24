@@ -227,6 +227,10 @@ test('Phase 7: compilePolicyToErc7579Config compiles Policy v2 into dual-enforce
     gas_limits: { max_fee_per_gas_wei: '50000000000' },
   };
 
+  assert.deepEqual(compilePolicyToErc7579Config(policy).onchainEnforced, []);
+  const noLimits = compilePolicyToErc7579Config({ allow_recipients: [DEST] }, { hook: HOOK });
+  assert.deepEqual(noLimits.onchainEnforced, []);
+  assert.ok(noLimits.localOnly.some(rule => rule.includes('positive spend limit')));
   const compiled = compilePolicyToErc7579Config(policy, {
     hook: HOOK,
     validator: VALIDATOR,
