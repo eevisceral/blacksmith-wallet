@@ -2,8 +2,9 @@
   Formal specification of `contracts-pq/src/PQVault.sol` and
   `contracts-pq/src/PQVaultFactory.sol` (protocol BKVLT001 / BKVPK001).
 
-  Every constant, error, storage field, precondition, and state transition
-  mirrors the deployed Solidity 0.8.30 implementation line-for-line.
+  This model describes completed actions at the vault boundary. It takes
+  decoded fields alongside the signed bytes and abstracts verification,
+  gas and transfer outcomes. See formal/README.md for the assumptions.
 -/
 
 namespace Blacksmith.PQVault
@@ -153,7 +154,7 @@ structure VaultState where
   balance : Nat
   deriving Repr, DecidableEq
 
-/-- Exact 1-to-1 correspondence with PQVault.sol custom errors (lines 72-86). -/
+/-- Custom error names (PQVault.sol:72-86). TransferFailed omits its arguments. -/
 inductive VaultError where
   | InvalidConfig
   | ReentrantCall
