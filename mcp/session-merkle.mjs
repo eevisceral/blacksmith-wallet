@@ -216,6 +216,14 @@ export function sessionPermissions(session) {
   return perms;
 }
 
+export function checkSessionSelectors(selectors) {
+  for (const sig of selectors) {
+    if (/^(?:0x)?(?:095ea7b3|39509351|a22cb465)$/i.test(sig)) {
+      throw new Error('Standing allowance permissions are refused for sessions.');
+    }
+  }
+}
+
 export function sessionMerkle(session) {
   const perms = sessionPermissions(session);
   const leaves = perms.map(permissionLeaf);

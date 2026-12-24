@@ -35,7 +35,7 @@ import {
 import { unlockedSession, sessionUnlock, withUnlockedSession } from './session.mjs';
 import { blacksmithHome, loadPolicy, policyCheck, policyEvaluate, reserveSpend, sessionCovers, markDryRun, getDryRunMeta } from './policy.mjs';
 import { decodeCallData } from './tools-decode.mjs';
-import { encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
+import { checkSessionSelectors, sessionPermissions, encodeBatchProof, encodePermissionProof, permissionMatchesCall, sessionMerkle } from './session-merkle.mjs';
 import { checkEip7702Recipients, formatStateDiffSummary, simulateStateDiff } from './simulate.mjs';
 import { bindIntent, getBoundIntent, intentHashOf, normalizeIntent, sanitizeRevertReason } from './taint.mjs';
 import {
@@ -765,6 +765,7 @@ export async function signUserOp(draft, opts = {}) {
 }
 
 export function buildEnableData(session, nonce) {
+  if (!session.unrestricted) checkSessionSelectors(sessionPermissions(session).map(p => p.sig));
   const merkleRoot = session.unrestricted ? '0x' + '00'.repeat(32) : sessionMerkle(session).root;
   return encodeSessionEnableData({
     sessionKey: session.address,

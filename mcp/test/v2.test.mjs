@@ -371,7 +371,9 @@ test('lifetime spend caps prefunds and refuses increaseAllowance', () => {
   assert.match(reserveSpend({ ...op, callGasLimit: 0n }, h3, pol), /lifetime native/,
     'the outstanding h2 hold still counts on top of the external spend');
   const increase = '0x39509351' + DEST.slice(2).toLowerCase().padStart(64, '0') + '3c'.padStart(64, '0');
-  assert.match(policyCheck({ sender: AA, callData: encodeExecute(USDC, 0n, increase) }, pol), /absolute amount/);
+  assert.match(policyCheck({ sender: AA, callData: encodeExecute(USDC, 0n, increase) }, pol), /standing allowances/);
+  const approve = increase.replace('39509351', '095ea7b3');
+  assert.match(policyCheck({ sender: AA, callData: encodeExecute(USDC, 0n, approve) }, pol), /standing allowances/);
 });
 
 test('keystore rejects passphrase tool args', async () => {

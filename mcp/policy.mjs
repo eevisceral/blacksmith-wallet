@@ -540,6 +540,10 @@ function inspectUserOp(op, policy, opts = {}) {
       const rawHex = String(c.data || '0x').replace(/^0x/i, '').toLowerCase();
       const sel = rawHex.slice(0, 8);
 
+      if (['095ea7b3', '39509351', 'a22cb465'].includes(sel)) {
+        return 'policy: standing allowances are refused. Use a direct transfer.';
+      }
+
       // Session enable bare 4-byte selector call (runs before strict known-selector length checks).
       if (depth === 0 && enable && rawHex.length === 8 && val === 0n) {
         if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
@@ -600,7 +604,7 @@ function inspectUserOp(op, policy, opts = {}) {
         const recipOk = allowedSet.has(inner.to) || hasRecipientArgConstraint(selRule, 0);
         if (!recipOk) return `policy: recipient ${inner.to} is not on the allowlist.`;
         if (policy.max_erc20[to] == null && !selRule) {
-          return `policy: token ${to} has no max_erc20. Set a cap before transfer or approve.`;
+          return `policy: token ${to} has no max_erc20. Set a cap before transfer.`;
         }
         ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
         spent.push([to, inner.amount]);
@@ -609,24 +613,9 @@ function inspectUserOp(op, policy, opts = {}) {
         continue;
       }
 
-      if (sel === '39509351') return 'policy: increaseAllowance is refused. Use approve with an absolute amount.';
-      if (inner.kind === 'approve') {
-        if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
-        const recipOk = allowedSet.has(inner.spender) || hasRecipientArgConstraint(selRule, 0);
-        if (!recipOk) return `policy: recipient ${inner.spender} is not on the allowlist.`;
-        if (policy.max_erc20[to] == null && !selRule) {
-          return `policy: token ${to} has no max_erc20. Set a cap before transfer or approve.`;
-        }
-        ercTotals.set(to, (ercTotals.get(to) || 0n) + inner.amount);
-        allow.push([to, inner.spender, inner.amount, 'set']);
-        addRecipientFlow(byRecipient, inner.spender, { token: to, amount: inner.amount });
-        if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
-        continue;
-      }
-
       if (inner.kind === 'transferFrom') {
         if (!selRule && !policy.allow_arbitrary_calls) {
-          return `policy: inner selector 0x${sel} is not transfer, approve, or an EntryPoint withdrawal. Set allow_arbitrary_calls or add a contracts rule.`;
+          return `policy: inner selector 0x${sel} is not transfer or an EntryPoint withdrawal. Set allow_arbitrary_calls or add a contracts rule.`;
         }
         if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
         const recipOk = allowedSet.has(inner.to) || hasRecipientArgConstraint(selRule, 32);
@@ -643,7 +632,7 @@ function inspectUserOp(op, policy, opts = {}) {
 
       if (inner.kind === 'permit') {
         if (!selRule && !policy.allow_arbitrary_calls) {
-          return `policy: inner selector 0x${sel} is not transfer, approve, or an EntryPoint withdrawal. Set allow_arbitrary_calls or add a contracts rule.`;
+          return `policy: inner selector 0x${sel} is not transfer or an EntryPoint withdrawal. Set allow_arbitrary_calls or add a contracts rule.`;
         }
         if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
         const recipOk = allowedSet.has(inner.spender) || hasRecipientArgConstraint(selRule, 32);
@@ -667,7 +656,7 @@ function inspectUserOp(op, policy, opts = {}) {
 
       // Unknown / custom selector.
       if (!selRule && !policy.allow_arbitrary_calls) {
-        return `policy: inner selector 0x${sel} is not transfer, approve, or an EntryPoint withdrawal. Set allow_arbitrary_calls to permit other calls to an allowlisted contract.`;
+        return `policy: inner selector 0x${sel} is not transfer or an EntryPoint withdrawal. Set allow_arbitrary_calls to permit other calls to an allowlisted contract.`;
       }
       if (!allowedSet.has(to)) return `policy: recipient ${to} is not on the allowlist.`;
       if (val > 0n) addRecipientFlow(byRecipient, to, { native: val });
