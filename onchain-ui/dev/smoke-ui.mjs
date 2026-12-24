@@ -199,7 +199,7 @@ async function smokeFile() {
       features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
     });
     const reduced = await js(`matchMedia('(prefers-reduced-motion: reduce)').matches &&
-      ['.pq-fold-sum', '.pq-disclose'].every(selector => {
+      ['[data-fold][aria-controls$=Body]', '[data-fold][aria-controls$=Box]'].every(selector => {
         const buttons = document.querySelectorAll(selector);
         return buttons.length > 0 && [...buttons].every(button =>
           getComputedStyle(button, '::after').transitionDuration === '0s');
