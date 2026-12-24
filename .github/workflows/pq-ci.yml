@@ -25,10 +25,25 @@ jobs:
         run: cd onchain-ui/contracts && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge build
       - name: Verify V1 contract invariance against main
         run: |
-          git fetch origin main --depth=1 || true
-          if git rev-parse --verify origin/main >/dev/null 2>&1; then
-            git diff --exit-code origin/main -- onchain-ui/contracts/src/ onchain-ui/contracts/foundry.toml
-          fi
+          git fetch origin main
+          # Only the two new V2 modules may be added alongside the V1 sources.
+          # Once tracked on main they are protected by the same comparison.
+          src=onchain-ui/contracts/src
+          git diff --exit-code --diff-filter=a origin/main HEAD -- "$src"
+          git diff --exit-code --diff-filter=A origin/main HEAD -- "$src" \
+            ":(exclude)$src/v2/BlacksmithSessionValidator.sol" \
+            ":(exclude)$src/v2/BlacksmithSpendHook.sol"
+          # Phase 6 adds invariant test bounds without changing compiler settings.
+          config=onchain-ui/contracts/foundry.toml
+          git show "origin/main:$config" > "$RUNNER_TEMP/base-foundry.toml"
+          python3 - "$RUNNER_TEMP/base-foundry.toml" "$config" <<'PY'
+          import pathlib, sys
+          base, current = (pathlib.Path(p).read_bytes() for p in sys.argv[1:])
+          bounds = b"[invariant]\nruns = 128\ndepth = 64\n\n"
+          marker = b"[profile.forksmoke]"
+          if current != base and (bounds in base or current != base.replace(marker, bounds + marker, 1)):
+              raise SystemExit("Unexpected change to V1 Foundry settings")
+          PY
       - name: Rebuild freeze with bun 1.4.4 and verify EIP-170 / EIP-3541 / pin invariance
         run: |
           node onchain-ui/build.mjs
