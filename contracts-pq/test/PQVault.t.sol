@@ -140,7 +140,8 @@ contract PQVaultTest is Test {
         uint256 floor = _eip7623Floor(abi.encodeCall(vault.pay, (op, sig)));
         console2.log("payBatch8 execGas / eip7623Floor:", used, floor);
 
-        assertLt(used, BUDGET_HEAVY);
+        assertLt(used, BUDGET_ORDINARY);
+        assertLt(floor, BUDGET_ORDINARY);
         assertEq(address(0xb001).balance, 0.1 ether);
         assertEq(address(0xb008).balance, 0.8 ether);
         assertEq(vault.ordinarySeq(), 1);
@@ -202,6 +203,7 @@ contract PQVaultTest is Test {
         uint256 floor = _eip7623Floor(abi.encodeCall(vault.startRecovery, (startOp, rSig, pDaily, pRec)));
         console2.log("startRecovery3Sig execGas / eip7623Floor:", used, floor);
         assertLt(used, BUDGET_HEAVY);
+        assertLt(floor, BUDGET_HEAVY);
 
         PQVault.PendingRecovery memory p = vault.pendingRecovery();
         assertTrue(p.active);
@@ -216,6 +218,9 @@ contract PQVaultTest is Test {
         vault.pay(fx.readBytes(".paySingle.op"), fx.readBytes(".paySingle.sig"));
         vm.expectRevert(PQVault.RecoveryPending.selector);
         vault.voidOp(fx.readBytes(".voidOp.op"), fx.readBytes(".voidOp.sig"));
+
+        vm.expectRevert(PQVault.RecoveryPending.selector);
+        vault.rotate("", "", "", new bytes[](0));
 
         // Daily key CANNOT cancel recovery (no veto!)
         vm.expectRevert(PQVault.InvalidSignature.selector);

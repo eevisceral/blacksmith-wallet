@@ -223,6 +223,9 @@ contract SLHDSANegativeVectorsTest is Test {
         // 515B message (1 byte past MAX_MSG_LEN = 514)
         bytes memory oversize = abi.encodePacked(maxMsg, bytes1(0x00));
         assertEq(oversize.length, 515);
-        _assertBothReject(maxMsgPk, oversize, maxMsgSig, "515B message past MAX_MSG_LEN");
+        // A mismatched signature alone also returns false. Bound the call so
+        // this checks early length rejection before full verification starts.
+        assertFalse(simple.verify{gas: 50_000}(maxMsgPk, oversize, maxMsgSig));
+        assertFalse(opt.verify{gas: 50_000}(maxMsgPk, oversize, maxMsgSig));
     }
 }

@@ -156,9 +156,9 @@ try {
 
   // Baseline must pass
   const base = runSuite();
-  if (base.status !== 0) {
+  if (base.status !== 0 || !base.stdout.includes("[PASS]")) {
     console.error("Baseline verifier test suite failed:\n", base.stdout, base.stderr);
-    process.exit(1);
+    throw new Error("Verifier mutation gate failed");
   }
 
   let killed = 0;
@@ -169,7 +169,7 @@ try {
     const original = fs.readFileSync(targetPath, "utf8");
     if (!original.includes(m.find)) {
       console.error(`Mutant pattern not found in ${m.file}: ${m.name}`);
-      process.exit(1);
+      throw new Error("Verifier mutation gate failed");
     }
     const mutated = original.replace(m.find, m.replace);
     fs.writeFileSync(targetPath, mutated, "utf8");
@@ -177,6 +177,9 @@ try {
     const res = runSuite();
     fs.writeFileSync(targetPath, original, "utf8");
 
+    if (res.error || res.signal || (res.status !== 0 && !res.stdout.includes("[FAIL"))) {
+      throw new Error(`Verifier suite could not run for ${m.name}: ${res.error || res.signal || res.stderr || res.stdout}`);
+    }
     if (res.status !== 0) {
       killed += 1;
       console.log(`KILLED   [${killed}/${MUTANTS.length}] ${m.name}`);
@@ -189,7 +192,7 @@ try {
   console.log(`\nMutation summary: ${killed}/${MUTANTS.length} mutants killed.`);
   if (survived.length > 0) {
     console.error("Surviving mutants:", survived);
-    process.exit(1);
+    throw new Error("Verifier mutation gate failed");
   }
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
