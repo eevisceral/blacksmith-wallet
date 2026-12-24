@@ -4,7 +4,7 @@
  */
 
 import { TRANSPORT_LIMITS } from '../pq-protocol/constants.mjs';
-import { validateSignedEnvelope, validateUnsignedIntent } from '../pq-protocol/journal.mjs';
+import { exceedsTransportLimit, validateSignedEnvelope, validateUnsignedIntent } from '../pq-protocol/journal.mjs';
 
 export const DEFAULT_SIGNER_URL = 'http://127.0.0.1:47919';
 
@@ -68,7 +68,7 @@ export async function handoffToSignerDaemon(
   const correlationId = makeCorrelationId();
   const expiresAt = Math.floor(Date.now() / 1000) + 180;
   const body = JSON.stringify({ correlationId, expiresAt, intent });
-  if (body.length > TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES) {
+  if (exceedsTransportLimit(body, TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES)) {
     throw new Error('Handoff request exceeds transport size cap.');
   }
   const ctrl = new AbortController();
@@ -114,7 +114,7 @@ export async function handoffToSignerDaemon(
       }
       throw new Error(`Signer rejected request (${res.status}): ${text.slice(0, 160)}`);
     }
-    if (text.length > TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES) {
+    if (exceedsTransportLimit(text, TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES)) {
       throw new Error('Signer response exceeds transport size cap.');
     }
     let resp;
@@ -136,7 +136,7 @@ export function parseSignedEnvelopeText(text) {
   if (typeof text !== 'string' || !text.trim()) {
     throw new Error('Paste or import a SignedEnvelope JSON payload.');
   }
-  if (text.length > TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES) {
+  if (exceedsTransportLimit(text, TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES)) {
     throw new Error('SignedEnvelope JSON exceeds 96 KB transport limit.');
   }
   let parsed;

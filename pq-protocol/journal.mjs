@@ -31,6 +31,11 @@ export const LIFECYCLE_STATES = Object.freeze([
   'reorged',
 ]);
 
+// Match the signer's UTF-8 wire limits, including multibyte JSON strings.
+export function exceedsTransportLimit(text, maxBytes) {
+  return text.length > maxBytes || new TextEncoder().encode(text).byteLength > maxBytes;
+}
+
 function assertString(v, label) {
   if (typeof v !== 'string' || !v.trim()) {
     throw new ProtocolError('INVALID_SCHEMA', `${label} must be a non-empty string`);
@@ -42,7 +47,7 @@ export function validateUnsignedIntent(intent) {
     throw new ProtocolError('INVALID_SCHEMA', 'UnsignedIntent must be an object');
   }
   const serialized = JSON.stringify(intent);
-  if (serialized.length > TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES) {
+  if (exceedsTransportLimit(serialized, TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES)) {
     throw new ProtocolError('PAYLOAD_TOO_LARGE', 'UnsignedIntent exceeds transport size cap');
   }
   if (intent.version !== PROTOCOL_VERSION) {
@@ -68,7 +73,7 @@ export function validateSignedEnvelope(envelope) {
     throw new ProtocolError('INVALID_SCHEMA', 'SignedEnvelope must be an object');
   }
   const serialized = JSON.stringify(envelope);
-  if (serialized.length > TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES) {
+  if (exceedsTransportLimit(serialized, TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES)) {
     throw new ProtocolError('PAYLOAD_TOO_LARGE', 'SignedEnvelope exceeds transport size cap');
   }
   if (envelope.version !== PROTOCOL_VERSION) {
@@ -108,7 +113,7 @@ export function validateAccountDescriptor(desc) {
     throw new ProtocolError('INVALID_SCHEMA', 'AccountDescriptor must be an object');
   }
   const serialized = JSON.stringify(desc);
-  if (serialized.length > TRANSPORT_LIMITS.ACCOUNT_DESCRIPTOR_MAX_BYTES) {
+  if (exceedsTransportLimit(serialized, TRANSPORT_LIMITS.ACCOUNT_DESCRIPTOR_MAX_BYTES)) {
     throw new ProtocolError('PAYLOAD_TOO_LARGE', 'AccountDescriptor exceeds transport size cap');
   }
   if (desc.version !== PROTOCOL_VERSION) {

@@ -9,8 +9,8 @@ contract Deploy is Script {
     uint256 internal constant MAX_RUNTIME = 24576;
     bytes32 internal constant SALT_NS = keccak256("blacksmith-v1-wallet");
     address internal constant PUBLISHED_FACTORY = 0xC1df2Df0C959FE14c453de649591Ac9AD6262Dbf;
-    address internal constant PUBLISHED_HOST = 0xF506a3dEbb571cBB11ea7fc88d70Ff69ff1a2bB5;
-    bytes32 internal constant PUBLISHED_KECCAK = 0xf1ed5bb42ac699dcc6bdc466606b504dff18520a86a70ddff5b24f2586874926;
+    address internal constant PUBLISHED_HOST = 0xe8Bc2a3b7C21C6162EB3A048d46085e409a5a756;
+    bytes32 internal constant PUBLISHED_KECCAK = 0xd1a36ee37d97f7ced61b3aec2dbc80db7659be8439487bab97f01020e4eeacc8;
     address internal constant NICK_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
     address internal constant KERNEL_IMPL = 0xd3082872F8B06073A021b4602e022d5A070d7cfC;
     address internal constant ECDSA_VALIDATOR = 0xd9AB5096a832b9ce79914329DAEE236f8Eea0390;

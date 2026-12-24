@@ -16,6 +16,7 @@ import {
   OP_KIND_NAME,
   PROTOCOL_VERSION,
   TIMING,
+  TRANSPORT_LIMITS,
 } from '../pq-protocol/constants.mjs';
 import {
   buildPossessionMessages,
@@ -32,7 +33,7 @@ import {
   encodeEnvelopeCall,
 } from '../pq-protocol/abi.mjs';
 import { FIRST_RELEASE_PROFILE_ID, FIRST_RELEASE_VAULT_CODE_HASH } from '../pq-protocol/manifest.mjs';
-import { validateSignedEnvelope, validateUnsignedIntent } from '../pq-protocol/journal.mjs';
+import { exceedsTransportLimit, validateSignedEnvelope, validateUnsignedIntent } from '../pq-protocol/journal.mjs';
 import {
   EVIDENCE_STATE,
   checkGasBounds,
@@ -73,6 +74,8 @@ function rejectPqSecrets(args) {
 
 function parseJsonOrObj(v, label) {
   if (typeof v === 'string') {
+    const cap = label === 'intent' ? TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES : TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES;
+    if (exceedsTransportLimit(v, cap)) throw new Error(`${label} exceeds transport size cap.`);
     try {
       return JSON.parse(v);
     } catch {
