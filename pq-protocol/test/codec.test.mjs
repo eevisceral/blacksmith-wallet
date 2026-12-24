@@ -13,6 +13,7 @@ import {
   ROLE,
   SIZES,
   TIMING,
+  TRANSPORT_LIMITS,
 } from '../constants.mjs';
 import {
   ProtocolError,
@@ -205,6 +206,19 @@ test('W02 transport schemas & deployment manifest validator enforce strict bound
     salt: '0x' + 'cc'.repeat(32),
   });
   assert.equal(desc.chainId, 1);
+
+  const payment = { version: PROTOCOL_VERSION, opHex: intent.opHex };
+  for (const [validate, payload, cap] of [
+    [validateUnsignedIntent, payment, TRANSPORT_LIMITS.UNSIGNED_INTENT_MAX_BYTES],
+    [validateSignedEnvelope, { ...payment, signatures: [dummySigHex] }, TRANSPORT_LIMITS.SIGNED_ENVELOPE_MAX_BYTES],
+    [validateAccountDescriptor, desc, TRANSPORT_LIMITS.ACCOUNT_DESCRIPTOR_MAX_BYTES],
+  ]) {
+    const value = { ...payload, note: '€' };
+    value.note += 'x'.repeat(cap - Buffer.byteLength(JSON.stringify(value)));
+    assert.doesNotThrow(() => validate(value));
+    value.note += 'x';
+    assert.throws(() => validate(value), { code: 'PAYLOAD_TOO_LARGE' });
+  }
 
   const manifest = validateDeploymentManifest({
     chainId: 1,

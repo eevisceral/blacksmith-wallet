@@ -126,6 +126,10 @@ test('pq_draft_intent and pq_explain_envelope round-trip PAY and ROTATE with BKV
   assert.equal(draftedPay.possessionMessages.length, 0);
   assert.match(draftedPay.handoff, /never holds, unlocks, or signs/i);
 
+  await assert.rejects(
+    () => callTool('pq_explain_envelope', { intent: ' '.repeat(8192) + JSON.stringify(draftedPay.intent) }),
+    /transport size cap/
+  );
   const explained = await callTool('pq_explain_envelope', { intent: draftedPay.intent });
   assert.match(explained, /BKVLT001 PAY \(Unsigned\)/);
   assert.match(explained, /0\.25 ETH/);

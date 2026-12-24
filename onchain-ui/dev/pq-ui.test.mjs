@@ -51,6 +51,8 @@ test('pq-bridge restricts signer daemon to localhost and validates correlationId
   const parsed = parseSignedEnvelopeText(JSON.stringify(envelope));
   assert.equal(parsed.operationId, operationId);
   assert.equal(parsed.signatures.length, 1);
+  const oversized = JSON.stringify({ envelope, note: '€'.repeat(32 * 1024) });
+  assert.throws(() => parseSignedEnvelopeText(oversized), /transport limit/);
 
   // Mock localhost signer daemon handoff with Bearer auth, SignRequest {intent}, and correlationId checks
   const realFetch = globalThis.fetch;
