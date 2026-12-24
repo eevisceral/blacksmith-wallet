@@ -180,7 +180,7 @@ async function smokeFile() {
   const dist = readFileSync(distPath, 'utf8');
   if (!dist.includes('Your smart account') || dist.includes('src="./app.mjs"')) fail('dist freeze is not inlined');
 
-  await withChrome(pathToFileURL(distPath).href, ['--allow-file-access-from-files'], async ({ js, waitJs }) => {
+  await withChrome(pathToFileURL(distPath).href, ['--allow-file-access-from-files'], async ({ js, waitJs, send }) => {
     await waitJs(`document.readyState === 'complete' && document.getElementById('connectLand') && document.title`);
     const snap = await js(`({
       title: document.title,
@@ -195,6 +195,16 @@ async function smokeFile() {
     if (!snap.connect || !snap.skill) fail('file:// missing Connect or inlined SKILL.md');
     if (!snap.pending || !snap.liveHidden) fail('file:// host well should stay pending');
     if (!snap.save || !snap.castHidden) fail('file:// Save missing or fetch command shown');
+    await send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    const reduced = await js(`matchMedia('(prefers-reduced-motion: reduce)').matches &&
+      ['.pq-fold-sum', '.pq-disclose'].every(selector => {
+        const buttons = document.querySelectorAll(selector);
+        return buttons.length > 0 && [...buttons].every(button =>
+          getComputedStyle(button, '::after').transitionDuration === '0s');
+      })`);
+    if (!reduced) fail('PQ disclosures must respect reduced motion');
     await js(`document.getElementById('hostSave').click()`);
     await waitJs(`(document.getElementById('note')?.textContent || '').includes('Saved v1.html')`);
   });
