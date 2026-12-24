@@ -324,7 +324,7 @@ contract BlacksmithSpendHook {
                 spent = 0;
             }
 
-            uint256 remaining = uint256(cfg.limit) - uint256(spent);
+            uint256 remaining = spent >= cfg.limit ? 0 : uint256(cfg.limit) - spent;
             if (outflow > remaining) {
                 revert SpendLimitExceeded(tok, outflow, remaining);
             }
@@ -372,7 +372,7 @@ contract BlacksmithSpendHook {
         if (win.windowStart == 0 || nowTs >= win.windowStart + cfg.windowSeconds) {
             return (cfg.limit, nowTs + cfg.windowSeconds);
         }
-        return (uint256(cfg.limit) - uint256(win.spent), win.windowStart + cfg.windowSeconds);
+        return (win.spent >= cfg.limit ? 0 : uint256(cfg.limit) - win.spent, win.windowStart + cfg.windowSeconds);
     }
 
     function isRecipientAllowed(address account, address recipient) external view returns (bool) {
