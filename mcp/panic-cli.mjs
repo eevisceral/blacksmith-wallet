@@ -6,6 +6,7 @@
  * records a PANIC event in audit.jsonl, and dispatches a best-effort webhook alert.
  * Zero npm dependencies.
  */
+import { isEntrypoint } from './entrypoint.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -362,8 +363,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
   return 1;
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   runCli(process.argv.slice(2))
     .then((code) => process.exit(code))
     .catch((e) => {

@@ -3,16 +3,17 @@
  * Unified `@blacksmith-wallet/mcp` CLI & MCP server entrypoint.
  *
  * Subcommands:
- *   npx @blacksmith-wallet/mcp@latest init [opts]       Zero-friction onboarding & Base Sepolia $1 walkthrough
- *   npx @blacksmith-wallet/mcp@latest companion [opts]  Localhost-only status & WYSIWYS approval HTTP server
- *   npx @blacksmith-wallet/mcp@latest attest [opts]     Generate or verify Safety Attestation Bundles
- *   npx @blacksmith-wallet/mcp@latest doctor [opts]     Verify permissions, signer backend & integrity
- *   npx @blacksmith-wallet/mcp@latest signerd [opts]    Start privilege-separated signer daemon (Unix / vsock)
- *   npx @blacksmith-wallet/mcp@latest approve [opts]    HITL WYSIWYS approval CLI
- *   npx @blacksmith-wallet/mcp@latest panic [opts]      Emergency kill switch CLI
- *   npx @blacksmith-wallet/mcp@latest keystore [opts]   Encrypted V3 keystore management CLI
- *   npx @blacksmith-wallet/mcp@latest [mcp-flags]       Run stdio MCP server (default)
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp init [opts]       Zero-friction onboarding & Base Sepolia $1 walkthrough
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp companion [opts]  Localhost-only status & WYSIWYS approval HTTP server
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp attest [opts]     Generate or verify Safety Attestation Bundles
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp doctor [opts]     Verify permissions, signer backend & integrity
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp signerd [opts]    Start privilege-separated signer daemon (Unix / vsock)
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp approve [opts]    HITL WYSIWYS approval CLI
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp panic [opts]      Emergency kill switch CLI
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp keystore [opts]   Encrypted V3 keystore management CLI
+ *   npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp [mcp-flags]       Run stdio MCP server (default)
  */
+import { isEntrypoint } from '../entrypoint.mjs';
 import { spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,8 +86,7 @@ export async function runBlacksmithCli(argv, io = {}) {
   return { exitCode };
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   runBlacksmithCli(process.argv.slice(2))
     .then((r) => {
       if (r && r.instance) {

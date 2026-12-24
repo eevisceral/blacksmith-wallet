@@ -6,6 +6,7 @@
  * audit.jsonl hash-chain integrity, and optional RPC connectivity.
  * Zero npm dependencies.
  */
+import { isEntrypoint } from './entrypoint.mjs';
 import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -403,8 +404,7 @@ export async function runDoctorCli(argv, io = {}) {
   return { exitCode: report.ok ? 0 : 1, report };
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   runDoctorCli(process.argv.slice(2))
     .then((r) => process.exit(r.exitCode))
     .catch((e) => {

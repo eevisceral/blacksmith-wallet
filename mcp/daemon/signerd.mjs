@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isEntrypoint } from '../entrypoint.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -1283,8 +1284,7 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   const opts = parseCliArgs(process.argv.slice(2));
   startSignerd(opts)
     .then((daemon) => {

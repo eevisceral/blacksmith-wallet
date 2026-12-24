@@ -6,6 +6,7 @@
  * and immutable V1 VersionHost pin into a deterministic, optionally owner-signed
  * JSON bundle with a 100% offline verifier. Zero runtime npm dependencies.
  */
+import { isEntrypoint } from './entrypoint.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -473,8 +474,7 @@ export function runAttestationCli(argv, io = {}) {
   throw new Error(`Unknown attestation subcommand "${cmd}". Use generate or verify.`);
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   try {
     const r = runAttestationCli(process.argv.slice(2));
     process.exit(r.exitCode);

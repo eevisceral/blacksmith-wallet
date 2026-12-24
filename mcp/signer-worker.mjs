@@ -6,6 +6,7 @@
  * and EIP-1559 raw transaction signing in a short-lived child process so the
  * MCP server never touches decrypted private keys. Zero npm dependencies.
  */
+import { isEntrypoint } from './entrypoint.mjs';
 import { createDecipheriv, createHmac, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -393,8 +394,7 @@ function runWorkerCli(argv) {
   throw new Error(`Unknown signer-worker command: ${cmd || '(none)'}`);
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   try {
     process.exit(runWorkerCli(process.argv.slice(2)));
   } catch (e) {

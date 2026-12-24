@@ -8,6 +8,7 @@
  * safety attestation) and the pending HITL WYSIWYS approval queue (approve/deny
  * with strict summaryHash binding). Zero runtime npm dependencies.
  */
+import { isEntrypoint } from './entrypoint.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -428,8 +429,7 @@ export async function runCompanionCli(argv, io = {}) {
   return { exitCode: 0, instance };
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   runCompanionCli(process.argv.slice(2))
     .then(({ instance }) => {
       if (!instance) process.exit(0);

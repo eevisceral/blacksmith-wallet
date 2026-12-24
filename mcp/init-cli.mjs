@@ -6,6 +6,7 @@
  * config, and ready-to-paste Cursor / Claude Desktop MCP config snippets.
  * Zero npm dependencies.
  */
+import { isEntrypoint } from './entrypoint.mjs';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { homedir } from 'node:os';
@@ -61,7 +62,7 @@ const CHAIN_ALIASES = Object.freeze({
 });
 
 const USAGE = `Usage: blacksmith-init [options]
-       npx @blacksmith-wallet/mcp@latest init [options]
+       npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp init [options]
 
 Guided or non-interactive onboarding for @blacksmith-wallet/mcp.
 
@@ -220,7 +221,7 @@ export function buildBaseSepoliaWalkthrough({
     },
     steps: [
       `1. Fund your Base Sepolia EOA / Kernel with testnet ETH from ${BASE_SEPOLIA_PRESET.faucet} (~0.001 ETH is plenty).`,
-      `2. Verify local setup: BLACKSMITH_HOME=${homeDir || '~/.blacksmith'} npx @blacksmith-wallet/mcp@latest doctor`,
+      `2. Verify local setup: BLACKSMITH_HOME=${homeDir || '~/.blacksmith'} npx --package=@blacksmith-wallet/mcp@latest blacksmith-mcp doctor`,
       `3. Inspect the $1-capped Policy Engine v2 file and review the WYSIWYS summaryHash (${wysiwys.summaryHash}).`,
       '4. Run a dry-run submit_userop (live: false) via your IDE MCP client to simulate EntryPoint.handleOps before broadcasting.',
       '5. Once dry-run passes, run submit_userop with live: true (or start the local companion server for HITL WYSIWYS approval).',
@@ -614,8 +615,7 @@ export async function runInit(argv, io = {}) {
   return { exitCode: 0, summary };
 }
 
-const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
-if (isMain) {
+if (isEntrypoint(import.meta)) {
   runInit(process.argv.slice(2))
     .then((r) => process.exit(r.exitCode))
     .catch((e) => {
