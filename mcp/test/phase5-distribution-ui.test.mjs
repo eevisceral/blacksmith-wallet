@@ -41,6 +41,8 @@ import {
   sessionStatus,
   sessionUnlock,
   unlockedSession,
+  decodeNoncesResult,
+  decodeSessionDataResult,
 } from '../session.mjs';
 import { appendAuditEvent, auditLogPath, readAuditLog, verifyAuditChain } from '../audit.mjs';
 import { tripBreaker } from '../monitor.mjs';
@@ -473,6 +475,11 @@ test('onchain-ui session-key visibility & revoke UI helpers, parity, and EIP-170
     paymaster.slice(2).padStart(64, '0') +
     BigInt(nonce).toString(16).padStart(64, '0');
 
+  for (const decode of [decodeSessionNonces, decodeSessionData, decodeNoncesResult, decodeSessionDataResult]) {
+    for (const bad of ['0x', '0x00', null, '0x' + 'ff'.repeat(161)]) {
+      assert.throws(() => decode(bad), /Invalid session/);
+    }
+  }
   const nonces = decodeSessionNonces(packNonces(5, 2));
   assert.equal(nonces.lastNonce, 5n);
   assert.equal(nonces.invalidNonce, 2n);
@@ -480,6 +487,10 @@ test('onchain-ui session-key visibility & revoke UI helpers, parity, and EIP-170
   const nowSec = 1_800_000_000;
   const activeData = decodeSessionData(packData({ validUntil: nowSec + 3600, nonce: 3 }));
   assert.equal(classifySessionState(activeData, 2n, nowSec), 'active');
+  const scheduled = { ...activeData, validAfter: nowSec + 1 };
+  assert.equal(classifySessionState(scheduled, 2n, nowSec), 'scheduled');
+  assert.equal(classifySessionState(scheduled, 2n, nowSec + 1), 'active');
+  assert.equal(classifySessionState(scheduled, 3n, nowSec), 'revoked');
   assert.equal(classifySessionState(activeData, 3n, nowSec), 'revoked');
   assert.equal(classifySessionState({ ...activeData, validUntil: nowSec - 10 }, 2n, nowSec), 'expired');
   assert.equal(classifySessionState({ ...activeData, validUntil: 0 }, 2n, nowSec), 'inactive');

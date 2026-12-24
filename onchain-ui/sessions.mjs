@@ -32,7 +32,10 @@ export function encodeSessionDataCall(sessionKey, account) {
 }
 
 export function decodeSessionNonces(rawHex) {
-  const clean = String(rawHex || '0x').replace(/^0x/i, '').padStart(128, '0');
+  if (typeof rawHex !== 'string' || !/^0x[0-9a-f]{128}$/i.test(rawHex)) {
+    throw new Error('Invalid session nonces response.');
+  }
+  const clean = rawHex.slice(2);
   return {
     lastNonce: BigInt('0x' + clean.slice(0, 64)),
     invalidNonce: BigInt('0x' + clean.slice(64, 128)),
@@ -40,7 +43,10 @@ export function decodeSessionNonces(rawHex) {
 }
 
 export function decodeSessionData(rawHex) {
-  const clean = String(rawHex || '0x').replace(/^0x/i, '').padStart(320, '0');
+  if (typeof rawHex !== 'string' || !/^0x[0-9a-f]{320}$/i.test(rawHex)) {
+    throw new Error('Invalid session data response.');
+  }
+  const clean = rawHex.slice(2);
   return {
     merkleRoot: '0x' + clean.slice(0, 64).toLowerCase(),
     validAfter: Number(BigInt('0x' + clean.slice(64, 128))),
@@ -71,6 +77,7 @@ export function classifySessionState(onchain, invalidNonce, nowSec = Math.floor(
   if (!onchain || onchain.validUntil <= 0) return 'inactive';
   if (BigInt(onchain.nonce) <= BigInt(invalidNonce)) return 'revoked';
   if (onchain.validUntil < PERPETUAL_VALID_UNTIL && nowSec > onchain.validUntil) return 'expired';
+  if (nowSec < onchain.validAfter) return 'scheduled';
   return 'active';
 }
 
@@ -97,7 +104,7 @@ export async function readSessionStatus(account, sessionKey, callFn, nowSec = Ma
     session: sk,
     account: aa,
     state,
-    canRevoke: state === 'active' || state === 'expired',
+    canRevoke: state === 'active' || state === 'scheduled' || state === 'expired',
     unrestricted: data.merkleRoot === ZERO_ROOT && state !== 'inactive',
     merkleRoot: data.merkleRoot,
     validAfter: data.validAfter,

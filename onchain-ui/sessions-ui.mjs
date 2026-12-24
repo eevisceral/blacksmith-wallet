@@ -96,6 +96,8 @@ async function renderList() {
     const label =
       it.state === 'active'
         ? `Active · ${scope} · ${it.expiryLabel}`
+        : it.state === 'scheduled'
+          ? `Scheduled · ${scope} · starts ${new Date(it.validAfter * 1000).toUTCString()}`
         : it.state === 'expired'
           ? `Expired · ${it.expiryLabel}`
           : it.state === 'revoked'

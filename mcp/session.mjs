@@ -446,7 +446,10 @@ export function encodeInvalidateNonceExecute(nonce) {
 }
 
 export function decodeNoncesResult(rawHex) {
-  const clean = String(rawHex || '0x').replace(/^0x/i, '').padStart(128, '0');
+  if (typeof rawHex !== 'string' || !/^0x[0-9a-f]{128}$/i.test(rawHex)) {
+    throw new Error('Invalid session nonces response.');
+  }
+  const clean = rawHex.slice(2);
   return {
     lastNonce: BigInt('0x' + clean.slice(0, 64)),
     invalidNonce: BigInt('0x' + clean.slice(64, 128)),
@@ -454,7 +457,10 @@ export function decodeNoncesResult(rawHex) {
 }
 
 export function decodeSessionDataResult(rawHex) {
-  const clean = String(rawHex || '0x').replace(/^0x/i, '').padStart(320, '0');
+  if (typeof rawHex !== 'string' || !/^0x[0-9a-f]{320}$/i.test(rawHex)) {
+    throw new Error('Invalid session data response.');
+  }
+  const clean = rawHex.slice(2);
   return {
     merkleRoot: '0x' + clean.slice(0, 64).toLowerCase(),
     validAfter: Number(BigInt('0x' + clean.slice(64, 128))),
