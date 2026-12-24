@@ -272,6 +272,23 @@ export async function startSignerd(opts = {}) {
     throw new Error('signerd socket mode must be 0600 or 0660.');
   }
   const authToken = opts.authToken !== undefined ? String(opts.authToken) : loadToken(opts.tokenFile);
+  const vsockSpec = opts.vsock || String(process.env.BLACKSMITH_SIGNERD_VSOCK || '').trim();
+  const vAtt = opts.vsockAttestation || {};
+  const clientToken = opts.vsockToken;
+  const vsockMethods = new Set(['ping', 'attestation.generate']);
+  if (vsockSpec) {
+    if (typeof clientToken !== 'string' || !clientToken.trim() || tokenMatches(clientToken, authToken)) {
+      throw new Error('vsock requires a separate nonempty client token.');
+    }
+    if (vAtt.requireClientQuote !== true || !/^0x[0-9a-f]{64}$/i.test(vAtt.expectedClientMeasurement) ||
+        typeof vAtt.verifyClientQuote !== 'function') {
+      throw new Error('vsock requires a pinned client measurement and an identity verifier.');
+    }
+    if (opts.vsockTransactions === true) {
+      vsockMethods.add('userop.sign');
+      vsockMethods.add('userop.submit');
+    }
+  }
   const allowedUids = Array.isArray(opts.allowedUids)
     ? opts.allowedUids.map(Number)
     : process.env.BLACKSMITH_SIGNERD_ALLOWED_UIDS
@@ -1183,10 +1200,8 @@ export async function startSignerd(opts = {}) {
   });
   chmodSync(socketPath, sockMode);
 
-  const vsockSpec = opts.vsock || String(process.env.BLACKSMITH_SIGNERD_VSOCK || '').trim();
   let vsockServer = null;
   if (vsockSpec) {
-    const vAtt = (opts.vsockAttestation && typeof opts.vsockAttestation === 'object' ? opts.vsockAttestation : {});
     vsockServer = await createVsockServer({
       vsock: vsockSpec,
       bridgeHost: opts.vsockBridgeHost || '127.0.0.1',
@@ -1194,17 +1209,20 @@ export async function startSignerd(opts = {}) {
       serverFactory: opts.vsockServerFactory || null,
       teeType: vAtt.teeType || 'nitro',
       measurement: vAtt.measurement || '0x' + '11'.repeat(32),
-      requireClientQuote: Boolean(vAtt.requireClientQuote),
+      requireClientQuote: true,
       expectedClientMeasurement: vAtt.expectedClientMeasurement || '',
-      verifyClientQuote: vAtt.verifyClientQuote || null,
+      verifyClientQuote: vAtt.verifyClientQuote,
       buildServerQuote: vAtt.buildServerQuote || null,
       onRpc: async (msg) => {
         const id = msg && msg.id !== undefined ? msg.id : null;
         if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') {
           return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } };
         }
-        if (authToken && !tokenMatches(authToken, msg.auth)) {
+        if (typeof msg.auth !== 'string' || !tokenMatches(clientToken, msg.auth)) {
           return { jsonrpc: '2.0', id, error: { code: -32001, message: 'Unauthorized signerd client token.' } };
+        }
+        if (!vsockMethods.has(msg.method)) {
+          return { jsonrpc: '2.0', id, error: { code: -32003, message: 'Method unavailable to vsock clients.' } };
         }
         const reqSpan = startSpan('signerd.dispatch', {
           kind: 'SERVER',
@@ -1220,6 +1238,10 @@ export async function startSignerd(opts = {}) {
           return { jsonrpc: '2.0', id, error: { code, message: (e && e.message) || 'signerd error' } };
         }
       },
+    }).catch(error => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+      throw error;
     });
   }
 

@@ -622,11 +622,12 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
 
   const authToken = 'vsock-test-secret-token';
   const sockPath = join(homeDir, 'signerd.sock');
+  const base = { socketPath: sockPath, requireSignedPolicy: false, skipIntegrityCheck: true, vsock: '16:5005' };
+  await assert.rejects(startSignerd(base), /separate nonempty/);
+  await assert.rejects(startSignerd({ ...base, vsockToken: authToken }), /identity verifier/);
   const daemon = await startSignerd({
-    socketPath: sockPath,
-    requireSignedPolicy: false,
-    skipIntegrityCheck: true,
-    authToken,
+    ...base,
+    vsockToken: authToken,
     vsock: '16:5005',
     vsockBridgePort: 0,
     vsockAttestation: {
@@ -647,6 +648,8 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
   process.env.BLACKSMITH_SIGNERD_VSOCK = '16:5005';
   assert.equal(isSignerdConfigured(), true);
 
+  const clientAuth = { vsockToken: authToken, verifyServerQuote: q => q.measurement === serverMeasurement,
+    expectedServerMeasurement: serverMeasurement };
   // Successful attested RPC over vsock
   const ping = await signerdCall(
     'ping',
@@ -654,7 +657,7 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
     {
       vsock: '16:5005',
       vsockBridgePort: daemon.vsock.bridgePort,
-      authToken,
+      ...clientAuth,
       clientTeeType: 'nitro',
       clientMeasurement,
       expectedServerTeeType: 'nitro',
@@ -663,6 +666,11 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
   );
   assert.equal(ping.ok, true);
 
+  await assert.rejects(signerdCall('keystore.unlock', {}, {
+    vsock: '16:5005', vsockBridgePort: daemon.vsock.bridgePort,
+    ...clientAuth, clientMeasurement, expectedServerMeasurement: serverMeasurement,
+  }), /unavailable to vsock clients/);
+
   // Attestation generation RPC over vsock
   const att = await signerdCall(
     'attestation.generate',
@@ -670,7 +678,7 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
     {
       vsock: '16:5005',
       vsockBridgePort: daemon.vsock.bridgePort,
-      authToken,
+      ...clientAuth,
       clientMeasurement,
       expectedServerMeasurement: serverMeasurement,
     },
@@ -689,7 +697,7 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
         {
           vsock: '16:5005',
           vsockBridgePort: daemon.vsock.bridgePort,
-          authToken,
+          ...clientAuth,
         },
       ),
     /ATTESTATION_FAILED/i,
@@ -704,7 +712,7 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
         {
           vsock: '16:5005',
           vsockBridgePort: daemon.vsock.bridgePort,
-          authToken,
+          ...clientAuth,
           clientMeasurement,
           expectedServerMeasurement: '0x' + 'dd'.repeat(32),
         },
@@ -721,7 +729,7 @@ test('Phase 12 TEE vsock transport: address parsing, fragmented framing, quote v
         {
           vsock: '16:5005',
           vsockBridgePort: daemon.vsock.bridgePort,
-          authToken: 'wrong-token',
+          ...clientAuth, vsockToken: 'wrong-token',
           clientMeasurement,
           expectedServerMeasurement: serverMeasurement,
         },

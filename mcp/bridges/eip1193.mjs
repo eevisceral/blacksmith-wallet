@@ -81,6 +81,8 @@ export function createEip1193Provider({
   policy = null,
   policyOpts = {},
   homeDir = blacksmithHome(),
+  permissionPrincipal,
+  approvePermission,
   useSignerd = false,
   live = false,
   signer = 'auto',
@@ -389,11 +391,15 @@ export function createEip1193Provider({
         }
 
         case 'wallet_grantPermissions':
-          result = handleWalletGrantPermissions(params, { homeDir });
+          result = handleWalletGrantPermissions(params, { homeDir, authority: {
+            account: sender, chainId: currentChainId, principal: permissionPrincipal, approve: approvePermission,
+          } });
           break;
 
         case 'wallet_revokePermissions':
-          result = handleWalletRevokePermissions(params, { homeDir });
+          result = handleWalletRevokePermissions(params, { homeDir, authority: {
+            account: sender, chainId: currentChainId, principal: permissionPrincipal, approve: approvePermission,
+          } });
           break;
 
         default: {

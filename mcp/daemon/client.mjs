@@ -55,15 +55,19 @@ export function signerdCall(method, params = {}, opts = {}) {
     params = { ...params, namespace: activeNamespace() };
   }
   const timeoutMs = Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
-  const auth = opts.authToken !== undefined ? String(opts.authToken) : readAuthToken(opts.tokenFile);
+  const useVsock = opts.vsock || (!opts.socketPath ? signerdVsockAddress() : '');
+  const auth = useVsock ? opts.vsockToken : (opts.authToken !== undefined ? String(opts.authToken) : readAuthToken(opts.tokenFile));
   const id = nextId++;
 
-  const vsockSpec = opts.vsock || (!opts.socketPath ? signerdVsockAddress() : '');
-  if (vsockSpec) {
+  if (useVsock) {
+    if (typeof auth !== 'string' || !auth.trim() || typeof opts.verifyServerQuote !== 'function' ||
+        !/^0x[0-9a-f]{64}$/i.test(opts.expectedServerMeasurement)) {
+      return Promise.reject(new Error('ATTESTATION_FAILED: dedicated token and pinned server identity verifier required.'));
+    }
     const req = { jsonrpc: '2.0', id, method, params: jsonSafe(params) };
     if (auth) req.auth = auth;
     return vsockRpcCall({
-      vsock: vsockSpec,
+      vsock: useVsock,
       bridgeHost: opts.vsockBridgeHost || '127.0.0.1',
       bridgePort: opts.vsockBridgePort != null ? opts.vsockBridgePort : null,
       socketFactory: opts.vsockSocketFactory || null,

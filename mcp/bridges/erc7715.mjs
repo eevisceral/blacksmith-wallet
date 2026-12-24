@@ -1,7 +1,7 @@
 /**
  * ERC-7715 (`wallet_grantPermissions` / `wallet_revokePermissions`) bridge.
  * Translates ERC-7715 permission requests to/from Blacksmith Policy Engine v2
- * documents and session-key permission sets, with tombstone-backed revocation.
+ * documents and session-key permission sets, with operator-approved, grant-scoped revocation.
  * Zero npm dependencies.
  */
 import { createHash } from 'node:crypto';
@@ -20,7 +20,6 @@ import { blacksmithHome, canonicalJson } from '../policy.mjs';
 import { compilePolicyToSessionPerms } from '../session-merkle.mjs';
 import { encodeDisableSessionExecute } from '../session.mjs';
 import { encodeBumpEpoch } from '../adapters/erc7579-v07.mjs';
-import { recordTombstone } from '../tombstone.mjs';
 import { recordAuditSafe } from '../audit.mjs';
 import { startSpan } from '../telemetry.mjs';
 
@@ -335,7 +334,18 @@ export function policyToGrantPermissions(policy, { chainId = 1, signerAddress = 
 /**
  * Handle an ERC-7715 `wallet_grantPermissions` JSON-RPC call and persist the grant.
  */
-export function handleWalletGrantPermissions(params, { homeDir = blacksmithHome(), now = Date.now(), maxTtlSeconds } = {}) {
+function authorize(action, grant, authority) {
+  const { principal, account, chainId, approve } = authority || {};
+  if (typeof principal !== 'string' || !principal.trim() || !isAddress(grant.account) ||
+      !isAddress(grant.signerAddress) || grant.account !== String(account).toLowerCase() ||
+      grant.chainId !== Number(chainId) || (action === 'revoke' && principal !== grant.principal) ||
+      typeof approve !== 'function' || approve(structuredClone({ ...grant, action, principal })) !== true) {
+    throw new Error('erc7715: operator approval required for this principal, account and chain.');
+  }
+  return principal;
+}
+
+export function handleWalletGrantPermissions(params, { homeDir = blacksmithHome(), now = Date.now(), maxTtlSeconds, authority } = {}) {
   const req = Array.isArray(params) ? params[0] : params;
   const span = startSpan('bridge.erc7715.grant', { homeDir, now });
   try {
@@ -343,8 +353,11 @@ export function handleWalletGrantPermissions(params, { homeDir = blacksmithHome(
       nowSec: Math.floor(now / 1000),
       ...(maxTtlSeconds != null ? { maxTtlSeconds } : {}),
     });
+    const principal = authorize('grant', translated, authority);
     const store = readGrants(homeDir);
+    if (Object.hasOwn(store, translated.permissionsContext)) throw new Error('erc7715: grant already recorded.');
     store[translated.permissionsContext] = {
+      principal,
       grantId: translated.grantId,
       permissionsContext: translated.permissionsContext,
       chainId: translated.chainId,
@@ -390,11 +403,11 @@ export function handleWalletGrantPermissions(params, { homeDir = blacksmithHome(
 
 /**
  * Handle an ERC-7715 `wallet_revokePermissions` JSON-RPC call:
- * marks the grant revoked, tombstones the session signer key, and returns on-chain revocation calldata.
+ * marks the grant revoked, leaves signer lifecycle to the operator, and returns on-chain revocation calldata.
  */
 export function handleWalletRevokePermissions(
   params,
-  { homeDir = blacksmithHome(), now = Date.now(), actor = 'operator', validator = '' } = {},
+  { homeDir = blacksmithHome(), now = Date.now(), authority, validator = '' } = {},
 ) {
   const req = Array.isArray(params) ? params[0] : params;
   if (!req || typeof req !== 'object') throw new Error('erc7715: revoke request must be an object.');
@@ -405,28 +418,19 @@ export function handleWalletRevokePermissions(
   try {
     const store = readGrants(homeDir);
     let key = ctx;
-    if (!store[key]) {
+    if (!Object.hasOwn(store, key)) {
       const found = Object.keys(store).find((k) => store[k] && store[k].grantId === ctx);
       if (found) key = found;
     }
-    const grant = store[key];
+    const grant = Object.hasOwn(store, key) && store[key];
     if (!grant) {
       throw new Error(`erc7715: grant "${ctx}" not found.`);
     }
+    if (grant.revoked) throw new Error('erc7715: grant already revoked.');
+    const actor = authorize('revoke', grant, authority);
     grant.revoked = true;
     grant.revokedAt = now;
     writeGrants(homeDir, store);
-
-    if (grant.signerAddress && isAddress(grant.signerAddress)) {
-      recordTombstone({
-        address: grant.signerAddress,
-        reason: `ERC-7715 permission grant ${grant.grantId} revoked`,
-        actor,
-        account: grant.account || '',
-        homeDir,
-        now,
-      });
-    }
 
     const disableCallData =
       grant.signerAddress && isAddress(grant.signerAddress)
@@ -458,7 +462,7 @@ export function handleWalletRevokePermissions(
       ok: true,
       grantId: grant.grantId,
       permissionsContext: grant.permissionsContext,
-      tombstonedSigner: grant.signerAddress,
+      tombstonedSigner: null,
       disableCallData,
       bumpEpochCallData,
     };
