@@ -377,6 +377,17 @@ test('Phase 1B ledger defense: deleting spend.json in-process no longer resets l
   // Deleting legacy spend.json does not erase the append-only spend.jsonl ledger.
   unlinkSync(join(dir, 'spend.json'));
   assert.match(reserveSpend(op, h2, pol, true), /lifetime native/);
+
+  const ledger = join(dir, 'spend.jsonl');
+  const committed = JSON.parse(readFileSync(ledger, 'utf8'));
+  for (const damaged of [
+    { ...committed, type: 'unknown' },
+    { ...committed, native: undefined },
+    { ...committed, native: '-1' },
+  ]) {
+    writeFileSync(ledger, JSON.stringify(damaged) + '\n');
+    assert.throws(() => reserveSpend(op, h2, pol, true), /spend\.jsonl is malformed/);
+  }
 });
 
 test('Same-UID tamper baseline: forging dry-runs.json in-process satisfies sawDryRun (isolated when using signerd)', (t) => {

@@ -23,6 +23,22 @@ const LOCK_TIMEOUT_MS = 5000;
 const DEFAULT_HOLD_TTL_MS = 15 * 60 * 1000;
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
+function readAmount(value) {
+  if ((typeof value !== 'string' && !Number.isSafeInteger(value)) || !/^\d+$/.test(String(value))) {
+    throw new Error('Invalid ledger amount');
+  }
+  return BigInt(value);
+}
+
+function syncDirectory(path) {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function sleepSync(ms) {
   Atomics.wait(WAIT_BUF, 0, 0, ms);
 }
@@ -84,17 +100,17 @@ export function readLegacySpend(homeDir) {
   }
   try {
     const j = JSON.parse(raw);
-    if (!j || !/^\d+$/.test(String(j.native))) throw new Error('Invalid native amount');
+    const native = readAmount(j?.native);
     const spent = {};
     const allow = {};
-    for (const [k, v] of Object.entries(j.spent || {})) spent[k.toLowerCase()] = BigInt(v);
+    for (const [k, v] of Object.entries(j.spent || {})) spent[k.toLowerCase()] = readAmount(v);
     for (const [tok, sp] of Object.entries(j.allow || {})) {
       const t = tok.toLowerCase();
       allow[t] = {};
-      for (const [s, v] of Object.entries(sp || {})) allow[t][s.toLowerCase()] = BigInt(v);
+      for (const [s, v] of Object.entries(sp || {})) allow[t][s.toLowerCase()] = readAmount(v);
     }
     return {
-      native: BigInt(j.native || 0),
+      native,
       spent,
       allow,
       ops: { ...(j.ops || {}) },
@@ -125,6 +141,7 @@ export function writeLegacySpend(homeDir, book) {
       closeSync(fd);
     }
     renameSync(pending, p);
+    syncDirectory(dirname(p));
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -132,15 +149,27 @@ export function writeLegacySpend(homeDir, book) {
 
 export function readLedgerRecords(homeDir) {
   const p = spendLedgerPath(homeDir);
-  if (!existsSync(p)) return [];
-  const raw = readFileSync(p, 'utf8');
+  let raw;
+  try { raw = readFileSync(p, 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
   const out = [];
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const r = JSON.parse(trimmed);
-      if (!r || typeof r !== 'object' || !r.opHash) throw new Error('Invalid record');
+      if (typeof r?.opHash !== 'string' || !r.opHash || !Number.isFinite(r.ts)) throw new Error('Invalid record');
+      if (r.type === 'gas_revert') {
+        readAmount(r.gasWei);
+        readAmount(r.relayerGasWei);
+      } else {
+        if (r.type !== 'hold' && r.type !== 'commit') throw new Error('Invalid record type');
+        if (!Array.isArray(r.spent) || !Array.isArray(r.allow)) throw new Error('Missing spend details');
+        readAmount(r.native);
+        deserializeMove(r);
+      }
       out.push(r);
     } catch {
       throw new Error('spend.jsonl is malformed. Restore the spending ledger before continuing.');
@@ -155,6 +184,7 @@ export function appendLedgerRecord(homeDir, record) {
   const existed = existsSync(p);
   appendFileSync(p, JSON.stringify(record) + '\n', { mode: 0o600, flush: true });
   if (!existed) {
+    syncDirectory(dirname(p));
     try {
       chmodSync(p, 0o600);
     } catch {
@@ -199,27 +229,27 @@ export function deserializeMove(rec) {
   for (const [addr, flow] of Object.entries(rec.byRecipient || {})) {
     const erc20 = {};
     for (const [tok, amt] of Object.entries((flow && flow.erc20) || {})) {
-      erc20[tok.toLowerCase()] = BigInt(amt);
+      erc20[tok.toLowerCase()] = readAmount(amt);
     }
     byRecipient[addr.toLowerCase()] = {
-      native: BigInt((flow && flow.native) || 0),
+      native: readAmount(flow?.native ?? 0),
       erc20,
     };
   }
-  const prefund = BigInt(rec.prefund || 0);
-  const relayerGasWei = BigInt(rec.relayerGasWei || 0);
-  const gasWei = rec.gasWei != null ? BigInt(rec.gasWei) : prefund + relayerGasWei;
-  const paymasterGasWei = BigInt(rec.paymasterGasWei || 0);
+  const prefund = readAmount(rec.prefund ?? 0);
+  const relayerGasWei = readAmount(rec.relayerGasWei ?? 0);
+  const gasWei = rec.gasWei != null ? readAmount(rec.gasWei) : prefund + relayerGasWei;
+  const paymasterGasWei = readAmount(rec.paymasterGasWei ?? 0);
   const paymaster = rec.paymaster ? String(rec.paymaster).toLowerCase() : '';
   return {
-    native: BigInt(rec.native || 0),
+    native: readAmount(rec.native ?? 0),
     prefund,
     gasWei,
     relayerGasWei,
     paymasterGasWei,
     paymaster,
-    spent: (rec.spent || []).map(([t, a]) => [String(t).toLowerCase(), BigInt(a)]),
-    allow: (rec.allow || []).map(([t, s, a, k]) => [String(t).toLowerCase(), String(s).toLowerCase(), BigInt(a), k]),
+    spent: (rec.spent || []).map(([t, a]) => [String(t).toLowerCase(), readAmount(a)]),
+    allow: (rec.allow || []).map(([t, s, a, k]) => [String(t).toLowerCase(), String(s).toLowerCase(), readAmount(a), k]),
     byRecipient,
   };
 }
