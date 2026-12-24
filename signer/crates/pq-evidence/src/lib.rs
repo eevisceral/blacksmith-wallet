@@ -489,7 +489,13 @@ impl ChainEvidenceEvaluator {
         // 5. Check quorum agreement on vault state (epoch, sequences, balance, pending recovery)
         let mut state_groups: BTreeMap<String, Vec<&RpcObservation>> = BTreeMap::new();
         for obs in &fresh_obs {
-            let key = serde_json::to_string(&obs.vault_state).unwrap_or_default();
+            let mut state = obs.vault_state.clone();
+            state.vault.make_ascii_lowercase();
+            state.code_hash.make_ascii_lowercase();
+            if let Some(pending) = &mut state.pending_recovery {
+                pending.pending_id.make_ascii_lowercase();
+            }
+            let key = serde_json::to_string(&state).unwrap_or_default();
             state_groups.entry(key).or_default().push(obs);
         }
 
@@ -682,7 +688,8 @@ mod tests {
         let mut eval = ChainEvidenceEvaluator::new(ChainProfile::ethereum_l1(CODE_HASH));
         let now = 1_800_000_100;
         let o1 = obs("rpc-a", 100, "0xfin100", 164, "0xlat164", now - 12, 3);
-        let o2 = obs("rpc-b", 100, "0xfin100", 164, "0xlat164", now - 12, 3);
+        let mut o2 = obs("rpc-b", 100, "0xfin100", 164, "0xlat164", now - 12, 3);
+        o2.vault_state.code_hash.make_ascii_uppercase();
         let report = eval.evaluate(&[o1, o2], &[], now);
 
         assert_eq!(report.state, NetworkState::Verified);

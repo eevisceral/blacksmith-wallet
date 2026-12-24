@@ -82,7 +82,8 @@ export function validateSignedEnvelope(envelope) {
   const opBytes = hexToBytes(envelope.opHex);
   const decoded = decodeOperation(opBytes);
   const opId = computeOperationId(opBytes);
-  if (envelope.operationId && normalizeBytes32(envelope.operationId) !== opId) {
+  if (!envelope.operationId) throw new ProtocolError('INVALID_SCHEMA', 'SignedEnvelope requires operationId');
+  if (normalizeBytes32(envelope.operationId) !== opId) {
     throw new ProtocolError('OP_ID_MISMATCH', 'operationId does not match canonical opHex');
   }
   if (!Array.isArray(envelope.signatures)) {

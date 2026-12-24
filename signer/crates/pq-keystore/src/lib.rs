@@ -560,13 +560,6 @@ pub fn write_keystore_file(path: &Path, ks: &EncryptedKeystore) -> Result<(), Ke
             .map_err(|e| KeystoreError::Io(e.to_string()))?;
     }
 
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            fs::remove_file(path).map_err(|e| KeystoreError::Io(e.to_string()))?;
-        }
-    }
-
     fs::rename(&tmp_path, path).map_err(|e| KeystoreError::Io(e.to_string()))?;
     Ok(())
 }

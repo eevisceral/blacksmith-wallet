@@ -79,27 +79,29 @@ export async function fetchFinalizedCheckpoint(beaconUrl, { fetchImpl = globalTh
   const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 8000;
   const timer = setTimeout(() => ac.abort(), ms);
 
-  let res;
-  try {
-    res = await fetchImpl(endpoint, {
-      headers: { accept: 'application/json' },
-      signal: ac.signal,
-    });
-  } catch (e) {
-    throw new Error(`Beacon API request failed (${endpoint}): ${e?.message || 'network error'}`);
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (!res || !res.ok) {
-    throw new Error(`Beacon API returned HTTP ${res?.status ?? 'error'} from ${endpoint}`);
-  }
-
   let json;
   try {
-    json = await res.json();
-  } catch {
-    throw new Error(`Beacon API returned invalid JSON from ${endpoint}`);
+    let res;
+    try {
+      res = await fetchImpl(endpoint, {
+        headers: { accept: 'application/json' },
+        signal: ac.signal,
+      });
+    } catch (e) {
+      throw new Error(`Beacon API request failed (${endpoint}): ${e?.message || 'network error'}`);
+    }
+
+    if (!res || !res.ok) {
+      throw new Error(`Beacon API returned HTTP ${res?.status ?? 'error'} from ${endpoint}`);
+    }
+
+    try {
+      json = await res.json();
+    } catch {
+      throw new Error(`Beacon API returned invalid JSON from ${endpoint}`);
+    }
+  } finally {
+    clearTimeout(timer);
   }
 
   const payload = json?.data?.message?.body?.execution_payload;
@@ -438,7 +440,7 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
   ]);
 
   const pinTag =
-    (latestBlock && normHash(latestBlock.hash)) ||
+    (latestBlock && normHash(latestBlock.hash) && { blockHash: normHash(latestBlock.hash), requireCanonical: true }) ||
     (latestBlock && latestBlock.number) ||
     'latest';
 
@@ -475,7 +477,7 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
       finalizedBlock &&
       normHash(finalizedBlock.hash)
     ) {
-      const finTag = normHash(finalizedBlock.hash);
+      const finTag = { blockHash: normHash(finalizedBlock.hash), requireCanonical: true };
       const finVs = await rpcCall('eth_call', [{ to: vault, data: VAULT_SELECTORS.vaultState }, finTag]).catch(
         () => null
       );
@@ -499,7 +501,7 @@ export async function inspectVaultAtPinnedBlock(rpcCall, vaultAddress, opts = {}
           if (deployed && fin.hash && normHash(fin.hash)) {
             const altVs = await fn('eth_call', [
               { to: vault, data: VAULT_SELECTORS.vaultState },
-              normHash(fin.hash),
+              { blockHash: normHash(fin.hash), requireCanonical: true },
             ]).catch(() => null);
             if (typeof altVs === 'string' && altVs.startsWith('0x') && altVs.length > 2) {
               stateHash = keccak256(hexToBytes(altVs));

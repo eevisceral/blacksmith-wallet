@@ -248,7 +248,7 @@ Usage:
   blacksmith-signer evidence --profile <profile.json> --observations <obs.json> [flags]
 
 Required flags:
-  --profile <file>        ChainProfile JSON file (chainId, genesisHash, expectedCodeHash, ...)
+  --profile <file>        ChainProfile JSON file (chainId, genesisHash, expectedVaultCodeHash, ...)
   --observations <file>   JSON array of RpcObservation records
 
 Optional flags:
@@ -257,7 +257,7 @@ Optional flags:
   -h, --help              Show this help
 
 Output (stdout JSON):
-  ChainEvidenceReport { state, reason, pinnedBlock, ... }
+  ChainEvidenceReport { state, reasons, agreedLatest, agreedFinalized, ... }
 
 Examples:
   # Evaluate recorded RPC observations at a deterministic timestamp
@@ -265,7 +265,7 @@ Examples:
 
   # Evaluate observations with a live Beacon finalized checkpoint
   blacksmith-signer evidence --profile profile.json --observations obs.json \\
-    --beacon-url https://ethereum-beacon-api.publicnode.com
+    --beacon-url http://127.0.0.1:5052
 ";
 
 pub const PREDICT_VAULT_HELP: &str = "\
@@ -345,7 +345,7 @@ Optional flags:
 What it verifies (zero network access, never touches user keystores):
   1. Embedded NIST ACVP FIPS 205 SLH-DSA-SHA2-128s keyGen, sigGen, and sigVer KATs
   2. Paper seed backup (bkv1-...) export, deterministic restore, and typo-checksum rejection
-  3. Master phrase (bkv1m-...) deterministic dual-key derivation and checksum rejection
+  3. Master phrase (bkv1m-...) deterministic dual-key derivation
   4. Encrypted keystore Argon2id + XChaCha20-Poly1305 round-trip and wrong-passphrase rejection
   5. Offline CREATE2 PQVault address prediction determinism
 
