@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { jrpc } from '../rpc.mjs';
@@ -9,6 +10,7 @@ import { keccak256 } from '../../mcp/eth-crypto.mjs';
 export { normChain };
 import { checkRecords, checkDist } from './pin-check.mjs';
 import { loadRepoEnv } from './env.mjs';
+import { redactRpcLogs, rpcHostname } from './rpc-logs.mjs';
 
 const KEY_FLAGS = ['--private-key', '--private-keys', '--mnemonic', '--mnemonic-passphrase', '--mnemonic-derivation-path'];
 const KEY_ENV = ['FOUNDRY_ETH_PRIVATE_KEY', 'ETH_PRIVATE_KEY', 'PRIVATE_KEY', 'MNEMONIC'];
@@ -157,6 +159,19 @@ export async function preflight({ chain, rpcUrl, broadcast }) {
   return { pin, dist, factoryOn, hostOn, skip: false };
 }
 
+function runForge(args, cwd, rpcUrl) {
+  const child = spawn('forge', args, { cwd, stdio: ['inherit', 'pipe', 'pipe'] });
+  for (const [input, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+    createInterface({ input }).on('line', (line) => {
+      output.write(redactRpcLogs(line, [rpcUrl]) + '\n');
+    });
+  }
+  return new Promise((resolve, reject) => {
+    child.once('close', (status) => resolve(status ?? 1));
+    child.once('error', reject);
+  });
+}
+
 async function main() {
   loadRepoEnv();
   const argv = process.argv.slice(2);
@@ -186,7 +201,7 @@ async function main() {
   try {
     pf = await preflight({ chain: parsed.chain, rpcUrl: rpc.url, broadcast: parsed.broadcast });
   } catch (e) {
-    console.error('Preflight failed:', e.message || e);
+    console.error('Preflight failed at', rpcHostname(rpc.url), '-', redactRpcLogs(e.message || e, [rpc.url]));
     process.exit(2);
   }
   if (pf.error) {
@@ -207,20 +222,19 @@ async function main() {
     process.exit(0);
   }
   if (parsed.broadcast) {
-    console.error('Broadcasting Deploy.run on chain', parsed.chain, 'via', rpc.url);
+    console.error('Broadcasting Deploy.run on chain', parsed.chain, 'via', rpcHostname(rpc.url));
     console.error('The node receives signed raw transactions only. Abort now if that is not what you meant.');
   } else {
     console.error('Simulate only (no --broadcast). chain', parsed.chain);
   }
   const contracts = join(dirname(fileURLToPath(import.meta.url)), '../contracts');
-  const r = spawnSync('forge', built.args, { cwd: contracts, stdio: 'inherit' });
-  process.exit(r.status === 0 ? 0 : r.status || 1);
+  process.exitCode = await runForge(built.args, contracts, rpc.url);
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 if (isMain) {
   main().catch((e) => {
-    console.error(e.message || e);
+    console.error(redactRpcLogs(e.message || e, [process.env.ETH_RPC, process.env.BASE_RPC].filter(Boolean)));
     process.exit(1);
   });
 }

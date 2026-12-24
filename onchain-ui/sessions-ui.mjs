@@ -144,8 +144,7 @@ async function revokeOnChain(sessionKey) {
     const sig = await window.ethereum.request({ method: 'personal_sign', params: [uoh, eoa] });
     op.signature = packSudoSignature(sig);
     const data = encodeHandleOps(op, eoa);
-    const gasEst = await jrpc(getRpcUrl(), 'eth_estimateGas', [{ from: eoa, to: ENTRY_POINT, data }]).catch(() => '0x0');
-    const gas = outerHandleOpsGas(op, gasEst);
+    const gas = outerHandleOpsGas(op);
     setNote('Confirm EntryPoint.handleOps transaction in your wallet…');
     await checkWallet(expected);
     const txHash = await window.ethereum.request({

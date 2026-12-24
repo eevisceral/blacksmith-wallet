@@ -1122,9 +1122,7 @@ async function executeNextMigrationStep() {
   const sig = await provider.request({ method: 'personal_sign', params: [localHash, eoa] });
   op.signature = packSudoSignature(sig);
   const handleData = encodeHandleOps(op, eoa);
-  await rpcCall('eth_call', [{ from: eoa, to: ENTRY_POINT, data: handleData }, 'latest']);
-  const estHex = await rpcCall('eth_estimateGas', [{ from: eoa, to: ENTRY_POINT, data: handleData }]);
-  const outerGas = outerHandleOpsGas(gas, estHex);
+  const outerGas = outerHandleOpsGas(gas);
   checkPlan();
   const txHash = await provider.request({
     method: 'eth_sendTransaction',

@@ -4,6 +4,7 @@ import {
   EIP712_DOMAIN_TYPEHASH,
   KERNEL_EIP712_NAME,
   encodeGetNonce,
+  encodeBalanceOf,
   hashUserOp,
   encodeHandleOps,
   encodeSessionEnableData,
@@ -12,7 +13,6 @@ import {
   packSessionPluginSignature,
   packEnableSignature,
   sessionValidatorData,
-  classifyHandleOpsRevert,
   SIG_MODE_ENABLE,
   isEnableOp,
 } from '../onchain-ui/kernel.mjs';
@@ -53,7 +53,7 @@ import {
 import { recordAuditSafe } from './audit.mjs';
 import { checkBreakerGate, evaluateAnomalies, tripBreaker } from './monitor.mjs';
 import { activeNamespace } from './namespace.mjs';
-import { parsePaymasterAndData, validatePaymasterPolicy, verifyPaymasterOnChain } from './paymaster.mjs';
+import { parsePaymasterAndData, requiredPrefundV06, validatePaymasterPolicy, verifyPaymasterOnChain } from './paymaster.mjs';
 import { assertKeyNotRevoked } from './tombstone.mjs';
 import { isIntegrityError } from './integrity.mjs';
 import { verifyDelegationChain } from './delegation.mjs';
@@ -419,7 +419,7 @@ export async function signUserOp(draft, opts = {}) {
   let diffSim = null;
   let stateDiffHash = '';
   if (opts.skipSimulation !== true) {
-    diffSim = await simulateStateDiff(op, {
+    diffSim = await simulateStateDiff({ ...op, signature: '0x' }, {
       policy: pol,
       intent,
       requireSimulation: pol.require_simulation,
@@ -851,33 +851,26 @@ export async function attachEnableSignature(op, chainId, kernel, session, nonce,
   return { op, userOpHash: hash, enableData: pack.enableData };
 }
 
-function aaHint(m) {
-  if (/AA25/i.test(m)) return 'AA25 — stale nonce. Rebuild the UserOp.';
-  if (classifyHandleOpsRevert(m) === 'prefund' || /AA21/i.test(m)) {
-    return 'AA21 — the Kernel cannot cover the prefund. Add ETH to the Kernel or to its EntryPoint deposit, or send less.';
-  }
-  if (/AA23/i.test(m)) return 'AA23 — validation reverted (not a signature miss). Check session enable, permissions, or callData. ' + m;
-  if (classifyHandleOpsRevert(m) === 'sig' || /AA24/i.test(m)) {
-    return 'AA24 — signature error. Re-sign the current userOpHash (session keys use personal_sign).';
-  }
-  return 'handleOps reverted: ' + m;
-}
-
-export async function simulateHandleOps(op, from) {
-  // The bare-selector call of an enable UserOp may revert by design; the session is installed during validation anyway.
-  const revert = isEnableOp(op) ? null : await executionRevert(op.sender, op.callData);
+async function preflightUserOp(op) {
+  const enable = isEnableOp(op);
+  // The bare selector can revert until the validator is installed during an enable operation.
+  const revert = enable ? null : await executionRevert(op.sender, op.callData);
   if (revert != null) {
-    const safeRevert = sanitizeRevertReason(revert);
-    const text = `The Kernel call reverts${safeRevert ? ` (${safeRevert})` : ''}. handleOps would still include this UserOp and charge gas.`;
-    return { ok: false, text, raw: safeRevert };
+    return { ok: false, text: `The Kernel call reverts${revert ? ` (${sanitizeRevertReason(revert)})` : ''}. handleOps would still include this UserOp and charge gas.` };
   }
-  try {
-    await jrpc(getRpcUrl(), 'eth_call', [{ from, to: ENTRY_POINT, data: encodeHandleOps(op, from) }, 'latest']);
-    return { ok: true, text: 'eth_call handleOps succeeded.' };
-  } catch (e) {
-    const m = sanitizeRevertReason((e && e.message) || 'simulation failed');
-    return { ok: false, text: aaHint(m), raw: m };
+  const pm = parsePaymasterAndData(op.paymasterAndData);
+  if (pm.error) return { ok: false, text: pm.error };
+  const [balance, deposit] = await Promise.all([
+    pm.hasPaymaster ? 0n : jrpc(getRpcUrl(), 'eth_getBalance', [op.sender, 'latest']),
+    call(ENTRY_POINT, encodeBalanceOf(pm.hasPaymaster ? pm.paymaster : op.sender)),
+  ]);
+  if (BigInt(balance) + BigInt(deposit) < requiredPrefundV06(op)) {
+    return { ok: false, text: pm.hasPaymaster
+      ? 'The paymaster deposit cannot cover the prefund.'
+      : 'The Kernel and its EntryPoint deposit cannot cover the prefund.' };
   }
+  const checked = enable ? 'Nonce and prefund checked for session enable.' : 'Nonce, prefund, and Kernel execution checked.';
+  return { ok: true, text: checked + ' EntryPoint signature validation runs onchain at submission.' };
 }
 
 export async function submitUserOp(
@@ -934,8 +927,8 @@ export async function submitUserOp(
   if (isLive && !storedMeta) {
     throw new Error('This process has not signed that UserOp. sign_userop keeps the signature here. It is not returned to the chat.');
   }
-  if (storedMeta) op = storedMeta.op;
   const isSessionOp = storedMeta ? storedMeta.signer === 'session' : strip(op.signature).startsWith('00000001');
+  op = storedMeta ? storedMeta.op : { ...op, signature: '0x' };
   if (isSessionOp && storedMeta && storedMeta.session) {
     try {
       assertKeyNotRevoked(storedMeta.session, { sessionEpoch: storedMeta.sessionEpoch ?? 0, account: op.sender });
@@ -1052,7 +1045,7 @@ export async function submitUserOp(
         throw new Error('policy: require_dry_run_first — call submit_userop without live:true first.');
       }
       if (!skipSimulation) {
-        diffSim = await simulateStateDiff(op, {
+        diffSim = await simulateStateDiff({ ...op, signature: '0x' }, {
           policy: livePol,
           intent,
           requireSimulation: livePol.require_simulation,
@@ -1170,7 +1163,7 @@ export async function submitUserOp(
       const held = reserveSpend(op, hash, livePol, false, { ...spendCtx, approved: liveNeedsApproval });
       if (held) throw new Error(held);
     }
-    const sim = await simulateHandleOps(op, from);
+    const sim = await preflightUserOp(op);
     if (!isLive) {
       const bound = getBoundIntent(hash);
       let dryIntent = null;
@@ -1185,7 +1178,7 @@ export async function submitUserOp(
         resolvedIntentHash = bound.intentHash;
       }
       if (!skipSimulation) {
-        diffSim = await simulateStateDiff(op, {
+        diffSim = await simulateStateDiff({ ...op, signature: '0x' }, {
           intent: dryIntent,
           requireSimulation: false,
           jrpcFn,
@@ -1208,6 +1201,7 @@ export async function submitUserOp(
         }
         return {
           dry_run: true,
+          signatureValidated: false,
           simulationOk: false,
           userOpHash: hash,
           simulation: diffSim.error,
@@ -1243,6 +1237,7 @@ export async function submitUserOp(
       }
       return {
         dry_run: true,
+        signatureValidated: false,
         simulationOk: sim.ok,
         userOpHash: hash,
         simulation: sim.text,
@@ -1272,17 +1267,12 @@ export async function submitUserOp(
     }
     const cid2 = Number(await jrpc(getRpcUrl(), 'eth_chainId', [], 8000));
     if (cid2 !== Number(chain)) throw new Error(`RPC chainId changed to ${cid2} before broadcast.`);
-    const [txNonce, block, gasHex] = await Promise.all([
+    const [txNonce, block] = await Promise.all([
       jrpc(getRpcUrl(), 'eth_getTransactionCount', [from, 'pending']),
       jrpc(getRpcUrl(), 'eth_getBlockByNumber', ['latest', false]),
-      jrpc(getRpcUrl(), 'eth_estimateGas', [{ from, to: ENTRY_POINT, data: encodeHandleOps(op, from) }]).catch((e) => {
-        const m = String((e && e.message) || '');
-        if (/revert|insufficient funds/i.test(m)) throw new Error('Live submit blocked: ' + m);
-        return '0x0';
-      }),
     ]);
     const fees = feesFromBlock(block);
-    const outerGasLimit = outerHandleOpsGas(op, gasHex);
+    const outerGasLimit = outerHandleOpsGas(op);
     const outerGasWei = outerGasLimit * fees.maxFeePerGas;
     const baseFeePerGas = block && block.baseFeePerGas != null ? word(block.baseFeePerGas) : null;
     let relayerBalanceWei = null;

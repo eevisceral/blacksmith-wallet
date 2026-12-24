@@ -24,7 +24,6 @@ import {
   parseAmt,
   requiredPrefund,
   missingPrefund,
-  classifyHandleOpsRevert,
   isAddress,
   hasCode,
   accountFromWord,
@@ -36,7 +35,7 @@ import { newAccountsWait } from './account.mjs';
 import { $, eq, word, fmtAmt, short, EMPTY_WALLET } from './util.mjs';
 import { jrpc, getRpcUrl, call, kernelImpl, executionRevert } from './rpc.mjs';
 import { destError } from './dest.mjs';
-import { feesFromBlock, opGas } from './gas.mjs';
+import { feesFromBlock, opGas, outerHandleOpsGas } from './gas.mjs';
 
 const DUMMY65 = PLACEHOLDER_ECDSA;
 export const FACTORY_NOT_DEPLOYED = newAccountsWait('this chain');
@@ -237,26 +236,12 @@ export async function waitTx(hash, opts) {
 
 const PREFUND_MSG = 'The Kernel cannot cover this UserOp’s prefund. Add ETH to the Kernel or to its Deposit, or send less.';
 
-function classifySim(msg) {
-  return classifyHandleOpsRevert(msg);
-}
-
-async function simulateOp(op, from) {
-  try {
-    await jrpc(getRpcUrl(), 'eth_call', [{ from, to: ENTRY_POINT, data: encodeHandleOps(op, from) }, 'latest']);
-    return { ok: true };
-  } catch (e) {
-    const message = e.message || 'Simulation failed.';
-    return { ok: false, message, kind: classifySim(message) };
-  }
-}
-
 async function sendOp(op, ctx) {
   await assertWallet(ctx);
   const data = encodeHandleOps(op, ctx.eoa);
   if (moved(ctx)) throw new Error(MOVED);
   const txHash = await S.wallet('eth_sendTransaction', [
-    { from: ctx.eoa, to: ENTRY_POINT, data, value: '0x0' },
+    { from: ctx.eoa, to: ENTRY_POINT, data, value: '0x0', gas: '0x' + outerHandleOpsGas(op).toString(16) },
   ]);
   setPendingTx(txHash);
   try {
@@ -293,29 +278,10 @@ async function onePhase(ctx, callData, nCalls, fees) {
   }
   const revert = await executionRevert(ctx.aa, callData);
   if (revert != null) throw new Error(`This send would fail${revert ? ` (${revert})` : ''}. Nothing was signed or sent.`);
-  const eoa = ctx.eoa;
-  const sign = async (method, args) => {
-    op.signature = packSudoSignature(await S.wallet(method, args));
-  };
   S.setStatus('Approve in the connected wallet…');
   await assertWallet(ctx);
-  await sign('personal_sign', [hash, eoa]);
+  op.signature = packSudoSignature(await S.wallet('personal_sign', [hash, ctx.eoa]));
   if (moved(ctx)) throw new Error(MOVED);
-  let sim = await simulateOp(op, eoa);
-  if (!sim.ok && sim.kind === 'sig') {
-    try {
-      // eth_sign is the only widely-exposed raw-hash path; wallets may refuse it
-      await assertWallet(ctx);
-      await sign('eth_sign', [eoa, hash]);
-      sim = await simulateOp(op, eoa);
-    } catch (e2) {
-      throw new Error(e2.message || 'Wallet refused the backup signature. Try again or use a different wallet.');
-    }
-  }
-  if (!sim.ok) {
-    if (sim.kind === 'prefund') throw new Error(PREFUND_MSG);
-    throw new Error(sim.message);
-  }
   S.setStatus('Confirm in the connected wallet…');
   return await sendOp(op, ctx);
 }

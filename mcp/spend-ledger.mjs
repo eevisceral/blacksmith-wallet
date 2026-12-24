@@ -10,14 +10,16 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  statSync,
+  fsyncSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const LOCK_TIMEOUT_MS = 5000;
-const STALE_LOCK_MS = 30_000;
 const DEFAULT_HOLD_TTL_MS = 15 * 60 * 1000;
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
@@ -55,18 +57,6 @@ export function withSpendLock(homeDir, fn) {
       break;
     } catch (e) {
       if (!e || e.code !== 'EEXIST') throw e;
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-          try {
-            unlinkSync(lockPath);
-          } catch {
-          }
-          continue;
-        }
-      } catch {
-        continue;
-      }
       if (Date.now() >= deadline) {
         throw new Error(`spend ledger lock timed out after ${LOCK_TIMEOUT_MS}ms (${lockPath}).`);
       }
@@ -87,9 +77,14 @@ export function withSpendLock(homeDir, fn) {
 
 export function readLegacySpend(homeDir) {
   const p = spendJsonPath(homeDir);
-  if (!existsSync(p)) return null;
+  let raw;
+  try { raw = readFileSync(p, 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
   try {
-    const j = JSON.parse(readFileSync(p, 'utf8'));
+    const j = JSON.parse(raw);
+    if (!j || !/^\d+$/.test(String(j.native))) throw new Error('Invalid native amount');
     const spent = {};
     const allow = {};
     for (const [k, v] of Object.entries(j.spent || {})) spent[k.toLowerCase()] = BigInt(v);
@@ -105,7 +100,7 @@ export function readLegacySpend(homeDir) {
       ops: { ...(j.ops || {}) },
     };
   } catch {
-    return null;
+    throw new Error('spend.json is malformed. Restore the spending ledger before continuing.');
   }
 }
 
@@ -119,12 +114,20 @@ export function writeLegacySpend(homeDir, book) {
   }
   const p = spendJsonPath(homeDir);
   mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(
-    p,
-    JSON.stringify({ native: book.native.toString(), spent, allow, ops: book.ops }) + '\n',
-    { mode: 0o600 },
-  );
-  chmodSync(p, 0o600);
+  const temp = mkdtempSync(join(dirname(p), '.spend-'));
+  const pending = join(temp, 'snapshot');
+  try {
+    const fd = openSync(pending, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify({ native: book.native.toString(), spent, allow, ops: book.ops }) + '\n');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(pending, p);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 export function readLedgerRecords(homeDir) {
@@ -137,9 +140,10 @@ export function readLedgerRecords(homeDir) {
     if (!trimmed) continue;
     try {
       const r = JSON.parse(trimmed);
-      if (r && typeof r === 'object' && r.opHash) out.push(r);
+      if (!r || typeof r !== 'object' || !r.opHash) throw new Error('Invalid record');
+      out.push(r);
     } catch {
-      // Ignore partial trailing line from an interrupted crash write.
+      throw new Error('spend.jsonl is malformed. Restore the spending ledger before continuing.');
     }
   }
   return out;
@@ -149,7 +153,7 @@ export function appendLedgerRecord(homeDir, record) {
   const p = spendLedgerPath(homeDir);
   mkdirSync(dirname(p), { recursive: true });
   const existed = existsSync(p);
-  appendFileSync(p, JSON.stringify(record) + '\n', { mode: 0o600 });
+  appendFileSync(p, JSON.stringify(record) + '\n', { mode: 0o600, flush: true });
   if (!existed) {
     try {
       chmodSync(p, 0o600);

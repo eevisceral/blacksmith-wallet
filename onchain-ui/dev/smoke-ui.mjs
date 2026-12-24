@@ -12,7 +12,7 @@ import {
   pageHostFromLocation,
 } from '../kernel.mjs';
 import { ANVIL_EOA, USDC, jrpc, waitForRpc } from './seed.mjs';
-import { serveHtml, serveUiRoot } from './serve.mjs';
+import { scriptJson, serveHtml, serveUiRoot } from './serve.mjs';
 import { launchChrome } from './chrome.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -34,7 +34,7 @@ function fail(reason) {
 
 function serveUi(fork) {
   const wallet = readFileSync(join(here, 'injected-wallet.js'), 'utf8');
-  const boot = `<script>window.__V1_FORK__=${JSON.stringify(fork)};try{localStorage.setItem('v1w-rpc-1',window.__V1_FORK__.rpc);if(window.__V1_FORK__.baseRpc)localStorage.setItem('v1w-rpc-8453',window.__V1_FORK__.baseRpc)}catch{}</script><script>${wallet}</script>`;
+  const boot = `<script>window.__V1_FORK__=${scriptJson(fork)};try{localStorage.setItem('v1w-rpc-1',window.__V1_FORK__.rpc);if(window.__V1_FORK__.baseRpc)localStorage.setItem('v1w-rpc-8453',window.__V1_FORK__.baseRpc)}catch{}</script><script>${wallet}</script>`;
   return serveUiRoot({
     uiRoot,
     patchIndexHtml: (html) =>
