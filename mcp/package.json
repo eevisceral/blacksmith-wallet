@@ -1,5 +1,6 @@
 {
   "name": "@blacksmith-wallet/mcp",
+  "private": true,
   "version": "0.3.0",
   "license": "MIT",
   "type": "module",
@@ -45,6 +46,7 @@
     "README.md"
   ],
   "scripts": {
+    "pack:release": "node pack.mjs",
     "start": "node server.mjs",
     "signerd": "node daemon/signerd.mjs",
     "init": "node init-cli.mjs",

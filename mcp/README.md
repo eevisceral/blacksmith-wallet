@@ -74,3 +74,7 @@ See `mcp/policy.example.json`. A missing file blocks `sign_userop`, session enab
 ## Test
 
 From the repo root: `node --test mcp/test/*.test.mjs`. Optional live fork: `FORK_RPC=http://127.0.0.1:8545 node --test mcp/test/fork-sign.test.mjs`.
+
+## Packaging
+
+Run `npm --prefix mcp run pack:release` from the repository root. Install or publish the resulting tarball in `mcp/`. The source directory alone lacks shared wallet and PQ modules.

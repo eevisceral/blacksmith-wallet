@@ -81,7 +81,7 @@ function collectMjsFiles(rootDir, relDir, out) {
     const childRel = `${relDir}/${entry.name}`;
     if (entry.isDirectory()) {
       // Exclude test fixtures and node_modules from runtime pin.
-      if (childRel === 'mcp/test' || entry.name === 'node_modules' || entry.name.startsWith('.')) {
+      if (entry.name === 'test' || entry.name === 'node_modules' || entry.name.startsWith('.')) {
         continue;
       }
       collectMjsFiles(rootDir, childRel, out);
@@ -104,6 +104,7 @@ export function discoverCriticalFiles(rootDir = defaultRepoRoot()) {
   }
 
   collectMjsFiles(root, 'mcp', files);
+  collectMjsFiles(root, 'pq-protocol', files);
 
   for (const rel of CRITICAL_ONCHAIN_UI_FILES) {
     if (existsSync(join(root, rel))) {
